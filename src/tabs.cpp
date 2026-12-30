@@ -29,6 +29,10 @@ string Window::cwd() const {
     return active() ? active()->term->cwd() : launch.cwd;
 }
 bool Window::has(Pane *p) const {
+    // A terminal may outlive its GTK siblings. Adjustment signals and
+    // delayed command completions must stop before widget teardown begins.
+    if (closing)
+        return false;
     for (auto &t : groups)
         for (auto &item : t->panes)
             if (item.get() == p)
@@ -328,8 +332,11 @@ void Window::close(Pane *p, bool force) {
     }
     if (t->current == p)
         t->current = sibling_of(p);
-    detach(p);
-    erase_if(t->panes, [p](auto &item) { return item.get() == p; });
+    auto it = ranges::find_if(t->panes, [p](auto &item) { return item.get() == p; });
+    auto removed = std::move(*it);
+    t->panes.erase(it);
+    // Removal is now visible to callbacks, but the pane still owns its PTY.
+    detach(removed.get());
     focus(active());
 }
 void Window::confirm_close_tab(Tab *t) {
@@ -411,6 +418,9 @@ void Window::rearrange(const string &action) {
 }
 
 void Window::close_tab(Tab *t) {
+    auto it = ranges::find_if(groups, [t](auto &item) { return item.get() == t; });
+    if (closing || it == groups.end())
+        return;
     if (groups.size() == 1) {
         finish_close();
         return;
@@ -421,8 +431,9 @@ void Window::close_tab(Tab *t) {
         current = previous ? previous : (groups.front().get() != t ? groups.front() : groups.back()).get();
     if (previous == current)
         previous = nullptr;
-    gtk_stack_remove(GTK_STACK(stack), t->page);
-    erase_if(groups, [t](auto &item) { return item.get() == t; });
+    auto removed = std::move(*it);
+    groups.erase(it);
+    gtk_stack_remove(GTK_STACK(stack), removed->page);
     focus(active());
 }
 void Window::focus(Pane *p, bool grab) {
