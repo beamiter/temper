@@ -1,5 +1,6 @@
 #include "media.hpp"
 #include "inline_canvas.hpp"
+#include "phone_guard.hpp"
 #include "sixel.hpp"
 #include <algorithm>
 #include <array>
@@ -25,6 +26,9 @@ struct Bridge {
     std::vector<MediaEvent> events;
     InlineCanvas canvas;
     MediaParser parser;
+    PhoneGuard guard;
+    bool monitor_phone =
+        g_strcmp0(g_getenv("JTERM_REMOTE"), "read") == 0 || g_strcmp0(g_getenv("JTERM_REMOTE"), "on") == 0;
     winsize last{};
 
     Bridge(VteTerminal *v, GtkOverlay *overlay, VtePty *pty, int fd)
@@ -58,6 +62,13 @@ struct Bridge {
             last = current;
     }
     void feed(std::string_view text) {
+        if (monitor_phone) {
+            auto old = guard.in_alternate();
+            guard.inspect(text);
+            if (old != guard.in_alternate())
+                g_object_set_data(G_OBJECT(vte), "temper-phone-alternate",
+                                  GINT_TO_POINTER(guard.in_alternate()));
+        }
         if (!text.empty())
             vte_terminal_feed(vte, text.data(), text.size());
     }
@@ -220,6 +231,10 @@ VtePty *media_pty(VteTerminal *term) {
 void start_media(VteTerminal *term) {
     if (auto *b = bridge(term))
         b->start();
+}
+bool phone_screen_safe(VteTerminal *term) {
+    auto *b = bridge(term);
+    return b && b->monitor_phone && b->guard.safe();
 }
 size_t media_images(VteTerminal *term) {
     auto *b = bridge(term);

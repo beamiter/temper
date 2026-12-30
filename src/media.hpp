@@ -10,5 +10,6 @@ bool attach_media(VteTerminal *terminal, GtkOverlay *overlay);
 void detach_media(VteTerminal *terminal);
 VtePty *media_pty(VteTerminal *terminal);
 void start_media(VteTerminal *terminal);
+bool phone_screen_safe(VteTerminal *term);
 size_t media_images(VteTerminal *terminal);
 } // namespace temper

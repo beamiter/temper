@@ -36,6 +36,7 @@ jobs:
           xvfb-run -a make -j2 check
           make check-gui
           python3 tests/eva_host.py
+          python3 tests/phone_host.py
       - name: Check staged installation
         run: |
           stage=$(mktemp -d)

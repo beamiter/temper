@@ -1,0 +1,57 @@
+--- a/src/remote/relay/terminal/wire.rs
++++ b/src/remote/relay/terminal/wire.rs
+@@ -30,2 +30,3 @@
+     Aether,
++    Temper,
+ }
+@@ -40,2 +41,3 @@
+             Self::Aether => "aether",
++            Self::Temper => "temper",
+         }
+--- a/tools/phone/terminal/mod.rs
++++ b/tools/phone/terminal/mod.rs
+@@ -34,3 +34,10 @@
+
+-const APPS: [App; 5] = [App::Anvil, App::Forge, App::Ember, App::Frost, App::Aether];
++const APPS: [App; 6] = [
++    App::Anvil,
++    App::Forge,
++    App::Ember,
++    App::Frost,
++    App::Aether,
++    App::Temper,
++];
+
+@@ -53,3 +60,3 @@
+         invite: PathBuf,
+-        /// Comma-separated anvil,forge,ember,frost,aether or all.
++        /// Comma-separated anvil,forge,ember,frost,aether,temper or all.
+         #[arg(long, value_parser = apps)]
+@@ -79,3 +86,3 @@
+             .find(|app| app.name() == name)
+-            .ok_or("choose anvil,forge,ember,frost,aether or all")?;
++            .ok_or("choose anvil,forge,ember,frost,aether,temper or all")?;
+         if !selected.insert(app) {
+@@ -485,3 +492,4 @@
+         }
+-        assert_eq!(apps("all").unwrap().0.len(), 5);
++        assert_eq!(apps("all").unwrap().0.len(), 6);
++        assert_eq!(apps("temper").unwrap().0, BTreeSet::from([App::Temper]));
+         assert_eq!(
+--- a/tools/phone/terminal/terminal.js
++++ b/tools/phone/terminal/terminal.js
+@@ -262,3 +262,3 @@
+
+-  const appNames = { anvil: "Anvil", forge: "Forge", ember: "Ember", frost: "Frost", aether: "Aether" };
++  const appNames = { anvil: "Anvil", forge: "Forge", ember: "Ember", frost: "Frost", aether: "Aether", temper: "Temper" };
+   const marks = {
+@@ -268,2 +268,3 @@
+     frost: "M12 2v20M3 7l18 10M3 17 21 7M9 4l3 3 3-3M9 20l3-3 3 3M4 11l3-2-1-3m12 12-1-3 3-2M6 18l1-3-3-2m16-2-3-2 1-3",
++    temper: "M4 5h16M12 5v14M8 19h8M4 9l-2 3m18-3 2 3",
+     aether: "M12 2c.8 6.5 3.5 9.2 10 10-6.5.8-9.2 3.5-10 10-.8-6.5-3.5-9.2-10-10 6.5-.8 9.2-3.5 10-10ZM18 3v4m-2-2h4"
+--- a/tools/phone/terminal/terminal.css
++++ b/tools/phone/terminal/terminal.css
+@@ -113,2 +113,3 @@
+ .badge[data-app="aether"] { background: #342d51; color: #c7acff }
++.badge[data-app="temper"] { background: #392820; color: #ffca93 }
+ #sidebar footer { padding-bottom: calc(16px + var(--bottom)); border-top: 1px solid var(--line); justify-content: start; padding-left: 20px }

@@ -1,5 +1,8 @@
+#include "agent_cli.hpp"
 #include "diagnostics.hpp"
+#include "managed.hpp"
 #include "notebook.hpp"
+#include "phone.hpp"
 #include "quick.hpp"
 #include "remote.hpp"
 #include "tasks.hpp"
@@ -197,6 +200,49 @@ void Window::setup_commands() {
         p->term->paste(p->blocks[p->index].command);
     });
     if (!launch.safe) {
+        if (phone_enabled())
+            bind("phone_share", "Share this pane with JWM · 手机共享", "", [this] { toggle_phone(win); });
+        auto local_shell = [this] {
+            auto *p = active();
+            return !closing && p && !p->external && !current->privacy && p->term->alive();
+        };
+        for (string provider : {"codex", "agy"}) {
+            for (bool resume : {false, true}) {
+                auto id = (resume ? "resume_" : "open_") + provider + "_cli";
+                auto alias = (resume ? "agent:resume:" : "agent:launch:") + provider;
+                auto name = (resume ? "Resume "s : "Open "s) + (provider == "codex" ? "Codex" : "agy") +
+                            " CLI in new tab" + (provider == "agy" ? " · Antigravity" : "");
+                if (!cfg.keybindings.contains(id) && cfg.keybindings.contains(alias))
+                    id = alias;
+                bind(id, name, "", [this, local_shell, provider, resume] {
+                    if (!local_shell())
+                        return notify("Choose a non-private local shell");
+                    error_code ec;
+                    auto dir = filesystem::path(cwd());
+                    if (!dir.is_absolute() || !filesystem::is_directory(dir, ec))
+                        return notify("Current directory unavailable");
+                    try {
+                        new_tab("shell", dir.string(), agent_cli(provider, resume));
+                    } catch (const exception &e) {
+                        notify(e.what());
+                    }
+                });
+            }
+        }
+        for (string provider : {"", "codex", "claude"}) {
+            auto id = provider.empty() ? "open_managed_sessions"s : "open_" + provider + "_sessions";
+            auto title = provider.empty()
+                             ? "Managed CLI sessions · 托管会话"s
+                             : "Show "s + (provider == "codex" ? "Codex" : "Claude") + " CLI sessions";
+            bind(id, title, "", [this, local_shell, provider] {
+                if (!local_shell())
+                    return notify("Choose a non-private local shell");
+                choose_managed(win, provider, [this, local_shell](Strings args) {
+                    if (local_shell())
+                        new_tab("shell", cwd(), std::move(args));
+                });
+            });
+        }
         bind("open_agent", "Agent Workspace · 本地任务队列", "Ctrl+Alt+G", [this] {
             if (!active()->external && !current->privacy)
                 tasks(win, cwd());
@@ -231,7 +277,8 @@ void Window::setup_commands() {
         bind("toggle_ai_panel", "Ask AI · 询问 AI", "Ctrl+Shift+Alt+A", [this] { ai(); });
         bind("ask_ai_about_selected_block", "Ask AI about selected block · 询问命令", "Ctrl+Shift+Q",
              [this] { ai(); });
-        bind("import_session", "Import Anvil / Forge window · 导入窗口布局", "", [this] { import_session(); });
+        bind("import_session", "Import Anvil / Forge window · 导入窗口布局", "",
+             [this] { import_session(); });
         bind("show_eva", "Eva · 伙伴", "", [this] { show_eva(); });
         bind("show_workspace_wallpaper", "Show wallpaper · 显示壁纸", "", [this] {
             cfg.workspace_wallpaper = true;

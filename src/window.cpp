@@ -1,5 +1,6 @@
 #include "window.hpp"
 #include "gitbar.hpp"
+#include "phone.hpp"
 #include "wallpaper.hpp"
 #include <algorithm>
 #include <cmath>
@@ -140,6 +141,17 @@ void Window::build() {
     }
     gtk_header_bar_set_title_widget(GTK_HEADER_BAR(bar), brand);
     right(icon("emblem-system-symbolic", "Settings   Ctrl+Shift+O", [this] { settings(); }));
+    if (!launch.safe && phone_enabled())
+        right(phone_control(
+            win,
+            [this]() -> shared_ptr<Terminal> {
+                auto *p = active();
+                return !closing && p && !p->external && !current->privacy && !welcome ? p->term : nullptr;
+            },
+            [this](string message) {
+                if (!closing)
+                    notify(message);
+            }));
     right(eva_button = button("Eva", [this] { show_eva(); }));
     right(icon("edit-find-symbolic", "Find   Ctrl+Shift+F", [this] { search(); }));
     right(icon("system-run-symbolic", "Command palette   Ctrl+Shift+P", [this] { palette(); }));
@@ -182,10 +194,18 @@ void Window::build() {
     filebox = add(sidebar, column());
     visible(filebox, false);
     auto *tools = add(sidebar, pad(column(3), 8));
-    for (auto [name, action] : vector<pair<string, Action>>{{"Command history", [this] { palette("@"); }},
-                                                            {"Workflows", [this] { palette(":"); }},
-                                                            {"Connect over SSH", [this] { ssh(); }},
-                                                            {"Ask AI", [this] { ai(); }}}) {
+    for (auto [name, action] :
+         vector<pair<string, Action>>{{"Command history", [this] { palette("@"); }},
+                                      {"Workflows", [this] { palette(":"); }},
+                                      {"CLI sessions",
+                                       [this] {
+                                           if (!launch.safe)
+                                               for (const auto &cmd : commands)
+                                                   if (cmd.id == "open_managed_sessions")
+                                                       return cmd.run();
+                                       }},
+                                      {"Connect over SSH", [this] { ssh(); }},
+                                      {"Ask AI", [this] { ai(); }}}) {
         auto *b = add(tools, styled(button(name, action), "flat"));
         gtk_label_set_xalign(GTK_LABEL(gtk_button_get_child(GTK_BUTTON(b))), 0);
     }

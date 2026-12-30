@@ -4,7 +4,7 @@ Temper 是用 C++20、GTK 4 和 VTE 写的 Linux 桌面终端，参考 [Anvil](h
 
 ![Temper 中的命令卡片、Git 状态与 Winter 壁纸](docs/temper.png)
 
-当前版本为 0.3.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Eva 的共享记忆与计划移交、JWM 手机配对、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
+当前版本为 0.4.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Eva 的共享记忆与计划移交、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
 
 ## 构建与安装
 
@@ -64,6 +64,10 @@ make -j4
 
 打开命令面板搜索 `Remote desktop` 可启动 JWM 独立查看器。默认只读，剪贴板共享关闭。X11 可选嵌入面板，也可单独选择剪贴板内容类型和方向。发送模式会向获准的主机共享本地剪贴板。关闭控制面板会断开查看器。
 
+按 Ctrl+Shift+P 搜索 **Open Codex CLI** 或 **Open agy CLI**，在新标签里从当前本地目录启动已安装的命令行工具。用 **Resume Codex CLI** 或 **Resume agy CLI** 恢复最近一次对话。程序只从桌面 PATH 中的绝对目录查找。侧栏的 **CLI sessions** 可筛选和接回由 Temper 托管的已分离会话。
+
+手机共享默认关闭，需要支持 `temper` 应用名的 JWM 代理。[兼容补丁和配对说明](integration/jwm/)列出了只读试用、输入授权和停止共享的步骤。
+
 ## 配置和诊断
 
 默认配置为 `~/.config/temper/config.toml`。启动参数 `-c PATH` 优先于 `TEMPER_CONFIG`。可参考[配置示例](config.toml.example)。保存设置会重排 TOML 并移除注释，原文件最多保留三份轮换备份。
@@ -108,6 +112,7 @@ sudo apt install xvfb xauth xdotool dbus-x11 fonts-dejavu-core fonts-noto-cjk py
 xvfb-run -a make -j4 check
 make check-gui
 python3 tests/eva_host.py
+python3 tests/phone_host.py
 ```
 
 测试包含真实交互式 Bash、命令历史、配置与恢复、四种 Shell 补全入口、查找与提取、输出比较和导出、笔记本、工作流、壁纸、嵌套分屏、对话库和任务列表。Vim 测试检查语法着色、编辑和保存。媒体测试检查图像像素与帧更新。SSH 使用模拟客户端，SFTP 使用本地文件样例，JWM 使用模拟查看器。Shared Eva 测试通过私有模拟协调器检查输入隐私、几何区域、撤回和画面像素。图形测试使用独立的用户目录。

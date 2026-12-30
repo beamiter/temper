@@ -1,4 +1,6 @@
 #include "managed.hpp"
+#include "agent_cli.hpp"
+#include "ui.hpp"
 #include <algorithm>
 #include <charconv>
 #include <filesystem>
@@ -23,7 +25,7 @@ string take(gchar *s) {
 }
 
 Args client() {
-    auto tmux = take(g_find_program_in_path("tmux"));
+    auto tmux = find_cli_program("tmux");
     if (tmux.empty())
         throw runtime_error("Managed CLI sessions require tmux");
     return {tmux, "-L", "temper-" + to_string(getuid()), "-f", "/dev/null"};
@@ -75,8 +77,22 @@ string casefold(const string &s) {
     return take(g_utf8_casefold(s.c_str(), -1));
 }
 
-vector<Session> sessions(const string &filter, bool detached) {
-    auto args = client();
+Args filter_terms(const string &filter) {
+    istringstream query(casefold(filter));
+    Args words;
+    for (string word; query >> word;)
+        words.push_back(word);
+    return words;
+}
+
+bool matches(const Session &session, const Args &words) {
+    if (words.empty())
+        return true;
+    auto search = casefold(session.provider + " " + session.title + " " + session.id);
+    return ranges::all_of(words, [&](auto &word) { return search.find(word) != string::npos; });
+}
+
+vector<Session> sessions(Args args, const string &filter, bool detached) {
     args.insert(args.end(), {"list-sessions", "-F", "#{session_name} #{session_attached}"});
     vector<char *> pointers;
     for (auto &arg : args)
@@ -93,10 +109,7 @@ vector<Session> sessions(const string &filter, bool detached) {
         message.find("No such file or directory") == string::npos &&
         message.find("no sessions") == string::npos)
         throw runtime_error("Cannot list local Temper tmux sessions");
-    istringstream query(casefold(filter));
-    Args words;
-    for (string word; query >> word;)
-        words.push_back(word);
+    auto words = filter_terms(filter);
     vector<Session> out;
     for (string line; getline(lines, line);) {
         istringstream fields(line);
@@ -115,9 +128,9 @@ vector<Session> sessions(const string &filter, bool detached) {
         auto title = decode(name.substr(middle + 1));
         if (provider.empty() || title.empty())
             continue;
-        auto search = casefold(provider + " " + title + " " + id);
-        if (ranges::all_of(words, [&](auto &word) { return search.find(word) != string::npos; }))
-            out.push_back({name, id, provider, title, count != 0});
+        Session session{name, id, provider, title, count != 0};
+        if (matches(session, words))
+            out.push_back(move(session));
     }
     return out;
 }
@@ -164,13 +177,26 @@ size_t select_session(size_t count) {
     return index;
 }
 
+Args attachment(Args args, const Session &selected) {
+    // Recheck the exact generated name and detached status at attachment time.
+    // A stale choice must not disconnect another viewer.
+    args.insert(args.end(),
+                {"if-shell", "-F", "-t", "=" + selected.name + ":", "#{==:#{session_attached},0}",
+                 "attach-session -t =" + selected.name, "display-message -p 'Session no longer available'"});
+    return args;
+}
+
+Args wrapped(Args args) {
+    args.insert(args.begin(), {"/usr/bin/env", "-u", "TMUX", "-u", "TMUX_PANE"});
+    return args;
+}
+
 int launch_session(char **argv, Args args, Launch &launch) {
     if (parse_cli(1, argv, launch) != -1)
         return 1;
     launch.mode = "shell";
     launch.restore = launch.session = false;
-    launch.command = {"/usr/bin/env", "-u", "TMUX", "-u", "TMUX_PANE"};
-    launch.command.insert(launch.command.end(), args.begin(), args.end());
+    launch.command = wrapped(move(args));
     return -1;
 }
 } // namespace
@@ -227,7 +253,8 @@ std::optional<int> managed_cli(int argc, char **argv, Launch &launch) try {
     }
     if ((pick && !mode) || filter.size() > 4096 || !g_utf8_validate(filter.c_str(), -1, nullptr))
         throw invalid_argument(usage);
-    auto matches = sessions(filter, pick);
+    auto args = client();
+    auto matches = sessions(args, filter, pick);
     if (matches.empty()) {
         cout << "No matching local Temper sessions.\n";
         return 0;
@@ -242,19 +269,128 @@ std::optional<int> managed_cli(int argc, char **argv, Launch &launch) try {
     auto index = select_session(matches.size());
     if (!index)
         return 0;
-    auto &selected = matches[index - 1];
-    auto args = client();
-    // Resolve the exact generated name at attachment time. Never detach an
-    // existing viewer, even if the choice became stale while awaiting input.
-    args.insert(args.end(),
-                {"if-shell", "-F", "-t", "=" + selected.name + ":", "#{==:#{session_attached},0}",
-                 "attach-session -t =" + selected.name, "display-message -p 'Session no longer available'"});
-    return launch_session(argv, move(args), launch);
+    return launch_session(argv, attachment(move(args), matches[index - 1]), launch);
 } catch (const std::invalid_argument &e) {
     std::cerr << "temper: " << e.what() << '\n';
     return 2;
 } catch (const std::exception &e) {
     std::cerr << "temper: " << e.what() << '\n';
     return 1;
+}
+
+namespace {
+struct ManagedPicker : enable_shared_from_this<ManagedPicker> {
+    GtkWindow *window{};
+    GtkWidget *query{}, *rows{}, *status{}, *refresh{};
+    function<void(Args)> attach;
+    vector<Session> entries;
+    Args tmux;
+    bool closed = false;
+
+    void show(const string &text) { gtk_label_set_text(GTK_LABEL(status), text.c_str()); }
+
+    void filter() {
+        using namespace ui;
+        if (closed || entries.empty())
+            return;
+        clear(rows);
+        string filter = gtk_editable_get_text(GTK_EDITABLE(query));
+        if (filter.size() > 4096)
+            return show("Use a filter of at most 4096 bytes.");
+        auto words = filter_terms(filter);
+        size_t count = 0;
+        constexpr size_t limit = 100;
+        for (auto &entry : entries) {
+            if (!matches(entry, words))
+                continue;
+            if (++count > limit)
+                continue;
+            auto *item = add(rows, row(12));
+            auto *info = add(item, expand(column(3)));
+            auto *title = add(info, label(entry.title));
+            gtk_widget_set_tooltip_text(title, entry.title.c_str());
+            add(info, label(entry.provider + " · " + entry.id, "caption"));
+            add(item, button("Attach", [self = shared_from_this(), args = wrapped(attachment(tmux, entry))] {
+                    if (self->closed)
+                        return;
+                    gtk_window_destroy(self->window);
+                    self->attach(args);
+                }));
+        }
+        if (count > limit)
+            show("Showing the first " + to_string(limit) + " of " + to_string(count) + " matches");
+        else if (count)
+            show(to_string(count) + (count == 1 ? " detached session" : " detached sessions"));
+        else
+            show("No matches. Try a different provider, title or run ID.");
+    }
+
+    void load() {
+        if (closed || !gtk_widget_is_sensitive(refresh))
+            return;
+        gtk_widget_set_sensitive(refresh, false);
+        ui::clear(rows);
+        entries.clear();
+        show("Looking for detached Temper sessions…");
+        struct Scan {
+            weak_ptr<ManagedPicker> picker;
+            Args tmux;
+            vector<Session> entries;
+            string error;
+        };
+        auto *task = g_task_new(
+            nullptr, nullptr,
+            [](GObject *, GAsyncResult *result, gpointer) {
+                auto *scan = static_cast<Scan *>(g_task_get_task_data(G_TASK(result)));
+                auto self = scan->picker.lock();
+                if (!self || self->closed)
+                    return;
+                gtk_widget_set_sensitive(self->refresh, true);
+                if (!scan->error.empty())
+                    return self->show(scan->error);
+                self->entries = move(scan->entries);
+                self->tmux = move(scan->tmux);
+                if (self->entries.empty())
+                    return self->show("No detached sessions started with temper --manage.");
+                self->filter();
+            },
+            nullptr);
+        g_task_set_task_data(task, new Scan{weak_from_this(), {}, {}, {}},
+                             [](gpointer p) { delete static_cast<Scan *>(p); });
+        g_task_run_in_thread(task, [](GTask *task, gpointer, gpointer data, GCancellable *) {
+            auto *scan = static_cast<Scan *>(data);
+            try {
+                scan->tmux = client();
+                scan->entries = sessions(scan->tmux, "", true);
+            } catch (const exception &e) {
+                scan->error = e.what();
+            }
+            g_task_return_boolean(task, true);
+        });
+        g_object_unref(task);
+    }
+};
+} // namespace
+
+void choose_managed(GtkWindow *parent, string filter, function<void(Args)> attach) {
+    using namespace ui;
+    auto self = make_shared<ManagedPicker>();
+    self->attach = move(attach);
+    auto *body = pad(column(12), 16);
+    self->window = dialog(parent, "Detached Temper sessions", 560, 420, body);
+    auto *bar = add(body, row(8));
+    self->query = add(bar, expand(gtk_search_entry_new()));
+    gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(self->query),
+                                          "Filter by provider, title or run ID");
+    gtk_editable_set_text(GTK_EDITABLE(self->query), filter.c_str());
+    self->refresh = add(bar, button("Refresh", [self] { self->load(); }));
+    self->rows = column(10);
+    add(body, scroll(self->rows));
+    self->status = add(body, label("", "dim-label"));
+    connect(self->query, "search-changed", [self] { self->filter(); });
+    connect(GTK_WIDGET(self->window), "unrealize", [self] { self->closed = true; });
+    gtk_window_present(self->window);
+    gtk_widget_grab_focus(self->query);
+    self->load();
 }
 } // namespace temper

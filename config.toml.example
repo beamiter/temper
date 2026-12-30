@@ -52,3 +52,8 @@ ai_max_tokens = 1024
 # rename_tab = "Ctrl+Alt+R"
 # toggle_tab_privacy = "Ctrl+Alt+T"
 # toggle_debug_dashboard = false
+# open_codex_cli = "Ctrl+Alt+C"
+# resume_codex_cli = "Ctrl+Alt+R"
+# open_agy_cli = "Ctrl+Alt+Y"
+# open_managed_sessions = "Ctrl+Alt+M"
+# phone_share = "Ctrl+Alt+P" # also requires JTERM_REMOTE=read or on
