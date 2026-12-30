@@ -285,7 +285,10 @@ def pixels(rect):
     x, y = int(rect["x"]), int(rect["y"])
     start += 4 * x
     width = 4 * (int(rect["width"]) + 32)
-    rows = range(y, y + int(rect["height"]) + 128)
+    # Geometry is workspace-relative. At scale 1 this fixture's title bar
+    # occupies screen rows 0..53, including an animated close button. It
+    # cannot contain Eva. Retain the full candidate and lower layout margin.
+    rows = range(max(54, y), y + int(rect["height"]) + 128)
     crop = b"".join(data[start + stride*r:start + stride*r + width] for r in rows)
     return memoryview(crop).cast("I")
 

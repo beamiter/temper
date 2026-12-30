@@ -4,7 +4,7 @@
 
 ## 兼容性
 
-[JWM e1337b8](https://github.com/beamiter/jwm/tree/e1337b8539216ffac8b6874d07557c1ca593c3c4) 的 v1 协议只接受五个应用名。随附的 [temper.patch](temper.patch) 为代理、终端协议和手机页面增加 `temper` 名称。补丁没有改动配对、加密、输入许可或网络监听方式。已对该版本检查补丁可应用性和页面脚本语法。这里只需要构建独立的 `jwm-remote`。完整桌面集成和实体手机配对仍需单独验证。
+[JWM e1337b8](https://github.com/beamiter/jwm/tree/e1337b8539216ffac8b6874d07557c1ca593c3c4) 的 v1 协议只接受五个应用名。随附的 [temper.patch](temper.patch) 为代理、终端协议和手机页面增加 `temper` 名称。补丁没有改动配对、加密、输入许可或网络监听方式。已在该版本的临时副本中编译打过补丁的 `jwm-remote` 测试程序，14 项终端协议测试均通过。这里只需要构建独立的 `jwm-remote`。完整桌面集成和实体手机配对仍需单独验证。
 
 用单独的 JWM 工作副本测试。以下示例假定两个仓库同级，已按 JWM 构建文档安装 Rust 和系统依赖。
 
@@ -17,6 +17,19 @@ cargo build --locked --release --no-default-features --features remote-x11 --bin
 ```
 
 如需回退，在该副本中执行 `git apply -R ../temper/integration/jwm/temper.patch` 并重新构建。Temper 的 C++ 构建本身不依赖 JWM 或 Rust。
+
+## 用真实本地代理验证
+
+在已应用补丁的 JWM 目录执行下面的命令。最后一行会输出 `Executable unittests tools/jwm_remote.rs (...)`。将括号内的可执行文件绝对路径作为参数传给 Temper 的测试脚本。
+
+```sh
+cargo test --locked --no-default-features --features remote-x11 --bin jwm-remote --no-run
+cd ../temper
+make
+bash tests/live/phone.sh /path/to/jwm_remote-test-binary
+```
+
+该测试仅在显式调用脚本时运行。它在 Xvfb 内启动独立配置的 Temper，通过 JWM 的本机 Unix 套接字核对窗格标识、只读权限、48 行历史、实时输出和重复读取时的修订号。测试不启动手机网页、对外监听或发送终端输入。也可将要测试的 Temper 可执行文件路径作为第二个参数。
 
 ## 只读试用
 

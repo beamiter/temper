@@ -55,3 +55,52 @@
  .badge[data-app="aether"] { background: #342d51; color: #c7acff }
 +.badge[data-app="temper"] { background: #392820; color: #ffca93 }
  #sidebar footer { padding-bottom: calc(16px + var(--bottom)); border-top: 1px solid var(--line); justify-content: start; padding-left: 20px }
+--- a/tools/phone/terminal/broker.rs
++++ b/tools/phone/terminal/broker.rs
+@@ -882,3 +882,46 @@
+         }
+     }
+ }
++
++// The optional Temper integration test starts an isolated Xvfb window and
++// supplies a private runtime directory. This test never opens a TCP socket.
++#[cfg(test)]
++#[test]
++#[ignore = "use Temper tests/live/phone.sh"]
++fn temper_local_desktop_fixture() {
++    assert_eq!(std::env::var("XDG_SESSION_ID").as_deref(), Ok("temper-fixture"));
++    let stop = Arc::new(AtomicBool::new(false));
++    let local = Local::serve(&BTreeSet::from([App::Temper]), false, stop.clone()).unwrap();
++    let start = Instant::now();
++    loop {
++        assert!(start.elapsed() < Duration::from_secs(40), "missing fixture");
++        thread::sleep(Duration::from_millis(50));
++        let (_, panes) = local.directory.catalog();
++        if panes.is_empty() {
++            continue;
++        }
++        let pane = &panes[0];
++        assert_eq!(panes.len(), 1);
++        assert_eq!(pane.app, App::Temper);
++        assert!(!pane.writable);
++        let answer = local.directory.handle(Request::Read {
++            pane: pane.id.clone(),
++            known: String::new(),
++        });
++        if let Reply::Frame { frame } = answer {
++            assert!(frame.valid());
++            assert!(!frame.writable && !frame.alternate);
++            assert_eq!(frame.history, 48);
++            let full = frame.rows.iter().flatten().map(|run| run.0.as_str()).collect::<String>();
++            assert!(full.contains("JWM-VTE-FIXTURE") && !full.contains("OLDEST-MARKER"));
++            let next = local.directory.handle(Request::Read {
++                pane: pane.id.clone(),
++                known: frame.revision,
++            });
++            assert!(matches!(next, Reply::Unchanged));
++            eprintln!("Read-only Temper frame verified with {} rows", frame.rows.len());
++            stop.store(true, Ordering::Release);
++            return;
++        }
++    }
++}
