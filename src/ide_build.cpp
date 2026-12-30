@@ -270,6 +270,20 @@ void build_dialog(GtkWindow *parent, const string &root, function<bool(const Bui
     gtk_entry_set_max_length(GTK_ENTRY(b->command), 4096);
     gtk_editable_set_text(GTK_EDITABLE(b->command), suggestion(b->root).c_str());
     b->run = add(actions, button("Run build", [b] { b->start(); }));
+    gtk_widget_set_tooltip_text(b->run, "Run the displayed build command (F5)");
+    // Scope F5 to this dialog: the local command must be visible for review.
+    auto *keys = gtk_event_controller_key_new();
+    g_signal_connect_object(keys, "key-pressed",
+                            G_CALLBACK(+[](GtkEventControllerKey *, guint key, guint, GdkModifierType state,
+                                           GtkWidget *run) -> gboolean {
+                                if (key != GDK_KEY_F5 || (state & gtk_accelerator_get_default_mod_mask()))
+                                    return false;
+                                if (gtk_widget_get_mapped(run) && gtk_widget_is_sensitive(run))
+                                    g_signal_emit_by_name(run, "clicked");
+                                return true;
+                            }),
+                            b->run, G_CONNECT_DEFAULT);
+    gtk_widget_add_controller(GTK_WIDGET(window), keys);
     b->stop = add(actions, button("Cancel", [b] { b->finish(true); }));
     gtk_widget_set_sensitive(b->stop, false);
     b->status = add(panel, label("Closing this window cancels the active build."));

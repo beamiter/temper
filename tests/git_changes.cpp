@@ -12,6 +12,11 @@ using namespace std;
 using namespace temper::git_view;
 
 namespace {
+constexpr const char *git_overrides[] = {"GIT_INDEX_FILE",       "GIT_DIR",
+                                         "GIT_COMMON_DIR",       "GIT_WORK_TREE",
+                                         "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                                         "GIT_NAMESPACE",        "GIT_QUARANTINE_PATH"};
+
 string contents(const fs::path &path) {
     ifstream in(path, ios::binary);
     assert(in);
@@ -41,9 +46,143 @@ File find_file(const Status &scan, Area area, const string &path) {
 Preview inspect(const Status &scan, Area area, const string &path) {
     return preview(scan.root, scan.head, find_file(scan, area, path));
 }
+
+optional<string> indexed(const fs::path &root, const string &name) {
+    git_repository *repo = nullptr;
+    git_index *idx = nullptr;
+    assert(!git_repository_open(&repo, root.c_str()));
+    assert(!git_repository_index(&idx, repo));
+    optional<string> result;
+    if (auto *entry = git_index_get_bypath(idx, name.c_str(), 0)) {
+        git_blob *blob = nullptr;
+        assert(!git_blob_lookup(&blob, repo, &entry->id));
+        result = string(static_cast<const char *>(git_blob_rawcontent(blob)), git_blob_rawsize(blob));
+        git_blob_free(blob);
+    }
+    git_index_free(idx);
+    git_repository_free(repo);
+    return result;
+}
+
+void change(const Preview &p, optional<size_t> hunk = nullopt) {
+    if (!p.edit)
+        throw runtime_error("No edit: " + p.notice);
+    auto error = temper::git_view::apply(p.edit, hunk);
+    if (!error.empty())
+        throw runtime_error(error);
+}
+
+void transaction_checks(const fs::path &root, const string &middle) {
+    const string path = "src/code";
+    auto pick = [&](Area area, const string &name) { return inspect(status(root.string()), area, name); };
+    auto update = [&](Area area, const string &name, optional<size_t> hunk = nullopt) {
+        change(pick(area, name), hunk);
+    };
+    auto git = root / ".git";
+    auto lock = git / "index.lock";
+    auto original = contents(git / "index");
+    auto head = contents(git / "HEAD");
+    auto disk = contents(root / path);
+    auto staged = pick(Area::staged, path);
+    auto work = pick(Area::unstaged, path);
+    assert(work.edit && staged.edit);
+    auto reject = [&](const Preview &p, optional<size_t> hunk = nullopt) {
+        auto before = contents(git / "index");
+        assert(!temper::git_view::apply(p.edit, hunk).empty());
+        assert(contents(git / "index") == before);
+    };
+    reject(staged, 2);
+    reject({});
+    // A redirection can be present at preview time or appear after the user
+    // has reviewed an ordinary local diff. Keep both indexes intact.
+    auto alternate = git / "alternate-index";
+    fs::copy_file(git / "index", alternate);
+    for (const char *key : git_overrides) {
+        assert(g_setenv(key, alternate.c_str(), true));
+        auto readonly = pick(Area::unstaged, path);
+        assert(!readonly.edit && readonly.text == work.text && readonly.notice.find(key) != string::npos);
+        assert(!pick(Area::staged, path).edit);
+        reject(work, 0);
+        reject(staged);
+        assert(contents(alternate) == original && !fs::exists(lock) &&
+               !fs::exists(git / "alternate-index.lock"));
+        g_unsetenv(key);
+    }
+    ofstream(lock) << "another Git process";
+    // A stale confirmation must fail before trying to acquire either lock.
+    assert(g_setenv("GIT_INDEX_FILE", alternate.c_str(), true));
+    auto error = temper::git_view::apply(work.edit, nullopt);
+    assert(error.find("GIT_INDEX_FILE") != string::npos && contents(lock) == "another Git process");
+    g_unsetenv("GIT_INDEX_FILE");
+    reject(work);
+    assert(contents(lock) == "another Git process");
+    fs::remove(lock);
+    ofstream(root / path) << "changed during review\n";
+    reject(work);
+    assert(contents(root / path) == "changed during review\n" && !fs::exists(lock));
+    ofstream(root / path) << disk;
+    assert(contents(git / "index") == original);
+    change(staged, 1);
+    assert(indexed(root, path) == "in-index\n" + middle + "last\n");
+    reject(staged, 1);
+    reject(work);
+    update(Area::unstaged, path, 0);
+    assert(indexed(root, path) == "in-working-file\n" + middle + "last\n");
+    update(Area::staged, path);
+    assert(indexed(root, path) == "first\n" + middle + "last\n");
+    update(Area::unstaged, path, 1);
+    assert(indexed(root, path) == "first\n" + middle + "index-tail\n");
+    update(Area::unstaged, path);
+    assert(indexed(root, path) == disk && contents(root / path) == disk);
+    assert(indexed(root, "src/new") == "created\n");
+    assert(!indexed(root, "stage-delete") && indexed(root, "work-delete") == "working removal\n");
+    update(Area::staged, "stage-delete");
+    assert(indexed(root, "stage-delete") == "staged removal\n" && !fs::exists(root / "stage-delete"));
+    update(Area::unstaged, "work-delete");
+    assert(!indexed(root, "work-delete") && !fs::exists(root / "work-delete"));
+    update(Area::staged, "src/new");
+    assert(!indexed(root, "src/new") && contents(root / "src/new") == "created\n");
+    auto untracked = pick(Area::untracked, "new dir/[1].txt");
+    auto unrelated = pick(Area::untracked, "new dir/1.txt");
+    reject(untracked, 0);
+    change(untracked);
+    // A change elsewhere in the index must not be lost when a picker is stale.
+    reject(unrelated);
+    assert(indexed(root, "new dir/[1].txt") == "literal\n" && !indexed(root, "new dir/1.txt"));
+    update(Area::staged, "new dir/[1].txt");
+    assert(!indexed(root, "new dir/[1].txt"));
+    ofstream(root / "empty");
+    update(Area::untracked, "empty");
+    assert(indexed(root, "empty") == "");
+    update(Area::staged, "empty");
+    assert(!indexed(root, "empty") && fs::file_size(root / "empty") == 0);
+
+    // Different line counts on both sides, a CRLF and no final newline.
+    update(Area::staged, path);
+    string modified = "insert\r\nfirst\n" + middle + "tail without newline";
+    ofstream(root / path) << modified;
+    update(Area::unstaged, path, 1);
+    assert(indexed(root, path) == "first\n" + middle + "tail without newline");
+    update(Area::unstaged, path, 0);
+    assert(indexed(root, path) == modified);
+    update(Area::staged, path, 0);
+    assert(indexed(root, path) == "first\n" + middle + "tail without newline");
+    assert(contents(root / path) == modified && contents(git / "HEAD") == head);
+    ofstream(root / ".gitattributes") << "src/code filter=custom\n";
+    assert(!pick(Area::unstaged, path).edit);
+    assert(!pick(Area::untracked, "many-lines").edit);
+    assert(!pick(Area::untracked, "link").edit);
+    assert(!pick(Area::untracked, "binary").edit);
+    assert(!fs::exists(lock));
+    for (auto &entry : fs::directory_iterator(git))
+        assert(!entry.path().filename().string().starts_with("temper-index-"));
+}
+
 } // namespace
 
 int main() {
+    for (auto *key : git_overrides)
+        g_unsetenv(key);
     g_autofree char *base = g_dir_make_tmp("temper-changes-XXXXXX", nullptr);
     assert(base);
     fs::path tmp(base), root = tmp / "working tree";
@@ -74,6 +213,12 @@ int main() {
     write("stage-delete", "staged removal\n");
     write("work-delete", "working removal\n");
     write(".gitignore", "ignored.txt\n");
+    // A brand new repository has no HEAD commit or index on disk.
+    change(inspect(status(root.string()), Area::untracked, "src/code"));
+    assert(indexed(root, "src/code") == contents(root / "src/code"));
+    change(inspect(status(root.string()), Area::staged, "src/code"));
+    assert(!indexed(root, "src/code") && !fs::exists(root / ".git/refs/heads/branch"));
+    assert(!git_index_read(index, 1));
     for (const char *name : {"src/code", "stage-delete", "work-delete", ".gitignore"})
         assert(git_index_add_bypath(index, name) == 0);
     assert(git_index_write(index) == 0);
@@ -150,6 +295,7 @@ int main() {
     assert(contents(root / ".git/HEAD") == head_bytes);
     assert(contents(root / "src/code") == disk_bytes);
     assert(!fs::exists(root / "stage-delete") && !fs::exists(root / "work-delete"));
+    transaction_checks(root, middle);
     git_libgit2_shutdown();
     fs::remove_all(tmp);
 }

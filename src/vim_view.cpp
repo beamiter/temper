@@ -1,5 +1,7 @@
 #include "vim_view.hpp"
+#include "file_access.hpp"
 #include "ide.hpp"
+#include "project_search.hpp"
 #include "ui.hpp"
 #include "vim_bridge.hpp"
 #include "vim_language.hpp"
@@ -39,9 +41,31 @@ struct Viewer {
     pid_t vim_pid = 0;
     bool native = false;
     vim::Frame frame;
+    vim::Position position;
+    gint64 position_time = 0;
     unsigned serial = 0;
     gint64 deadline = 0;
     function<void(LanguageReply)> pending;
+
+    // A large quickfix list may not fit in the socket buffer. Keep at most
+    // one bounded frame in flight. Only a complete line can be applied by Vim.
+    string outgoing;
+    size_t sent = 0;
+    bool flush() {
+        if (outgoing.empty())
+            return true;
+        auto n = send(peer, outgoing.data() + sent, outgoing.size() - sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (n < 0)
+            return errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK;
+        if (!n)
+            return false;
+        sent += size_t(n);
+        if (sent == outgoing.size()) {
+            outgoing.clear();
+            sent = 0;
+        }
+        return true;
+    }
 
     void finish(LanguageReply result) { deliver(exchange(pending, {}), std::move(result)); }
     void receive_reply(string_view line) {
@@ -165,6 +189,18 @@ struct Viewer {
                     start = end + 1;
                     continue;
                 }
+                if (line.starts_with('N')) {
+                    if (line.size() > 48)
+                        return false;
+                    istringstream input{string(line.substr(1))};
+                    string extra;
+                    if (!(input >> position.ticket >> position.line >> position.column) || input >> extra ||
+                        (position.ticket && (position.line < 1 || position.column < 1)))
+                        return false;
+                    position_time = g_get_monotonic_time();
+                    start = end + 1;
+                    continue;
+                }
                 auto old_x = frame.x, old_y = frame.y;
                 string old_mode = frame.mode;
                 if (!frame.receive(line))
@@ -188,7 +224,8 @@ struct Viewer {
         if (listener >= 0)
             accept_vim(t->vte);
         bool changed = false;
-        bool connected = peer < 0 ? g_get_monotonic_time() - launched < 15 * G_USEC_PER_SEC : drain(changed);
+        bool connected =
+            peer < 0 ? g_get_monotonic_time() - launched < 15 * G_USEC_PER_SEC : (flush() && drain(changed));
         if (!connected) {
             finish({"offline"});
             if (peer >= 0)
@@ -196,8 +233,14 @@ struct Viewer {
             peer = -1;
             clean();
         }
-        if (pending && g_get_monotonic_time() > deadline)
+        if (pending && g_get_monotonic_time() > deadline) {
+            // A second request must never become the suffix of a partial one.
+            if (!outgoing.empty() && sent)
+                shutdown(peer, SHUT_RDWR);
+            outgoing.clear();
+            sent = 0;
             finish({"timeout"});
+        }
         bool visible = connected && last && g_get_monotonic_time() - last < 600000 && frame.fits(t->vte);
         if (visible) {
             auto *pty = vte_terminal_get_pty(t->vte);
@@ -229,6 +272,35 @@ struct Viewer {
         return connected;
     }
 };
+
+shared_ptr<Viewer> foreground(VteTerminal *vte) {
+    auto *handle = static_cast<weak_ptr<Viewer> *>(g_object_get_data(G_OBJECT(vte), viewer_key));
+    auto view = handle ? handle->lock() : nullptr;
+    auto *pty = vte_terminal_get_pty(vte);
+    if (!view || view->peer < 0 || !pty || tcgetpgrp(vte_pty_get_fd(pty)) != view->vim_pid ||
+        !vte_terminal_get_input_enabled(vte))
+        return {};
+    return view;
+}
+
+void request(VteTerminal *vte, char type, int action, unsigned ticket, string_view parameter,
+             function<void(LanguageReply)> reply) {
+    auto view = foreground(vte);
+    if (!view)
+        return deliver(std::move(reply), {"offline"});
+    if (view->pending)
+        return deliver(std::move(reply), {"busy"});
+    // A blocked editor must not apply a request after the UI reports a timeout.
+    auto command = type + to_string(++view->serial) + " " + to_string(action) + " " + to_string(ticket) +
+                   " " + to_string(g_get_real_time() / G_USEC_PER_SEC + 3) + " " + string(parameter) + "\n";
+    view->outgoing = std::move(command);
+    if (!view->flush()) {
+        shutdown(view->peer, SHUT_RDWR);
+        return deliver(std::move(reply), {"offline"});
+    }
+    view->deadline = g_get_monotonic_time() + 4 * G_USEC_PER_SEC;
+    view->pending = std::move(reply);
+}
 } // namespace
 
 bool vim::identifier(string_view name) {
@@ -242,30 +314,65 @@ bool vim::identifier(string_view name) {
 
 void vim::language_request(VteTerminal *vte, LanguageAction action, unsigned ticket, string_view name,
                            function<void(LanguageReply)> reply) {
-    auto *handle = static_cast<weak_ptr<Viewer> *>(g_object_get_data(G_OBJECT(vte), viewer_key));
-    auto view = handle ? handle->lock() : nullptr;
-    auto *pty = vte_terminal_get_pty(vte);
-    if (!view || view->peer < 0 || !pty || tcgetpgrp(vte_pty_get_fd(pty)) != view->vim_pid)
-        return deliver(std::move(reply), {"offline"});
-    if (view->pending)
-        return deliver(std::move(reply), {"busy"});
     if (action < LanguageAction::Inspect || action > LanguageAction::Rename ||
         (action == LanguageAction::Rename ? !identifier(name) : !name.empty()))
         return deliver(std::move(reply), {"invalid"});
-    // A short deadline also travels to Vim. A blocked editor must not apply
-    // an old confirmed edit after the UI has reported a timeout.
-    auto request = "T" + to_string(++view->serial) + " " + to_string(int(action)) + " " + to_string(ticket) +
-                   " " + to_string(g_get_real_time() / G_USEC_PER_SEC + 3) + " " +
-                   (name.empty() ? "-" : string(name)) + "\n";
-    auto n = send(view->peer, request.data(), request.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
-    if (n != ssize_t(request.size())) {
-        // Never append another frame to an incomplete command.
-        if (n > 0)
-            shutdown(view->peer, SHUT_RDWR);
-        return deliver(std::move(reply), {"offline"});
+    request(vte, 'T', int(action), ticket, name.empty() ? "-" : name, std::move(reply));
+}
+
+vim::Position vim::navigation_state(VteTerminal *vte) {
+    auto view = foreground(vte);
+    if (!view || g_get_monotonic_time() - view->position_time >= 600000)
+        return {};
+    return view->position;
+}
+
+void vim::navigate(VteTerminal *vte, IdeAction action, Position target, function<void(LanguageReply)> reply) {
+    if (action < IdeAction::GoTo || action > IdeAction::Quickfix || !target.ticket || target.line < 1 ||
+        target.column < 1)
+        return deliver(std::move(reply), {"invalid"});
+    request(vte, 'N', int(action), target.ticket, to_string(target.line) + ":" + to_string(target.column),
+            std::move(reply));
+}
+
+void vim::open_file(VteTerminal *vte, Position target, const string &path,
+                    function<void(LanguageReply)> reply) {
+    if (!target.ticket || target.line < 0 || target.column < 0 || (!target.line && target.column) ||
+        path.size() > 4095 || path.find('\0') != string::npos || !local::valid_path(path))
+        return deliver(std::move(reply), {"invalid"});
+    local::Fd file{local::lookup(path)};
+    struct stat info{};
+    if (file.fd < 0 || fstat(file.fd, &info) || !S_ISREG(info.st_mode))
+        return deliver(std::move(reply), {"invalid"});
+    if (target.line && !target.column)
+        target.column = 1;
+    // A single, validated path is data in this frame. Never send an Ex command.
+    request(vte, 'F', 0, target.ticket, to_string(target.line) + ":" + to_string(target.column) + " " + path,
+            std::move(reply));
+}
+
+void vim::publish_search(VteTerminal *vte, unsigned ticket, const vector<project_search::Match> &matches,
+                         function<void(LanguageReply)> reply) {
+    if (!ticket || matches.empty() || matches.size() > 500)
+        return deliver(std::move(reply), {"invalid"});
+    string payload;
+    for (const auto &match : matches) {
+        if (match.line < 1 || match.column < 1 || match.path.size() > 4095 ||
+            match.path.find('\0') != string::npos || !local::valid_path(match.path) ||
+            match.snippet.size() > 256 ||
+            !g_utf8_validate(match.snippet.data(), match.snippet.size(), nullptr))
+            return deliver(std::move(reply), {"invalid"});
+        for (auto *p = match.snippet.c_str(); *p; p = g_utf8_next_char(p))
+            if (local::unsafe(g_utf8_get_char(p)))
+                return deliver(std::move(reply), {"invalid"});
+        if (!payload.empty())
+            payload += '\t';
+        payload +=
+            match.path + '\t' + to_string(match.line) + '\t' + to_string(match.column) + '\t' + match.snippet;
+        if (payload.size() > 600 * 1024)
+            return deliver(std::move(reply), {"invalid"});
     }
-    view->deadline = g_get_monotonic_time() + 4 * G_USEC_PER_SEC;
-    view->pending = std::move(reply);
+    request(vte, 'Q', 0, ticket, payload, std::move(reply));
 }
 
 GtkWidget *vim_render_switch(VteTerminal *vte) {

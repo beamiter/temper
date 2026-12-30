@@ -1,5 +1,6 @@
 #include "vim_view.hpp"
 #include "ide.hpp"
+#include "project_search.hpp"
 #include <cassert>
 #include <filesystem>
 #include <fstream>
@@ -115,6 +116,157 @@ GtkWidget *child(GtkWidget *root, const char *caption) {
         if (auto *result = child(w, caption))
             return result;
     return nullptr;
+}
+
+void shortcuts() {
+    for (auto text : {"", "0", "-1", "+2", "1:0", "1:", ":2", "3:4:5", "2:3|q", "1\n", "1:\r3", "2147483648",
+                      "1:2147483648", "42abc", "４"})
+        assert(!vim::parse_position(text));
+    assert(!vim::parse_position(string_view("1\0", 2)));
+    auto pos = vim::parse_position(" 002 : 2147483647 ");
+    assert(pos && pos->line == 2 && pos->column == G_MAXINT && !pos->ticket);
+    assert(vim::parse_position("42")->column == 1);
+
+    Config cfg;
+    constexpr auto shifted = GDK_CONTROL_MASK | GDK_SHIFT_MASK;
+    assert(ide_shortcut(cfg, GDK_KEY_G, shifted) == IdeAction::GoTo);
+    assert(ide_shortcut(cfg, GDK_KEY_Left, GDK_ALT_MASK) == IdeAction::Back);
+    assert(ide_shortcut(cfg, GDK_KEY_Right, GDK_ALT_MASK) == IdeAction::Forward);
+    assert(ide_shortcut(cfg, GDK_KEY_F8, 0) == IdeAction::NextDiagnostic);
+    assert(ide_shortcut(cfg, GDK_KEY_F8, GDK_SHIFT_MASK) == IdeAction::PreviousDiagnostic);
+    assert(ide_shortcut(cfg, GDK_KEY_s, GDK_CONTROL_MASK) == IdeAction::Save);
+    assert(ide_shortcut(cfg, GDK_KEY_S, shifted) == IdeAction::SaveAll);
+    assert(ide_shortcut(cfg, GDK_KEY_W, shifted) == IdeAction::CloseBuffer);
+    assert(ide_shortcut(cfg, GDK_KEY_O, shifted) == IdeAction::OpenFileDialog);
+    for (auto key : {GDK_KEY_g, GDK_KEY_w, GDK_KEY_o, GDK_KEY_p})
+        assert(!ide_shortcut(cfg, key, GDK_CONTROL_MASK));
+    cfg.keybindings = {{"vim_goto_line", "F7"}, {"vim_next_diagnostic", ""}};
+    assert(!ide_shortcut(cfg, GDK_KEY_G, shifted) && !ide_shortcut(cfg, GDK_KEY_F8, 0));
+    assert(ide_shortcut(cfg, GDK_KEY_F7, 0) == IdeAction::GoTo);
+}
+
+void navigation(VteTerminal *vte, const string &dir) {
+    auto at = [vte](int line, int column) {
+        vim::Position pos;
+        assert(until([&] {
+            pos = vim::navigation_state(vte);
+            return pos.ticket && pos.line == line && pos.column == column;
+        }));
+        return pos;
+    };
+    auto request = [vte](IdeAction action, vim::Position target) {
+        string status;
+        vim::navigate(vte, action, target, [&](vim::LanguageReply reply) { status = reply.status; });
+        assert(until([&] { return !status.empty(); }));
+        return status;
+    };
+    auto first = at(1, 1);
+    auto destination = vim::Position{2, 4, first.ticket}; // second character of 第二行
+    assert(request(IdeAction::GoTo, destination) == "moved");
+    assert(request(IdeAction::Back, at(2, 4)) == "moved");
+    assert(request(IdeAction::GoTo, destination) == "changed");
+    assert(request(IdeAction::Forward, at(1, 1)) == "moved");
+    at(2, 4);
+    vte_terminal_feed_child(vte,
+                            ":call setqflist([{'bufnr':bufnr(), 'lnum':1,'col':2},"
+                            "{'bufnr':bufnr(), 'lnum':3,'col':3}])\rgg0",
+                            -1);
+    assert(request(IdeAction::NextDiagnostic, at(1, 1)) == "moved");
+    assert(request(IdeAction::NextDiagnostic, at(3, 3)) == "end");
+    assert(request(IdeAction::PreviousDiagnostic, at(3, 3)) == "moved");
+    auto current = at(1, 2);
+    vte_terminal_feed_child(vte, "i", -1);
+    assert(until([&] { return !vim::navigation_state(vte).ticket; }));
+    assert(request(IdeAction::Back, current) == "busy");
+    assert(request(IdeAction::Save, current) == "busy");
+    vte_terminal_feed_child(vte, "\033:set hidden\rgg0", -1);
+    auto open = [vte](vim::Position target, const string &path) {
+        string status;
+        vim::open_file(vte, target, path, [&](vim::LanguageReply reply) { status = reply.status; });
+        assert(until([&] { return !status.empty(); }));
+        return status;
+    };
+    auto original = at(1, 1);
+    string path = dir + "/汉 字  #% [file] |quit.txt";
+    ofstream(path) << "test\nhello\n";
+    filesystem::create_symlink(path, dir + "/link");
+    filesystem::create_directory_symlink(dir, dir + "/subdir");
+    for (const auto &bad : {dir, string("relative"), path + "\n", path + "\xff", dir + "/../example.txt",
+                            dir + "/link", dir + "/subdir/example.txt", path + '\0' + "tail"})
+        assert(open(original, bad) == "invalid");
+    assert(open({2, 5, original.ticket}, path) == "moved");
+    at(2, 5);
+    assert(request(IdeAction::CloseBuffer, original) == "changed");
+    vte_terminal_feed_child(vte, ":set nohidden\rA!\033", -1);
+    auto modified = at(2, 6);
+    assert(request(IdeAction::CloseBuffer, modified) == "modified");
+    assert(open({0, 0, modified.ticket}, dir + "/example.txt") == "modified");
+    auto contents = [&] {
+        ifstream file(path);
+        return string(istreambuf_iterator<char>(file), {});
+    };
+    assert(contents() == "test\nhello\n");
+    assert(request(IdeAction::Save, modified) == "moved");
+    assert(contents() == "test\nhello!\n");
+    vte_terminal_feed_child(vte, "A!\033", -1);
+    assert(request(IdeAction::SaveAll, at(2, 7)) == "moved");
+    assert(contents() == "test\nhello!!\n");
+    assert(request(IdeAction::CloseBuffer, at(2, 7)) == "moved");
+    vte_terminal_feed_child(vte, ":set hidden\rgg0", -1);
+    auto publish = [vte](unsigned ticket, const vector<project_search::Match> &items) {
+        string status;
+        vim::publish_search(vte, ticket, items, [&](vim::LanguageReply reply) { status = reply.status; });
+        assert(until([&] { return !status.empty(); }));
+        return status;
+    };
+    auto origin = at(1, 1);
+    string second = dir + "/搜索  文.txt";
+    ofstream(second) << "first\n第二行\n";
+    vector<project_search::Match> hits{{dir + "/example.txt", 1, " 搜  索 ", 2}, {second, 2, "", 4}};
+    assert(publish(first.ticket, hits) == "changed");
+    assert(publish(origin.ticket, hits) == "moved");
+    // A bad later row must not replace the valid list, even partially.
+    assert(publish(origin.ticket, {hits[0], {dir + "/missing", 2, "", 1}}) == "invalid");
+    assert(request(IdeAction::NextDiagnostic, origin) == "moved");
+    assert(request(IdeAction::PreviousDiagnostic, at(2, 4)) == "moved");
+    // Picking a result changes the native list index without another jump.
+    assert(open({2, 4, at(1, 2).ticket}, second) == "moved");
+    assert(request(IdeAction::PreviousDiagnostic, at(2, 4)) == "moved");
+    at(1, 2);
+    vte_terminal_feed_child(vte,
+                            ":let q = getqflist({'title':1,'items':1})\r"
+                            ":silent colder\r"
+                            ":call writefile([q.title,q.items[0].text,q.items[1].text,"
+                            "string(getqflist()[1].lnum)], 'search.txt')\rgg0",
+                            -1);
+    assert(until([&] {
+        ifstream report(dir + "/search.txt");
+        return string(istreambuf_iterator<char>(report), {}) == "Temper project search\n 搜  索 \n\n3\n";
+    }));
+    // :colder now owns the list. Even a matching location must leave its index alone.
+    assert(open({3, 3, at(1, 1).ticket}, hits[0].path) == "moved");
+    assert(request(IdeAction::NextDiagnostic, at(3, 3)) == "moved");
+    vte_terminal_feed_child(vte, "gg0", -1);
+    // Exceed a normal Unix socket send buffer with one complete 500-hit list.
+    auto nested = filesystem::path(dir) / string(210, 'a') / string(220, 'b');
+    filesystem::create_directories(nested);
+    auto long_path = (nested / "search.txt").string();
+    vector<project_search::Match> batch;
+    ofstream output(long_path);
+    for (int line = 1; line <= 500; ++line) {
+        batch.push_back({long_path, line, string(150, 'x'), 1});
+        output << batch.back().snippet << '\n';
+    }
+    output.close();
+    assert(publish(at(1, 1).ticket, batch) == "moved");
+    vte_terminal_feed_child(vte,
+                            ":call writefile([string(len(getqflist())),string(getqflist()[499].lnum)],"
+                            "'count.txt')\r",
+                            -1);
+    assert(until([&] {
+        ifstream report(dir + "/count.txt");
+        return string(istreambuf_iterator<char>(report), {}) == "500\n500\n";
+    }));
 }
 
 void language(VteTerminal *vte, GtkMenuButton *code, const string &dir) {
@@ -260,9 +412,15 @@ void mapped() {
         cerr << "No native Vim frame. Terminal reports:\n" << term->text() << endl;
         abort();
     }
+    navigation(term->vte, dir);
+    assert(until(active));
     Ink styled;
-    auto before = painted(view, &styled);
-    assert(styled.left && styled.tail);
+    unsigned before = 0;
+    assert(until([&] {
+        styled = {};
+        before = painted(view, &styled);
+        return styled.left && styled.tail;
+    }));
     auto send = [&](const char *keys) { vte_terminal_feed_child(term->vte, keys, -1); };
     send("AMODIFIED");
     assert(until([&] {
@@ -321,7 +479,7 @@ void mapped() {
     assert(until([&] { return !gtk_widget_get_visible(view); }));
     expect(":call win_execute(win_getid(2), 'setlocal conceallevel=0')\r", native_splits);
     send(":let g:panel = popup_create('floating help', {})\r");
-    assert(until([&] { return !gtk_widget_get_visible(view); }));
+    assert(until([&] { return !gtk_widget_get_visible(view) && !vim::navigation_state(term->vte).ticket; }));
     expect(":call popup_hide(g:panel)\r", native_splits);
     send(":call popup_show(g:panel)\r");
     assert(until([&] { return !gtk_widget_get_visible(view); }));
@@ -338,5 +496,6 @@ void mapped() {
 } // namespace
 int main() {
     parse();
+    shortcuts();
     mapped();
 }

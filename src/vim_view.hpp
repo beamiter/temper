@@ -1,4 +1,5 @@
 #pragma once
+#include "vim_position.hpp"
 #include <functional>
 #include <string>
 #include <string_view>
@@ -7,6 +8,10 @@
 #include <vte/vte.h>
 
 namespace temper {
+namespace project_search {
+struct Match;
+}
+enum class IdeAction;
 GtkWidget *vim_render_switch(VteTerminal *vte);
 
 namespace vim {
@@ -18,6 +23,14 @@ struct LanguageReply {
 bool identifier(std::string_view name);
 void language_request(VteTerminal *vte, LanguageAction action, unsigned ticket, std::string_view name,
                       std::function<void(LanguageReply)> reply);
+
+Position navigation_state(VteTerminal *vte);
+void navigate(VteTerminal *vte, IdeAction action, Position target, std::function<void(LanguageReply)> reply);
+void open_file(VteTerminal *vte, Position target, const std::string &absolute_path,
+               std::function<void(LanguageReply)> reply);
+
+void publish_search(VteTerminal *vte, unsigned ticket, const std::vector<project_search::Match> &matches,
+                    std::function<void(LanguageReply)> reply);
 
 struct Style {
     std::string fg, bg;

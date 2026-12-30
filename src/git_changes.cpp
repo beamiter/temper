@@ -1,5 +1,6 @@
 #include "git_changes.hpp"
 #include "file_access.hpp"
+#include "git_edit.hpp"
 #include "ui.hpp"
 
 #include <algorithm>
@@ -183,7 +184,9 @@ string display_line(const git_diff_line &line) {
     return result + "\n";
 }
 
-Preview difference(const string &before, const string &after) {
+Preview difference(Edit &edit) {
+    const auto &before = edit.before;
+    const auto &after = edit.after;
     for (auto *text : {&before, &after}) {
         if (!g_utf8_validate(text->data(), text->size(), nullptr) ||
             git_blob_data_is_binary(text->data(), text->size()))
@@ -209,6 +212,7 @@ Preview difference(const string &before, const string &after) {
             out.notice = limited;
             break;
         }
+        edit.hunks.push_back({{h->old_start, h->old_lines}, {h->new_start, h->new_lines}});
         out.hunks.push_back(line_number++);
         out.text += "@@ -" + to_string(h->old_start) + "," + to_string(h->old_lines) + " +" +
                     to_string(h->new_start) + "," + to_string(h->new_lines) + " @@\n";
@@ -290,7 +294,16 @@ Preview preview(const string &root, const string &head, const File &file) {
         if (file.change != 'D')
             after = file.area == Area::staged ? blob(scan.repo, match->new_file)
                                               : working_file((local::fs::path(root) / file.path).string());
-        return difference(before, after);
+        Edit edit;
+        edit.file = file;
+        edit.root = root;
+        edit.head = head;
+        edit.before = std::move(before);
+        edit.after = std::move(after);
+        auto out = difference(edit);
+        if (out.notice.empty() || (edit.before.empty() && edit.after.empty()))
+            prepare_edit(out, scan.repo, *match, std::move(edit));
+        return out;
     } catch (const runtime_error &e) {
         Preview out;
         out.notice = e.what();
@@ -322,59 +335,216 @@ void caption(GtkWidget *w, const string &text) {
     gtk_widget_set_tooltip_text(w, text.empty() ? nullptr : text.c_str());
 }
 
+GtkTextView *diff_view(GtkWidget *box) {
+    auto *view = GTK_TEXT_VIEW(gtk_text_view_new());
+    gtk_text_view_set_editable(view, false);
+    gtk_text_view_set_cursor_visible(view, false);
+    gtk_text_view_set_monospace(view, true);
+    gtk_text_view_set_left_margin(view, 10);
+    gtk_text_view_set_top_margin(view, 8);
+    gtk_text_view_set_bottom_margin(view, 8);
+    auto *buffer = gtk_text_view_get_buffer(view);
+    gtk_text_buffer_create_tag(buffer, "add", "foreground", "#90d9ad", nullptr);
+    gtk_text_buffer_create_tag(buffer, "remove", "foreground", "#ff978c", nullptr);
+    gtk_text_buffer_create_tag(buffer, "hunk", "foreground", "#8cc4ff", "weight", PANGO_WEIGHT_BOLD, nullptr);
+    gtk_text_buffer_create_tag(buffer, "current", "paragraph-background", "#274461", nullptr);
+    auto *scroller = add(box, scroll(GTK_WIDGET(view)));
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    return view;
+}
+
+void display_diff(GtkTextBuffer *buffer, const string &text) {
+    gtk_text_buffer_set_text(buffer, text.data(), text.size());
+    // Apply tags in runs, so a large addition stays a single GTK range.
+    GtkTextIter line;
+    gtk_text_buffer_get_start_iter(buffer, &line);
+    while (!gtk_text_iter_is_end(&line)) {
+        auto first = gtk_text_iter_get_char(&line);
+        auto begin = line;
+        while (gtk_text_iter_forward_line(&line) && gtk_text_iter_get_char(&line) == first) {
+        }
+        const char *tag = first == '+' ? "add" : first == '-' ? "remove" : first == '@' ? "hunk" : nullptr;
+        if (tag)
+            gtk_text_buffer_apply_tag_by_name(buffer, tag, &begin, &line);
+    }
+}
+
+string changes_count(size_t added, size_t removed) {
+    return "+" + to_string(added) + "   −" + to_string(removed);
+}
+
 struct Changes : enable_shared_from_this<Changes> {
     string cwd;
+    GtkWindow *window{};
     GtkWidget *panel{}, *repo{}, *refresh{}, *filter{}, *list{}, *count{}, *note{}, *title{}, *summary{},
-        *prev{}, *next{}, *position{};
+        *prev{}, *next{}, *position{}, *hunk_button{}, *file_button{}, *scope{};
     GtkTextView *view{};
     GtkTextBuffer *buffer{};
     Status files;
     vector<pair<size_t, GtkWidget *>> rows;
-    optional<File> selected;
+    optional<File> selected, restore;
+    shared_ptr<const Edit> edit;
     vector<int> hunks;
+    string completed;
     int current = 0;
     unsigned revision = 0, rendered = 0;
-    bool busy = false;
+    bool busy = false, writing = false;
 
-    void jump(int index) {
+    bool unstage() const { return selected && selected->area == Area::staged; }
+
+    bool available(bool one) const {
+        if (!selected || !edit || writing || busy || selected->area == Area::conflict)
+            return false;
+        if (!ranges::any_of(rows, [&](const auto &row) { return files.files[row.first] == *selected; }))
+            return false;
+        const char code = selected->change;
+        if (code == 'M')
+            return !hunks.empty() && current >= 0 && current < int(hunks.size());
+        return !one && (code == 'A' || code == 'D' || code == '?');
+    }
+
+    void actions() {
+        gtk_button_set_label(GTK_BUTTON(hunk_button), unstage() ? "Unstage hunk…" : "Stage hunk…");
+        gtk_button_set_label(GTK_BUTTON(file_button), unstage() ? "Unstage file…" : "Stage file…");
+        gtk_widget_set_sensitive(hunk_button, available(true));
+        gtk_widget_set_sensitive(file_button, available(false));
+    }
+
+    void message(const string &text, const char *style = nullptr) {
+        gtk_widget_remove_css_class(note, "bad");
+        gtk_widget_remove_css_class(note, "good");
+        styled(note, style);
+        caption(note, text);
+    }
+
+    void jump(int index, bool scroll_to_header = true) {
+        if (writing)
+            return;
         if (index >= 0 && index < int(hunks.size())) {
             current = index;
-            GtkTextIter at;
+            GtkTextIter at, end;
+            gtk_text_buffer_get_bounds(buffer, &at, &end);
+            gtk_text_buffer_remove_tag_by_name(buffer, "current", &at, &end);
             gtk_text_buffer_get_iter_at_line(buffer, &at, hunks[index]);
-            gtk_text_buffer_place_cursor(buffer, &at);
-            gtk_text_view_scroll_to_mark(view, gtk_text_buffer_get_insert(buffer), 0, true, 0, 0);
+            end = at;
+            gtk_text_iter_forward_to_line_end(&end);
+            gtk_text_buffer_apply_tag_by_name(buffer, "current", &at, &end);
+            if (scroll_to_header) {
+                gtk_text_buffer_place_cursor(buffer, &at);
+                gtk_text_view_scroll_to_mark(view, gtk_text_buffer_get_insert(buffer), 0, true, 0, 0);
+            }
         }
         string page =
             hunks.empty() ? "No hunks" : "Hunk " + to_string(current + 1) + " / " + to_string(hunks.size());
         gtk_label_set_text(GTK_LABEL(position), page.c_str());
         gtk_widget_set_sensitive(prev, !hunks.empty() && current > 0);
         gtk_widget_set_sensitive(next, current + 1 < int(hunks.size()));
+        actions();
+    }
+
+    void pick_hunk(double y) {
+        if (writing || busy || hunks.empty())
+            return;
+        int offset, top, height;
+        gtk_text_view_window_to_buffer_coords(view, GTK_TEXT_WINDOW_WIDGET, 0, int(y), nullptr, &offset);
+        GtkTextIter at;
+        gtk_text_view_get_line_at_y(view, &at, offset, nullptr);
+        gtk_text_view_get_line_yrange(view, &at, &top, &height);
+        if (offset < top || offset >= top + height || gtk_text_iter_is_end(&at))
+            return;
+        auto next = upper_bound(hunks.begin(), hunks.end(), gtk_text_iter_get_line(&at));
+        if (next != hunks.begin())
+            jump(int(next - hunks.begin()) - 1, false);
     }
 
     void show(Preview patch) {
-        gtk_text_buffer_set_text(buffer, patch.text.data(), patch.text.size());
-        // Apply tags in runs, so a large addition stays a single GTK range.
-        GtkTextIter line;
-        gtk_text_buffer_get_start_iter(buffer, &line);
-        while (!gtk_text_iter_is_end(&line)) {
-            auto first = gtk_text_iter_get_char(&line);
-            auto begin = line;
-            while (gtk_text_iter_forward_line(&line) && gtk_text_iter_get_char(&line) == first) {
-            }
-            const char *tag = first == '+'   ? "add"
-                              : first == '-' ? "remove"
-                              : first == '@' ? "hunk"
-                                             : nullptr;
-            if (tag)
-                gtk_text_buffer_apply_tag_by_name(buffer, tag, &begin, &line);
-        }
+        display_diff(buffer, patch.text);
+        edit = std::move(patch.edit);
         hunks = std::move(patch.hunks);
         current = 0;
         jump(0);
-        string stats = hunks.empty() ? "" : "+" + to_string(patch.added) + "   −" + to_string(patch.removed);
-        if (!patch.notice.empty())
-            stats += (stats.empty() ? "" : "    ") + patch.notice;
-        caption(summary, stats);
+        caption(summary, patch.notice);
+        caption(scope, hunks.empty() ? "" : "File   " + changes_count(patch.added, patch.removed));
+    }
+
+    void write(optional<size_t> hunk) {
+        const auto verb = unstage() ? "Unstaged " : "Staged ";
+        string result = verb + (hunk ? "hunk " + to_string(*hunk + 1) + " of " : string{}) + selected->path;
+        writing = true;
+        gtk_window_set_deletable(window, false);
+        for (auto *w : {filter, refresh, list, prev, next, hunk_button, file_button})
+            gtk_widget_set_sensitive(w, false);
+        message("Checking the preview and updating the index…");
+        local::background<string>(
+            panel, [target = edit, hunk] { return git_view::apply(target, hunk); },
+            [weak = weak_from_this(), result](string error) {
+                auto self = weak.lock();
+                if (!self || !gtk_widget_get_root(self->panel))
+                    return;
+                self->writing = false;
+                self->edit.reset(); // Always require a fresh preview after an attempted write.
+                gtk_window_set_deletable(self->window, true);
+                for (auto *w : {self->filter, self->refresh, self->list})
+                    gtk_widget_set_sensitive(w, true);
+                if (!error.empty()) {
+                    self->jump(self->current);
+                    self->message(error, "bad");
+                    return;
+                }
+                self->completed = result;
+                self->reload();
+            });
+    }
+
+    void confirm(bool one) {
+        if (!available(one))
+            return;
+        optional<size_t> target;
+        GtkTextIter first, end;
+        gtk_text_buffer_get_bounds(buffer, &first, &end);
+        if (one) {
+            target = size_t(current);
+            gtk_text_buffer_get_iter_at_line(buffer, &first, hunks[current]);
+            if (*target + 1 < hunks.size())
+                gtk_text_buffer_get_iter_at_line(buffer, &end, hunks[*target + 1]);
+        }
+        string text = take(gtk_text_buffer_get_text(buffer, &first, &end, true));
+        size_t added = 0, removed = 0;
+        for (size_t i = 0; i < text.size(); ++i)
+            if (!i || text[i - 1] == '\n') {
+                added += text[i] == '+';
+                removed += text[i] == '-';
+            }
+        string action = string(unstage() ? "Unstage " : "Stage ") + (one ? "hunk" : "file");
+        string range =
+            one ? "Hunk " + to_string(current + 1) + " of " + to_string(hunks.size()) : "Entire file";
+        auto *body = pad(column(10), 16);
+        auto *check = dialog(window, ("Confirm " + action).c_str(), 650, 420, body);
+        add(body, label(range + "    ·    " + changes_count(added, removed)));
+        add(body, label(unstage() ? "Remove the changes below from the index. Working files stay unchanged."
+                                  : "Add the changes below to the index. Working files stay unchanged.",
+                        "caption"));
+        // Keep even a long path available in full, without resizing the dialog.
+        display_diff(gtk_text_view_get_buffer(diff_view(body)),
+                     "Repository   " + files.root + "\nFile         " + selected->path + "\n\n" + text);
+        auto *buttons = add(body, row());
+        add(buttons, expand(label(files.head, "caption")));
+        auto *cancel = add(buttons, button("Cancel", [check] { gtk_window_destroy(check); }));
+        auto *accept = button(action, [weak = weak_from_this(), check, target, snapshot = edit,
+                                       file = *selected, stamp = revision] {
+            auto self = weak.lock();
+            if (!self || !gtk_widget_get_visible(GTK_WIDGET(check)))
+                return;
+            gtk_window_destroy(check);
+            if (!self->available(target.has_value()) || self->revision != stamp || self->selected != file ||
+                self->edit != snapshot || (target && size_t(self->current) != *target))
+                return;
+            self->write(target);
+        });
+        add(buttons, styled(accept, "suggested-action"));
+        gtk_window_set_default_widget(check, cancel);
+        gtk_window_set_focus(check, cancel);
+        gtk_window_present(check);
     }
 
     void request() {
@@ -383,9 +553,17 @@ struct Changes : enable_shared_from_this<Changes> {
             start();
     }
 
-    void select(size_t index) {
-        if (index >= files.files.size())
+    void scan_note() {
+        message(files.notice.empty()
+                    ? "Staged compares HEAD to the index. Unstaged compares the index to working files."
+                    : files.notice);
+    }
+
+    void select(size_t index, bool restoring = false) {
+        if (writing || index >= files.files.size())
             return;
+        if (!restoring)
+            scan_note();
         selected = files.files[index];
         for (auto [id, button] : rows) {
             if (index == id)
@@ -400,6 +578,8 @@ struct Changes : enable_shared_from_this<Changes> {
     }
 
     void render() {
+        if (writing)
+            return;
         ++rendered;
         rows.clear();
         clear(list);
@@ -438,19 +618,35 @@ struct Changes : enable_shared_from_this<Changes> {
         }
         caption(count, found > rows.size() ? "Showing 150 of " + to_string(found) + " · Filter to narrow"
                                            : to_string(found) + (found == 1 ? " change" : " changes"));
+        actions();
     }
 
     void show(Status result) {
         files = std::move(result);
         caption(repo, (files.head.empty() ? "" : files.head + "    ·    ") + files.root);
-        caption(note,
-                files.notice.empty()
-                    ? "Staged compares HEAD to the index. Unstaged shows raw working files against the index."
-                    : files.notice);
+        if (!completed.empty()) {
+            message(completed + (files.notice.empty() ? "" : "    ·    " + files.notice), "good");
+            completed.clear();
+        } else {
+            scan_note();
+        }
         caption(title, files.files.empty() ? files.notice : "Select a file to view its changes");
         gtk_widget_set_sensitive(refresh, true);
         gtk_widget_set_sensitive(filter, true);
         render();
+        // A full stage or unstage usually moves the path to another group.
+        // A partial update prefers the remaining changes in the same group.
+        if (auto old = std::exchange(restore, nullopt)) {
+            for (bool same : {true, false})
+                for (auto [index, button] : rows) {
+                    const auto &file = files.files[index];
+                    if (file.path == old->path && (!same || file.area == old->area)) {
+                        select(index, true);
+                        gtk_widget_grab_focus(button);
+                        return;
+                    }
+                }
+        }
         gtk_widget_grab_focus(filter);
     }
 
@@ -480,15 +676,16 @@ struct Changes : enable_shared_from_this<Changes> {
     }
 
     void reload() {
-        if (!gtk_widget_get_sensitive(refresh))
+        if (writing || !gtk_widget_get_sensitive(refresh))
             return;
+        restore = selected;
         selected.reset();
         files = {};
         render();
         show(Preview{});
         caption(title, "Reading Git status…");
         caption(repo, "");
-        caption(note, "");
+        message(completed);
         gtk_widget_set_sensitive(refresh, false);
         gtk_widget_set_sensitive(filter, false);
         request();
@@ -502,9 +699,9 @@ void git_changes(GtkWindow *parent, const string &cwd) {
     auto state = make_shared<Changes>();
     state->cwd = cwd;
     auto *panel = state->panel = pad(column(10), 14);
-    auto *window = dialog(parent, "Git changes", 980, 630, panel);
+    auto *window = state->window = dialog(parent, "Git changes", 980, 630, panel);
     auto *header = add(panel, row(12));
-    add(header, label("Read only", "caption"));
+    add(header, label("Git", "caption"));
     state->repo = add(header, expand(label("")));
     state->refresh = add(header, button("Refresh", [state] { state->reload(); }, "Refresh Git status (F5)"));
     auto *split = GTK_PANED(add(panel, expand(gtk_paned_new(GTK_ORIENTATION_HORIZONTAL), true)));
@@ -522,6 +719,7 @@ void git_changes(GtkWindow *parent, const string &cwd) {
     gtk_paned_set_end_child(split, right);
     state->title = add(right, label(""));
     auto *bar = add(right, row());
+    state->scope = add(bar, label("", "caption"));
     state->summary = add(bar, expand(label("", "caption")));
     state->prev = add(bar, icon("go-up-symbolic", "Previous hunk (Shift+F7)",
                                 [state] { state->jump(state->current - 1); }));
@@ -529,31 +727,47 @@ void git_changes(GtkWindow *parent, const string &cwd) {
     gtk_label_set_ellipsize(GTK_LABEL(state->position), PANGO_ELLIPSIZE_NONE);
     state->next =
         add(bar, icon("go-down-symbolic", "Next hunk (F7)", [state] { state->jump(state->current + 1); }));
-    auto *view = state->view = GTK_TEXT_VIEW(gtk_text_view_new());
-    gtk_text_view_set_editable(view, false);
-    gtk_text_view_set_cursor_visible(view, false);
-    gtk_text_view_set_monospace(view, true);
-    gtk_text_view_set_left_margin(view, 10);
-    gtk_text_view_set_top_margin(view, 8);
-    gtk_text_view_set_bottom_margin(view, 8);
-    auto *buffer = state->buffer = gtk_text_view_get_buffer(view);
-    gtk_text_buffer_create_tag(buffer, "add", "foreground", "#90d9ad", nullptr);
-    gtk_text_buffer_create_tag(buffer, "remove", "foreground", "#ff978c", nullptr);
-    gtk_text_buffer_create_tag(buffer, "hunk", "foreground", "#8cc4ff", "weight", PANGO_WEIGHT_BOLD, nullptr);
-    auto *scroller = add(right, scroll(GTK_WIDGET(view)));
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
-    state->note = add(panel, label("", "caption"));
+    state->view = diff_view(right);
+    state->buffer = gtk_text_view_get_buffer(state->view);
+    // Observe the press before GtkTextView starts its own selection. Never
+    // claim the sequence, move the insertion mark or scroll during a drag.
+    auto *click = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), GDK_BUTTON_PRIMARY);
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(click), GTK_PHASE_CAPTURE);
+    g_signal_connect(click, "pressed",
+                     G_CALLBACK(+[](GtkGestureClick *, int presses, double, double y, gpointer data) {
+                         if (presses == 1)
+                             static_cast<Changes *>(data)->pick_hunk(y);
+                     }),
+                     state.get());
+    gtk_widget_add_controller(GTK_WIDGET(state->view), GTK_EVENT_CONTROLLER(click));
+    auto *footer = add(panel, row(8));
+    state->note = add(footer, expand(label("", "caption")));
+    state->hunk_button = add(footer, button(
+                                         "Stage hunk…", [state] { state->confirm(true); },
+                                         "Review the highlighted hunk before changing the index"));
+    state->file_button = add(footer, button(
+                                         "Stage file…", [state] { state->confirm(false); },
+                                         "Review all changes to this file before changing the index"));
 
     connect(state->filter, "changed", [state] { state->render(); });
     connect(state->filter, "activate", [state] {
         if (!state->rows.empty())
             state->select(state->rows.front().first);
     });
+    g_signal_connect(window, "close-request", G_CALLBACK(+[](GtkWindow *, gpointer data) -> gboolean {
+                         return static_cast<Changes *>(data)->writing;
+                     }),
+                     state.get());
     auto *keys = gtk_event_controller_key_new();
+    // Intercept Escape before ui::dialog's default destroy handler.
+    gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
     g_signal_connect(keys, "key-pressed",
                      G_CALLBACK(+[](GtkEventControllerKey *, guint key, guint, GdkModifierType mods,
                                     gpointer data) -> gboolean {
                          auto *self = static_cast<Changes *>(data);
+                         if (self->writing && key == GDK_KEY_Escape)
+                             return true;
                          mods = GdkModifierType(mods & gtk_accelerator_get_default_mod_mask());
                          if (key == GDK_KEY_F5 && !mods)
                              self->reload();
