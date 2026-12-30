@@ -4,7 +4,7 @@ Temper 是用 C++20、GTK 4 和 VTE 写的 Linux 桌面终端，参考 [Anvil](h
 
 ![Temper 中的命令卡片、Git 状态与 Winter 壁纸](docs/temper.png)
 
-当前版本为 0.1.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Shared Eva、JWM 手机配对、原生 Vim9 GUI、跨应用任务协议和终端多媒体。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
+当前版本为 0.2.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Shared Eva、JWM 手机配对、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
 
 ## 构建与安装
 
@@ -42,6 +42,8 @@ make -j4
 
 在 Block 或 Chat 视图中，从一条命令的标题拖到另一条命令的标题，可按显示顺序复制或审阅多条记录。查找窗口的 **Preview** 可以逐处高亮打开查找时已完成的命令和输出，保留终端选区。按住 Ctrl 滚动鼠标滚轮可以独立调整顶部栏与侧栏、终端内容的字号。
 
+用 `temper --ide PATH` 或 Ctrl+Alt+I 打开 Vim 9 时，GTK/Pango 会绘制普通缓冲区的文本、语法颜色和光标。输入和保存仍交给 Vim。分屏、弹窗、折叠等复杂视图自动切回 VTE。在 Shell 手动运行 `vim` 不会启用这层绘制。
+
 在 Vim 工具栏里可快速打开文件、搜索整个项目、切换缓冲区和分屏。点击 **Build** 后核对项目目录与命令，再点 **Run build** 启动本地构建。构建时可取消，结束后可从编译消息跳到项目内的文件位置。
 
 在命令面板中试试 `@within:24h exit:1`、`壁纸：极光`、`Open notebook` 和 `Review and compare command output`。历史与工作流会回填命令，按回车后才执行。标签筛选支持 `panes:2+ -is:active`、`状态：标记` 等条件。按住 Ctrl 点击终端输出中的本地路径，确认后可按行列预览文件。
@@ -50,7 +52,11 @@ make -j4
 
 在本地任务队列中给命令添加验证步骤，逐条审阅并批准后点击启动。**Save list** 按工作目录把命令和验证步骤以明文保存到本机。重新载入后需要再次批准，运行日志与批准状态不会保存。
 
-按 Ctrl+Shift+S 选择主机，可连接交互终端或通过 **Browse files via SFTP** 浏览目录和预览文本。打开命令面板搜索 `Remote desktop` 可启动 JWM 独立查看器。默认只读，剪贴板共享关闭。关闭控制面板会断开查看器。
+按 Ctrl+Shift+S 选择主机，可连接交互终端或通过 **Browse files via SFTP** 浏览目录和预览文本。可以单独勾选 OpenSSH 连接复用，再按需开启自动重连。远程主机配置中相应字段为 `multiplex` 和 `reconnect`，默认关闭。重连仅在已观察到的主连接套接字消失且 SSH 异常退出时触发，最多尝试三次，可在倒计时期间取消。重连不会重放输入。
+
+新建本地 Shell 默认显示 SIXEL、Kitty 直接传输的图片，以及 OSC 1337 内联 PNG、JPEG、GIF 和短视频。MP4 与 WebM 静音预览需要 `/usr/bin/ffmpeg`。按 F12 可查看媒体支持情况。在设置里关闭内联媒体或设置 `terminal_media = false` 后，新建窗格直接使用 VTE。
+
+打开命令面板搜索 `Remote desktop` 可启动 JWM 独立查看器。默认只读，剪贴板共享关闭。关闭控制面板会断开查看器。
 
 ## 配置和诊断
 
@@ -97,7 +103,7 @@ xvfb-run -a make -j4 check
 make check-gui
 ```
 
-测试包含真实交互式 Bash、命令历史、配置与恢复、四种 Shell 补全入口、查找与提取、输出比较和导出、笔记本、工作流、壁纸、嵌套分屏、对话库和任务列表。SFTP 使用本地文件样例，JWM 使用模拟查看器。图形测试使用独立的用户目录。
+测试包含真实交互式 Bash、命令历史、配置与恢复、四种 Shell 补全入口、查找与提取、输出比较和导出、笔记本、工作流、壁纸、嵌套分屏、对话库和任务列表。Vim 测试检查语法着色、编辑和保存。媒体测试检查图像像素与帧更新。SSH 使用模拟客户端，SFTP 使用本地文件样例，JWM 使用模拟查看器。图形测试使用独立的用户目录。
 
 ## 许可证
 

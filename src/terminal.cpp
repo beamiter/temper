@@ -1,4 +1,5 @@
 #include "terminal.hpp"
+#include "media.hpp"
 #include "shells.hpp"
 #include "ui.hpp"
 #include <algorithm>
@@ -70,6 +71,7 @@ Terminal::Terminal() : vte(VTE_TERMINAL(g_object_ref_sink(vte_terminal_new()))) 
 
 Terminal::~Terminal() {
     g_signal_handlers_disconnect_by_data(vte, this);
+    detach_media(vte);
     g_cancellable_cancel(cancel_);
     g_object_unref(cancel_);
     if (source_)
@@ -125,6 +127,33 @@ void Terminal::spawn(string cwd, vector<string> argv, bool integrate) {
         args.push_back(arg.c_str());
     args.push_back(nullptr);
     using Weak = weak_ptr<Terminal>;
+    if (auto *pty = media_pty(vte)) {
+        vte_pty_spawn_with_fds_async(
+            pty, cwd_.c_str(), args.data(), env.data(), fds.data(), int(fds.size()), mapped.data(),
+            int(mapped.size()), G_SPAWN_SEARCH_PATH, nullptr, nullptr, nullptr, 10000, cancel_,
+            [](GObject *source, GAsyncResult *result, gpointer data) {
+                unique_ptr<Weak> weak(static_cast<Weak *>(data));
+                auto t = weak->lock();
+                GPid pid = 0;
+                g_autoptr(GError) error = nullptr;
+                if (!vte_pty_spawn_finish(VTE_PTY(source), result, &pid, &error)) {
+                    if (t) {
+                        string message = string("Could not start terminal: ") + error->message + "\r\n";
+                        vte_terminal_feed(t->vte, message.data(), message.size());
+                    }
+                    return;
+                }
+                if (!t) {
+                    g_child_watch_add(pid, [](GPid p, int, gpointer) { g_spawn_close_pid(p); }, nullptr);
+                    return;
+                }
+                t->pid_ = pid;
+                start_media(t->vte);
+                vte_terminal_watch_child(t->vte, pid);
+            },
+            new Weak(weak_from_this()));
+        return;
+    }
     vte_terminal_spawn_with_fds_async(
         vte, VTE_PTY_DEFAULT, cwd_.c_str(), args.data(), env.data(), fds.data(), int(fds.size()),
         mapped.data(), int(mapped.size()), G_SPAWN_SEARCH_PATH, nullptr, nullptr, nullptr, 10000, cancel_,
@@ -268,7 +297,9 @@ bool Terminal::busy() const {
         return false;
     if (explicit_command_ || begin_)
         return true;
-    auto *pty = vte_terminal_get_pty(vte);
+    auto *pty = media_pty(vte);
+    if (!pty)
+        pty = vte_terminal_get_pty(vte);
     auto fg = pty ? tcgetpgrp(vte_pty_get_fd(pty)) : -1;
     return fg > 0 && fg != pid_;
 }

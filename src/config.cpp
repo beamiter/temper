@@ -75,6 +75,7 @@ template <class C, class Visitor> void fields(C &c, Visitor visit) {
     visit("opacity", c.opacity);
     visit("command_history_enabled", c.command_history_enabled);
     visit("notify_long_blocks", c.notify_long_blocks);
+    visit("terminal_media", c.terminal_media);
     visit("workspace_wallpaper", c.workspace_wallpaper);
     visit("wallpaper_animation", c.wallpaper_animation);
     visit("show_welcome_on_startup", c.show_welcome_on_startup);
@@ -479,7 +480,7 @@ int parse_cli(int argc, char **argv, Launch &launch) try {
         if (utility == "--help" || utility == "-h")
             std::cout << help;
         else if (utility == "--version" || utility == "-V")
-            std::cout << "temper 0.1.0\n";
+            std::cout << "temper 0.2.0\n";
         else if (utility == "--config-path" || utility == "--print-config-path")
             std::cout << launch.config << '\n';
         else if (utility == "--print-default-config")

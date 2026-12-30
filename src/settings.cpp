@@ -110,6 +110,7 @@ void Window::settings() {
     f.group("New tabs");
     f.select("Default view", &Config::terminal_mode, {"unified", "shell", "block", "chat"});
     f.text("Shell", &Config::shell);
+    f.toggle("Inline media in new local shells", &Config::terminal_media);
     f.toggle("Show welcome on startup", &Config::show_welcome_on_startup);
     f.group("Text and color");
     f.select("Theme", &Config::theme, themes());

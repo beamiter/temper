@@ -1,6 +1,7 @@
 #include "ide.hpp"
 #include "ide_build.hpp"
 #include "ui.hpp"
+#include "vim_view.hpp"
 #include <algorithm>
 #include <fcntl.h>
 #include <filesystem>
@@ -293,6 +294,7 @@ GtkWidget *ide_toolbar(shared_ptr<Terminal> term, GtkWindow *parent) {
     gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(scroller), true);
     auto *controls = row(1);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), controls);
+    add(controls, vim_render_switch(term->vte));
     add(controls,
         icon("folder-open-symbolic", "Quick open in Vim", [term, parent] { project(term, parent, false); }));
     add(controls,

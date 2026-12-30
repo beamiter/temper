@@ -1,4 +1,5 @@
 #include "diagnostics.hpp"
+#include "media.hpp"
 #include <fstream>
 #include <sstream>
 #include <sys/resource.h>
@@ -79,7 +80,11 @@ void diagnostics(GtkWindow *win, const std::vector<std::unique_ptr<Tab>> &groups
                to_string(vte_terminal_get_char_width(vte)) + " × " +
                    to_string(vte_terminal_get_char_height(vte)) + " px");
         metric(focus, "Unread blocks", to_string(active->unread));
-        metric(focus, "SIXEL", vte_terminal_get_enable_sixel(vte) ? "Enabled" : "Unavailable");
+        metric(focus, "Inline media", media_pty(vte) ? to_string(media_images(vte)) + " retained" : "Off");
+        metric(focus, "SIXEL",
+               vte_terminal_get_enable_sixel(vte) ? "Native VTE"
+               : media_pty(vte)                   ? "Temper"
+                                                  : "Unavailable");
     }
     auto *process = section("Process");
     metric(process, "GTK",

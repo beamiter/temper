@@ -1,6 +1,9 @@
 #pragma once
 #include "terminal.hpp"
 
+#include <vector>
+
 namespace temper {
+void ide_native(const std::shared_ptr<Terminal> &term, GtkOverlay *surface, std::vector<std::string> &argv);
 GtkWidget *ide_toolbar(std::shared_ptr<Terminal> term, GtkWindow *parent);
-}
+} // namespace temper

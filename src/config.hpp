@@ -16,6 +16,7 @@ struct Config {
     std::string chrome_font_size = "14px";
     double chrome_pixels() const;
     bool command_history_enabled = true, notify_long_blocks = true;
+    bool terminal_media = true;
     bool workspace_wallpaper = true, wallpaper_animation = true;
     bool show_welcome_on_startup = true, sidebar_visible = true, bottom_bar = true;
     bool ai_enabled = true, ai_share_command_context = false, eva_companion_enabled = true;

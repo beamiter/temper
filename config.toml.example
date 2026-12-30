@@ -8,6 +8,7 @@ chrome_font_scale = 1.0
 chrome_font_size = "14px" # sidebar and top bar, also accepts pt
 theme = "tokyo-night"
 opacity = 1.0
+terminal_media = true # inline images and clips in new local shells
 scrollback = 5000
 max_visible_blocks = 200
 
@@ -41,6 +42,8 @@ ai_max_tokens = 1024
 # user = "dev"
 # host = "dev.example.org"
 # ssh_args = ["-p", "2222"]
+# multiplex = true  # reuse a private OpenSSH connection
+# reconnect = true  # requires multiplex and a confirmed previous connection
 
 [keybindings]
 # new_tab = "Ctrl+Shift+T"

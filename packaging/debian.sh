@@ -24,7 +24,7 @@ Priority: optional
 Maintainer: beamiter <beamiter@users.noreply.github.com>
 Homepage: https://github.com/beamiter/temper
 Depends: bash, adwaita-icon-theme, libgtk-4-1 (>= 4.18), libvte-2.91-gtk4-0 (>= 0.80), libpango-1.0-0, libgdk-pixbuf-2.0-0, libcairo2, libtomlplusplus3t64, libjson-glib-1.0-0, libglib2.0-0t64 (>= 2.84), libyaml-0-2, libcurl4t64, libgit2-1.9, libstdc++6 (>= 14), libgcc-s1, libc6 (>= 2.41)
-Suggests: vim, tmux, openssh-client, gvfs-backends, fonts-noto-cjk
+Suggests: ffmpeg, vim, tmux, openssh-client, gvfs-backends, fonts-noto-cjk
 Description: GTK terminal with split panes and command history
  Compare and export command output, work in multiple shells, preview
  files, and run notebooks from one window.

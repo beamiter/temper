@@ -1,6 +1,7 @@
 #include "files.hpp"
 #include "ide.hpp"
 #include "links.hpp"
+#include "media.hpp"
 #include "tab_filter.hpp"
 #include "window.hpp"
 #include <algorithm>
@@ -121,6 +122,10 @@ Pane *Window::make_pane(Tab *tab, string mode, string dir, Strings args) {
         this, nullptr);
     gtk_overlay_set_child(surface, base);
     gtk_overlay_add_overlay(surface, v);
+    if (!launch.safe && !args.empty() && args.front() == "vim" && (args.size() == 1 || args[1] == "--"))
+        ide_native(p->term, surface, args);
+    if (!launch.safe && cfg.terminal_media && !p->external)
+        attach_media(p->term->vte, surface);
     gtk_overlay_set_measure_overlay(surface, v, true);
     gtk_paned_set_end_child(GTK_PANED(p->divider), GTK_WIDGET(surface));
     vte_terminal_set_clear_background(p->term->vte, false);
