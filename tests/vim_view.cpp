@@ -346,12 +346,28 @@ call timer_start(25, 'Replace', {'repeat': -1})
         -1);
     home = at(1, 1);
     auto old = list(vim::Source::FileIssues, home.ticket);
-    assert(old.items.size() == 1 && old.items[0].text == "previous");
+    assert(old.error.empty() && old.items.size() == 2);
+    assert(old.items[0].text == "-  previous" && old.items[0].line == 1 && old.items[0].column == 2);
+    assert(old.items[1].text == "-  note sample  ·  Location list" && old.items[1].line == 3 &&
+           old.items[1].column == 4);
+    auto peek = [&](const vim::Target &target) {
+        optional<vim::Peek> result;
+        vim::preview_choice(vte, home.ticket, target, [&](vim::Peek reply) { result = std::move(reply); });
+        assert(until([&] { return result.has_value(); }));
+        assert(vim::same_context(vte, home.ticket));
+        return std::move(*result);
+    };
+    auto before = peek(old.items[0]);
+    assert(before.error.empty() && !before.modified && before.line == 1 && before.lines.size() >= 3);
     // A plugin may mutate the list without moving the cursor or entering
     // command mode. This must invalidate the selection, not the view token.
     ofstream(dir + "/replace-now") << "ready\n";
     assert(until([&] { return filesystem::exists(dir + "/changed.txt"); }));
     assert(vim::same_context(vte, home.ticket));
+    // Replacing quickfix must not invalidate the unchanged location list.
+    assert(!peek(old.items[0]).error.empty());
+    auto local = peek(old.items[1]);
+    assert(local.error.empty() && local.line == 3 && local.lines == before.lines);
     assert(select(old.items[0], home.ticket) == "changed");
     auto refreshed = list(vim::Source::Quickfix, home.ticket);
     assert(refreshed.items.size() == 1 && refreshed.items[0].text == "updated");
