@@ -180,6 +180,35 @@ def exercise(proc, home, reader, args):
         focus(main)
         assert history() == COMMANDS + [cleared]
         print("PASS rejected an erased terminal row and kept its preview", flush=True)
+
+        # Reflow can move the first of two identical transcripts into the
+        # exact row the second used to occupy. Matching text alone is unsafe.
+        for command in [r"printf '%0*d\n' $((COLUMNS - 3)) 0",
+                        "echo same", "echo same", "echo after", "seq 1 90"]:
+            text(command)
+            key("Return")
+            time.sleep(.45)
+        xdo("windowsize", "--sync", main, 905, 835)
+        time.sleep(.7)
+        win = open_preview("/^same$/", False)
+        key("F3")
+        assert copy().strip() == "same"
+        key("alt+j")
+        time.sleep(.3)
+        assert visible(FIND) == win, "Stale row accepted after identical output reflowed"
+        capture(win, "reflow")
+        key("Escape")
+        focus(main)
+        text("echo fresh-output")
+        key("Return")
+        wait(lambda: "echo fresh-output" in history(), "New command missing")
+        time.sleep(.3)
+        win = open_preview("/^fresh-output$/", False)
+        assert copy().strip() == "fresh-output"
+        key("alt+j")
+        wait(lambda: not visible(FIND), "Fresh command rejected after resize")
+        focus(main)
+        print("PASS duplicate rows rejected after reflow and fresh output accepted", flush=True)
     else:
         # Bookmark the second result, not the latest completed command.
         # Move to the first match and verify its card including actual output.

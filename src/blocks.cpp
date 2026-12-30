@@ -330,7 +330,8 @@ void jump(Pane *p) {
         graphene_rect_t bounds;
         if (w && gtk_widget_compute_bounds(w, p->list, &bounds))
             gtk_adjustment_set_value(a, bounds.origin.y);
-    } else if (p->index < int(p->rows.size()) && p->rows[p->index] >= 1) {
+    } else if (p->index < int(p->rows.size()) && p->rows[p->index] >= 1 &&
+               p->term->row_current(p->blocks[p->index].id)) {
         gtk_adjustment_set_value(a, p->rows[p->index] - 1);
     }
 }
@@ -529,8 +530,8 @@ void Window::navigate(Pane *p, int index, bool keep_review) {
         p->unread = 0;
     } else {
         p->index = index;
-        if (!cards(p) &&
-            (p->rows[index] < 1 || p->rows[index] - 1 < gtk_adjustment_get_lower(scroll_offset(p))))
+        if (!cards(p) && (!p->term->row_current(p->blocks[index].id) || p->rows[index] < 1 ||
+                          p->rows[index] - 1 < gtk_adjustment_get_lower(scroll_offset(p))))
             notify("Position no longer available. Open Review for the snapshot.");
     }
     if (auto *r = range(p))

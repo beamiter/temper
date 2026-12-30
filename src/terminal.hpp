@@ -30,12 +30,15 @@ class Terminal : public std::enable_shared_from_this<Terminal> {
     std::string title() const;
     std::string text() const;
     void note_input();
+    // Row numbers are absolute VTE coordinates from one column layout.
+    bool row_current(std::uint64_t record);
     void paste(const std::string &) const;
     std::function<void(Block, long)> completed;
     std::function<void(int)> exited;
     std::function<void()> started;
 
   private:
+    void observe_columns();
     void consume();
     void event(const std::vector<std::string> &fields);
     void finish(Block block, long first, unsigned sequence, unsigned attempts = 0);
@@ -43,6 +46,8 @@ class Terminal : public std::enable_shared_from_this<Terminal> {
     int pipe_ = -1, pid_ = 0;
     bool explicit_command_ = false, private_record_ = false;
     long first_ = -1;
+    long columns_ = 0;
+    unsigned reflow_through_ = 0;
     gint64 begin_ = 0;
     guint source_ = 0, sequence_ = 0;
     GCancellable *cancel_ = g_cancellable_new();

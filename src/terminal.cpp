@@ -60,6 +60,8 @@ Terminal::Terminal() : vte(VTE_TERMINAL(g_object_ref_sink(vte_terminal_new()))) 
     vte_terminal_set_word_char_exceptions(vte, "-#%&+,./=?@_~:");
     vte_terminal_set_size(vte, 80, 24);
     gtk_widget_set_focusable(widget(), true);
+    g_signal_connect(vte, "contents-changed",
+                     G_CALLBACK(+[](VteTerminal *, Terminal *t) { t->observe_columns(); }), this);
     g_signal_connect(vte, "child-exited", G_CALLBACK(+[](VteTerminal *, int status, Terminal *t) {
                          t->pid_ = 0;
                          // The GUI may remove the last reference as part of closing a pane.
@@ -205,6 +207,23 @@ void Terminal::spawn(string cwd, vector<string> argv, bool integrate, int direct
         new Weak(weak_from_this()));
 }
 
+void Terminal::observe_columns() {
+    auto cols = vte_terminal_get_column_count(vte);
+    if (cols == columns_)
+        return;
+    // A wrapped line above a command may move a different, identical
+    // command into the recorded row. Never reuse pre-reflow coordinates,
+    // including records brought back by Undo or a resize back to the old width.
+    if (columns_)
+        reflow_through_ = sequence_;
+    columns_ = cols;
+}
+
+bool Terminal::row_current(std::uint64_t record) {
+    observe_columns();
+    return record > reflow_through_ && record <= sequence_;
+}
+
 void Terminal::note_input() {
     if (begin_)
         return;
@@ -241,6 +260,7 @@ void Terminal::consume() {
 
 void Terminal::event(const vector<string> &fields) {
     if (fields[0] == "B") {
+        observe_columns();
         ++sequence_;
         private_record_ = false;
         before_ = fields[1];

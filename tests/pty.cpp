@@ -25,6 +25,7 @@ int main() {
     }
     auto t = std::make_shared<Terminal>();
     auto *window = GTK_WINDOW(gtk_window_new());
+    gtk_window_set_default_size(window, 830, 450);
     gtk_window_set_child(window, t->widget());
     gtk_window_present(window);
     std::vector<Block> blocks;
@@ -78,6 +79,24 @@ int main() {
         if (!until([&] { return blocks.size() == count + 1; }) || blocks.back().output != expected)
             return 9;
     }
+    // Even returning to the same width cannot authenticate old row numbers.
+    // Do not consult row_current between the two resizes.
+    auto old_id = blocks.back().id;
+    auto cols = vte_terminal_get_column_count(t->vte);
+    if (!t->row_current(old_id) || t->row_current(0))
+        return 12;
+    gtk_window_set_default_size(window, 530, 450);
+    if (!until([&] { return vte_terminal_get_column_count(t->vte) < cols; }))
+        return 13;
+    gtk_window_set_default_size(window, 830, 450);
+    if (!until([&] { return vte_terminal_get_column_count(t->vte) == cols; }) || t->row_current(old_id))
+        return 14;
+    auto count_after_resize = blocks.size();
+    send("echo fresh\r");
+    if (!until([&] { return blocks.size() == count_after_resize + 1; }) ||
+        !t->row_current(blocks.back().id) || t->row_current(old_id))
+        return 15;
+
     // Block view grows while a command runs and shrinks after it completes.
     // Exercise short commands under the same repeated PTY size changes.
     t->started = [&] { vte_terminal_set_size(t->vte, 80, 28); };

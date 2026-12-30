@@ -76,7 +76,7 @@ int verified_row(Pane *p, long row) {
         return -1;
     long prompt;
     vte_terminal_get_cursor_position(vte, nullptr, &prompt);
-    return block_menu::locate(
+    int index = block_menu::locate(
         p->blocks, p->rows, row, long(gtk_adjustment_get_lower(a)), prompt,
         [vte, prompt](long start, long end) {
             if (start == prompt)
@@ -84,6 +84,7 @@ int verified_row(Pane *p, long row) {
                                                                vte_terminal_get_column_count(vte), nullptr));
             return take(vte_terminal_get_text_range_format(vte, VTE_FORMAT_TEXT, start, 0, end, 0, nullptr));
         });
+    return index >= 0 && p->term->row_current(p->blocks[index].id) ? index : -1;
 }
 } // namespace block_menu
 
