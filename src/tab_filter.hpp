@@ -16,6 +16,6 @@ struct TabInfo {
 };
 
 // Navigation ignores the active state, but still rejects malformed filters.
-bool match_tab(const TabInfo& tab, std::string_view query, bool ignore_current = false);
+bool match_tab(const TabInfo &tab, std::string_view query, bool ignore_current = false);
 
 } // namespace temper

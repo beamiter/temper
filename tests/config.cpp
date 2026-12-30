@@ -12,7 +12,7 @@ using namespace temper;
 
 int main() {
     auto name = (fs::temp_directory_path() / "temper-config.XXXXXX").string();
-    const char* dir = mkdtemp(name.data());
+    const char *dir = mkdtemp(name.data());
     assert(dir);
     setenv("XDG_STATE_HOME", dir, 1);
     const auto path = name + "/config.toml";
@@ -42,12 +42,13 @@ unchanged=1234
     assert(bytes.str().find("1234") != std::string::npos);
     Launch launch;
     std::ostringstream out, err;
-    auto* before_out = std::cout.rdbuf(out.rdbuf());
-    auto* before_err = std::cerr.rdbuf(err.rdbuf());
+    auto *before_out = std::cout.rdbuf(out.rdbuf());
+    auto *before_err = std::cerr.rdbuf(err.rdbuf());
     auto cli = [&](std::vector<std::string> args) {
         args.insert(args.begin(), "temper");
-        std::vector<char*> argv;
-        for (auto& arg : args) argv.push_back(arg.data());
+        std::vector<char *> argv;
+        for (auto &arg : args)
+            argv.push_back(arg.data());
         return parse_cli(static_cast<int>(argv.size()), argv.data(), launch);
     };
     assert(cli({"--check-config", "--json", path}) == 0);
@@ -99,25 +100,25 @@ type=unified
     assert(out.str().find(R"("panes_per_tab":[2,1])") != std::string::npos);
     assert(out.str().find(R"("selected_tab":2)") != std::string::npos);
     assert(out.str().find(R"("layouts":)") == std::string::npos);
-    assert(cli({"--inspect-window=1","--layouts","--json"}) == 0);
+    assert(cli({"--inspect-window=1", "--layouts", "--json"}) == 0);
     assert(out.str().find(R"("layouts":[{"columns":["pane","pane"]},"pane"])") != std::string::npos);
     assert(out.str().find("hidden-") == std::string::npos);
     assert(cli({"--inspect-window", "../1"}) != 0);
-    assert(cli({"--inspect-window=1","--layouts"}) != 0);
-    assert(cli({"--list-windows","--ids","--json"}) != 0);
+    assert(cli({"--inspect-window=1", "--layouts"}) != 0);
+    assert(cli({"--list-windows", "--ids", "--json"}) != 0);
     assert(cli({"--restore-window=1", "-e", "echo"}) != 0);
-    assert(cli({"--restore-window=1","--safe-mode"}) != 0);
-    assert(cli({"--restore-window=1","--no-restore"}) != 0);
-    assert(cli({"--restore-window=1","--restore-tab=3"}) != 0);
-    assert(cli({"--restore-tab","1"}) != 0);
-    assert(cli({"--restore-tab","1","--restore-window","1"}) == -1 && launch.request);
-    auto lease=launch.request;
+    assert(cli({"--restore-window=1", "--safe-mode"}) != 0);
+    assert(cli({"--restore-window=1", "--no-restore"}) != 0);
+    assert(cli({"--restore-window=1", "--restore-tab=3"}) != 0);
+    assert(cli({"--restore-tab", "1"}) != 0);
+    assert(cli({"--restore-tab", "1", "--restore-window", "1"}) == -1 && launch.request);
+    auto lease = launch.request;
     out.str("");
-    assert(cli({"--list-windows","--ids"}) == 0 && out.str().empty());
-    assert(cli({"--restore-window","1"}) != -1);
+    assert(cli({"--list-windows", "--ids"}) == 0 && out.str().empty());
+    assert(cli({"--restore-window", "1"}) != -1);
     lease.reset();
     std::ofstream(file) << "[Window]\nversion=1\ntabs=1\n[Node 1]\ntype=rows\n";
-    assert(cli({"--inspect-window=1","--json"}) != 0);
+    assert(cli({"--inspect-window=1", "--json"}) != 0);
     assert(cli({"--restore-window=1"}) != -1);
     std::cout.rdbuf(before_out);
     std::cerr.rdbuf(before_err);

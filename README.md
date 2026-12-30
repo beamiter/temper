@@ -1,0 +1,93 @@
+# Temper · 淬火
+
+Temper 是用 C++20、GTK 4 和 VTE 写的 Linux 桌面终端，参考 [Anvil](https://github.com/beamiter/anvil) 和 [Forge](https://github.com/beamiter/forge)。在同一个窗口内，你可以并排运行多个 Shell，按命令审阅结果，比较两次构建的输出，再把选中的记录导出为 Markdown 或 JSON。
+
+![Temper 中的命令卡片、Git 状态与 Winter 壁纸](docs/temper.png)
+
+当前版本为 0.1.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。Shared Eva、JWM 远控、原生 Vim9 GUI 和跨应用任务协议仍有差距。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
+
+## 构建与安装
+
+在 Debian 13 上安装依赖，然后从仓库根目录构建。构建不需要 Rust 工具链或相邻仓库。
+
+```sh
+sudo apt install build-essential pkg-config libgtk-4-dev libvte-2.91-gtk4-dev \
+  libtomlplusplus-dev libjson-glib-dev libyaml-dev libcurl4-openssl-dev \
+  libgit2-dev libpcre2-dev adwaita-icon-theme
+make -j4
+./build/temper --mode block --no-restore
+```
+
+用 `make install PREFIX="$HOME/.local"` 安装到用户目录。桌面入口、图标、AppStream 元数据和三个示例工作流会一起安装。使用 SSH、托管会话和终端 Vim 时分别需要 `openssh-client`、`tmux`、`vim`。
+
+## 第一次使用
+
+打开窗口后直接输入命令。顶栏的 Shell、Unified、Block 和 Chat 按钮会在当前目录新开标签。Shell 提供普通终端，Unified 在连续滚屏中显示命令导航，Block 使用命令卡片，Chat 把命令与结果分开排列。
+
+| 操作 | 快捷键 |
+| --- | --- |
+| 新标签、关闭当前窗格 | Ctrl+Shift+T、Ctrl+Shift+W |
+| 左右、上下分屏 | Ctrl+Shift+E、Ctrl+Shift+D |
+| 切换窗格、调整分屏 | Ctrl+Alt+方向键、Ctrl+Alt+Shift+方向键 |
+| 放大窗格、移到新标签 | Ctrl+Shift+Z、Ctrl+Shift+! |
+| 切换标签、上次访问的标签 | Ctrl+Tab、Ctrl+Alt+P |
+| 命令面板、历史、筛选标签 | Ctrl+Shift+P、Ctrl+Shift+H、Ctrl+Shift+L |
+| 查找、跨块审阅和导出、下一个失败命令 | Ctrl+Shift+F、Ctrl+Shift+G、Ctrl+Shift+X |
+| 快速提取路径、网址和标识符 | Ctrl+Shift+Space |
+| SSH、工作流、本地任务队列 | Ctrl+Shift+S、Ctrl+Shift+M、Ctrl+Alt+G |
+| 设置、重新加载、诊断 | Ctrl+Shift+O、Ctrl+Shift+R、F12 |
+
+在命令面板中试试 `@within:24h exit:1`、`壁纸：极光`、`Open notebook` 和 `Review and compare command output`。历史与工作流会回填命令，按回车后才执行。标签筛选支持 `panes:2+ -is:active`、`状态：标记` 等条件。按住 Ctrl 点击终端输出中的本地路径，确认后可按行列预览文件。
+
+用 `Open notebook` 打开 [示例笔记本](examples/welcome.jtnb.md)。在本地任务队列中可以给命令添加验证步骤。逐条审阅并批准后点击启动。草稿与日志只保留到本次窗口关闭。
+
+## 配置和诊断
+
+默认配置为 `~/.config/temper/config.toml`。启动参数 `-c PATH` 优先于 `TEMPER_CONFIG`。可参考[配置示例](config.toml.example)。保存设置会重排 TOML 并移除注释，原文件最多保留三份轮换备份。
+
+```sh
+temper --init-config
+temper --check-config --json
+temper --doctor --json
+temper --safe-mode
+temper --restore-config-backup
+temper --generate-completion bash
+temper --list-windows --ids
+temper --inspect-window 1 --json --layouts
+temper --restore-window 1 --restore-tab 1
+```
+
+Bash 和 Fish 会自动加载命令钩子。Zsh 用户可在 `~/.zshrc` 中添加下面一行。PowerShell 脚本仅提供 OSC 133 标记。
+
+```zsh
+if [[ $TERM_PROGRAM == Temper && ${TEMPER_HOOK_FD-} == 9 ]]; then source /proc/self/fd/8; fi
+```
+
+窗口快照恢复目录、分屏和选中的标签。它会新建 Shell，跳过私密标签和外部命令。想在窗口关闭后保留任务，可显式启动一个由 Temper 管理的本地 tmux 会话，按 Ctrl+] 分离。以下命令只管理当前用户在 Temper 中创建的会话。
+
+```sh
+temper --manage --title demo bash
+temper --jterm-live-sessions --table
+temper --jterm-reattach --pick --filter demo
+```
+
+## 数据与隐私
+
+- 默认在 `$XDG_STATE_HOME/temper` 或 `~/.local/state/temper` 下保存命令元数据与窗口布局。历史索引不保存终端输出。以空格开头或包含常见凭据标记的命令会跳过。规则可能漏掉敏感信息，需要时请设置 `command_history_enabled = false`。
+- 输出快照有大小限制。快速连续命令、全屏程序、终端重新排版或自定义提示符都可能影响捕获。导出文件可包含原始输出，分享前请检查内容。
+- AI 对话支持 OpenAI、Anthropic 与 Ollama。默认服务分别读取 `OPENAI_API_KEY` 或 `ANTHROPIC_API_KEY`，自定义地址可用 `TEMPER_AI_API_KEY`。点击 Send 后才会发送草稿和最近最多八轮对话。默认不附加命令上下文，开启 `ai_share_command_context` 后可手动加入并审阅。
+- SSH 使用系统 OpenSSH，遵循用户已有的主机配置。文件预览、笔记本和任务队列都在本机运行。
+
+## 测试
+
+```sh
+sudo apt install xvfb xauth xdotool dbus-x11 fonts-dejavu-core
+xvfb-run -a make -j4 check
+make check-gui
+```
+
+测试包含真实交互式 Bash、命令历史、配置与恢复、四种 Shell 补全入口、查找与提取、输出比较和导出、笔记本、工作流、壁纸及嵌套分屏。图形测试使用独立的用户目录。
+
+## 许可证
+
+沿用上游的 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双许可。配色、壁纸、补全、工作流示例和交互约定参考两个上游项目及其共享模块。具体版本见[功能对照](docs/parity.zh-CN.md)。

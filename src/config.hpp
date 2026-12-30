@@ -30,7 +30,7 @@ int list_windows(bool ids, bool json);
 int inspect_window(unsigned id, bool json, bool layouts);
 std::shared_ptr<RestoreRequest> request_window(unsigned id, unsigned tab);
 std::string state_dir();
-Config load_config(const std::string& path);
-void save_config(const std::string& path, const Config& config);
-int parse_cli(int argc, char** argv, Launch& launch); // -1 starts the GUI
-}
+Config load_config(const std::string &path);
+void save_config(const std::string &path, const Config &config);
+int parse_cli(int argc, char **argv, Launch &launch); // -1 starts the GUI
+} // namespace temper

@@ -3,7 +3,13 @@
 #include <iostream>
 #include <string>
 
-#define CHECK(expr) do { if (!(expr)) { std::cerr << __LINE__ << ": " #expr "\n"; return 1; } } while (false)
+#define CHECK(expr)                                                                                          \
+    do {                                                                                                     \
+        if (!(expr)) {                                                                                       \
+            std::cerr << __LINE__ << ": " #expr "\n";                                                        \
+            return 1;                                                                                        \
+        }                                                                                                    \
+    } while (false)
 
 int main() {
     using temper::match_tab;
@@ -22,12 +28,12 @@ int main() {
     CHECK(match_tab(t, "状态：隐藏标题 Private"));
     CHECK(!match_tab(t, "is:private build"));
     t.private_title = false;
-    for (const char* bad : {"is:", "is:pin", "title: ", "is:pinned -状态：置顶",
-                            "is:split\nTitle", "is:split\u202e", "\xff"})
+    for (const char *bad :
+         {"is:", "is:pin", "title: ", "is:pinned -状态：置顶", "is:split\nTitle", "is:split\u202e", "\xff"})
         CHECK(!match_tab(t, bad));
     CHECK(!match_tab(t, std::string(4097, ' ')));
-    for (auto bad : {"", "-", "-2", "0", "0+", "0-2", "4-2", "2-", "1-2-3",
-                     "+2", "2.5", "2++", "２", "2-3+", "4294967296"})
+    for (auto bad : {"", "-", "-2", "0", "0+", "0-2", "4-2", "2-", "1-2-3", "+2", "2.5", "2++", "２", "2-3+",
+                     "4294967296"})
         CHECK(!match_tab(t, std::string("-panes:") + bad));
     for (t.panes = 1; t.panes <= 10; ++t.panes)
         CHECK(match_tab(t, "panes:2+ panes:1-8 -panes:3-5 -panes:7") ==

@@ -13,7 +13,9 @@ namespace {
 using namespace std;
 using namespace ui;
 
-string fold(const string &text) { return take(g_utf8_casefold(text.c_str(), -1)); }
+string fold(const string &text) {
+    return take(g_utf8_casefold(text.c_str(), -1));
+}
 int number(string_view s) {
     int n;
     auto r = from_chars(s.data(), s.data() + s.size(), n);
@@ -168,8 +170,7 @@ std::vector<QuickItem> scan_items(std::string snapshot) {
             ++pos;
         snapshot.erase(0, pos);
     }
-    static const Pattern token(
-        R"re("([^"\n]+)"(?:, line (\d+)|(:\d+(?::\d+)?))?|'([^'\n]+)'|[^\s"<>'`]+)re");
+    static const Pattern token(R"re("([^"\n]+)"(?:, line (\d+)|(:\d+(?::\d+)?))?|'([^'\n]+)'|[^\s"<>'`]+)re");
     static const Pattern grep(R"(^([^:]+/[^:]+\.\w+:\d+(?::\d+)?):(.+)$)");
     set<string> seen;
     vector<QuickItem> items;
@@ -197,7 +198,8 @@ std::vector<QuickItem> scan_items(std::string snapshot) {
         }
         grep.scan(s, [&](auto field) {
             // A final numeric component is a column, not grep output.
-            if (number(field(2))) return false;
+            if (number(field(2)))
+                return false;
             push(field(1));
             s = field(2);
             return false;
@@ -299,9 +301,7 @@ std::vector<QuickItem> filter_items(const std::vector<QuickItem> &items, std::st
         } else if (key == "ext" || key == "后缀")
             check = [=](auto &x) { return fold(x.name).ends_with("." + arg); };
         else if (key == "tree" || key == "目录树")
-            check = [=](auto &x) {
-                return fold(x.parent) == arg || fold(x.parent).starts_with(arg + "/");
-            };
+            check = [=](auto &x) { return fold(x.parent) == arg || fold(x.parent).starts_with(arg + "/"); };
         else if (key == "dir")
             check = [=](auto &x) { return fold(x.parent).find(arg) != string::npos; };
         else if (key.empty())
@@ -396,10 +396,9 @@ struct Picker {
             add(line, label(x.kind, "muted"));
             gtk_list_box_append(GTK_LIST_BOX(list), line);
         }
-        auto tip =
-            shown.empty()
-                ? "No matches or invalid filter"
-                : to_string(n) + " matches   ·   Enter  Copy     Ctrl+Enter  All     Shift+Enter  JSON";
+        auto tip = shown.empty() ? "No matches or invalid filter"
+                                 : to_string(n) +
+                                       " matches   ·   Enter  Copy     Ctrl+Enter  All     Shift+Enter  JSON";
         gtk_label_set_text(GTK_LABEL(info), tip.c_str());
         select(0);
     }
@@ -467,8 +466,8 @@ void quick_select(GtkWindow *parent, std::string snapshot, std::string cwd) {
     g_object_set_data_full(G_OBJECT(p->win), "picker", p,
                            [](gpointer d) { delete static_cast<Picker *>(d); });
     p->entry = add(box, gtk_entry_new());
-    gtk_entry_set_placeholder_text(
-        GTK_ENTRY(p->entry), "Filter tokens    type:path,url    ext:rs    line:1-8    unique:path");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(p->entry),
+                                   "Filter tokens    type:path,url    ext:rs    line:1-8    unique:path");
     p->list = gtk_list_box_new();
     gtk_list_box_set_activate_on_single_click(GTK_LIST_BOX(p->list), false);
     p->pane = add(box, scroll(p->list));

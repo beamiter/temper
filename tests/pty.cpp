@@ -1,58 +1,71 @@
 #include "terminal.hpp"
 #include <chrono>
-#include <iostream>
-#include <fstream>
 #include <filesystem>
+#include <fstream>
+#include <iostream>
 #include <thread>
 
 using namespace temper;
 using namespace std::chrono_literals;
-static bool until(const std::function<bool()>& fn) {
-    auto start=std::chrono::steady_clock::now();
-    while(!fn() && std::chrono::steady_clock::now()-start<4s) {
-        while(g_main_context_iteration(nullptr,false)) {}
+static bool until(const std::function<bool()> &fn) {
+    auto start = std::chrono::steady_clock::now();
+    while (!fn() && std::chrono::steady_clock::now() - start < 4s) {
+        while (g_main_context_iteration(nullptr, false)) {
+        }
         std::this_thread::sleep_for(8ms);
     }
     return fn();
 }
 int main() {
-    if(!gtk_init_check()) {
-        std::cout<<"No display; run xvfb-run -a make check for PTY tests\n";
+    if (!gtk_init_check()) {
+        std::cout << "No display; run xvfb-run -a make check for PTY tests\n";
         return 0;
     }
-    auto t=std::make_shared<Terminal>();
-    auto* window=GTK_WINDOW(gtk_window_new());
-    gtk_window_set_child(window,t->widget());
+    auto t = std::make_shared<Terminal>();
+    auto *window = GTK_WINDOW(gtk_window_new());
+    gtk_window_set_child(window, t->widget());
     gtk_window_present(window);
     std::vector<Block> blocks;
-    t->completed=[&](Block b,long row) {
-        std::cout<<"row "<<row<<" ["<<b.command<<"] "<<b.status<<" output ["<<b.output<<"]\n";
+    t->completed = [&](Block b, long row) {
+        std::cout << "row " << row << " [" << b.command << "] " << b.status << " output [" << b.output
+                  << "]\n";
         blocks.push_back(b);
     };
-    auto temp=g_dir_make_tmp("temper-pty-XXXXXX",nullptr);
-    g_setenv("HOME",temp,true);
-    std::ofstream(std::string(temp)+"/.bashrc") << R"(PS1="READY> ")" << std::endl;
-    t->spawn("/",{"/bin/bash"},true);
-    auto send=[&](const char* line){
+    auto temp = g_dir_make_tmp("temper-pty-XXXXXX", nullptr);
+    g_setenv("HOME", temp, true);
+    std::ofstream(std::string(temp) + "/.bashrc") << R"(PS1="READY> "; HISTCONTROL=ignorespace)" << std::endl;
+    t->spawn("/", {"/bin/bash"}, true);
+    auto send = [&](const char *line) {
         t->note_input();
-        vte_terminal_feed_child(t->vte,line,-1);
+        vte_terminal_feed_child(t->vte, line, -1);
     };
-    if(!until([&]{return t->alive() && t->text().find("READY>")!=std::string::npos;})) {
-        std::cerr<<"No prompt: "<<t->text()<<"\n"; return 1;
+    if (!until([&] { return t->alive() && t->text().find("READY>") != std::string::npos; })) {
+        std::cerr << "No prompt: " << t->text() << "\n";
+        return 1;
     }
     send("printf 'hello 世界\\n'\r");
-    if(!until([&]{return blocks.size()==1;}) || blocks[0].command!="printf 'hello 世界\\n'" ||
-       blocks[0].output.find("hello 世界")==std::string::npos || blocks[0].status!=0) {
-        std::cerr<<"Bad capture: "<<t->text()<<"\n"; return 2;
+    if (!until([&] { return blocks.size() == 1; }) || blocks[0].command != "printf 'hello 世界\\n'" ||
+        blocks[0].output.find("hello 世界") == std::string::npos || blocks[0].status != 0) {
+        std::cerr << "Bad capture: " << t->text() << "\n";
+        return 2;
     }
     send("cd /usr && false\r");
-    if(!until([&]{return blocks.size()==2;}) || blocks[1].status!=1 || blocks[1].cwd!="/" || t->cwd()!="/usr")
+    if (!until([&] { return blocks.size() == 2; }) || blocks[1].status != 1 || blocks[1].cwd != "/" ||
+        t->cwd() != "/usr")
         return 3;
     send("sleep 0.15\r");
-    if(!until([&]{return t->busy();}) || !until([&]{return blocks.size()==3;}) || blocks[2].duration_ms<100)
+    if (!until([&] { return t->busy(); }) || !until([&] { return blocks.size() == 3; }) ||
+        blocks[2].duration_ms < 100)
         return 4;
+    send("printf tail\r");
+    if (!until([&] { return blocks.size() == 4; }) || blocks[3].output != "tail")
+        return 6;
+    send(" echo private\r");
+    if (!until([&] { return blocks.size() == 5; }) || !blocks[4].command.empty())
+        return 7;
     send("exit\r");
-    if(!until([&]{return !t->alive();})) return 5;
+    if (!until([&] { return !t->alive(); }))
+        return 5;
     gtk_window_destroy(window);
     std::filesystem::remove_all(temp);
     g_free(temp);

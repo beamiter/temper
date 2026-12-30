@@ -20,6 +20,7 @@ build/test-%: build/test-%.o $(filter-out build/main.o,$(OBJ))
 build:
 	mkdir -p $@
 check: all $(TESTS)
+	tests/cli.sh
 	@set -e; for t in $(TESTS); do echo "Running $$t"; "$$t"; done
 install: all
 	install -Dm755 build/temper "$(DESTDIR)$(PREFIX)/bin/temper"

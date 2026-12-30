@@ -1,6 +1,6 @@
-#include "window.hpp"
 #include "themes.hpp"
 #include "wallpaper.hpp"
+#include "window.hpp"
 #include <algorithm>
 #include <cmath>
 
@@ -12,78 +12,83 @@ using std::string;
 // Collect edits on Apply. Only touch changed fields, so a file monitor
 // reload while the dialog is open is preserved for all other settings.
 struct Form {
-    const Config& initial;
-    GtkWidget* pages;
-    GtkWidget* content{};
-    GtkWidget* section{};
-    std::vector<std::function<void(Config&)>> edits;
+    const Config &initial;
+    GtkWidget *pages;
+    GtkWidget *content{};
+    GtkWidget *section{};
+    std::vector<std::function<void(Config &)>> edits;
 
-    Form(const Config& cfg, GtkWidget* stack) : initial(cfg), pages(stack) {}
-    void page(const char* name) {
+    Form(const Config &cfg, GtkWidget *stack) : initial(cfg), pages(stack) {}
+    void page(const char *name) {
         content = pad(column(12), 8);
         gtk_stack_add_titled(GTK_STACK(pages), scroll(content), name, name);
     }
-    void group(const char* name) {
+    void group(const char *name) {
         section = add(content, styled(column(8), "card"));
         add(section, label(name, "accent"));
     }
-    void field(const char* name, GtkWidget* input) {
-        auto* line = add(section, row(14));
+    void field(const char *name, GtkWidget *input) {
+        auto *line = add(section, row(14));
         add(line, expand(label(name)));
         gtk_widget_set_valign(input, GTK_ALIGN_CENTER);
         gtk_accessible_update_property(GTK_ACCESSIBLE(input), GTK_ACCESSIBLE_PROPERTY_LABEL, name, -1);
         add(line, input);
     }
-    void toggle(const char* name, bool Config::*member) {
-        auto* w = gtk_switch_new();
+    void toggle(const char *name, bool Config::*member) {
+        auto *w = gtk_switch_new();
         const bool before = initial.*member;
         gtk_switch_set_active(GTK_SWITCH(w), before);
         field(name, w);
-        edits.emplace_back([=](Config& c) {
+        edits.emplace_back([=](Config &c) {
             bool value = gtk_switch_get_active(GTK_SWITCH(w));
-            if (before != value) c.*member = value;
+            if (before != value)
+                c.*member = value;
         });
     }
-    template<typename T>
-    void number(const char* name, T Config::*member, double lo, double hi, double step) {
-        auto* w = gtk_spin_button_new_with_range(lo, hi, step);
+    template <typename T>
+    void number(const char *name, T Config::*member, double lo, double hi, double step) {
+        auto *w = gtk_spin_button_new_with_range(lo, hi, step);
         const auto before = initial.*member;
         gtk_spin_button_set_value(GTK_SPIN_BUTTON(w), before);
         gtk_widget_set_size_request(w, 150, -1);
         field(name, w);
-        edits.emplace_back([=](Config& c) {
+        edits.emplace_back([=](Config &c) {
             gtk_spin_button_update(GTK_SPIN_BUTTON(w));
             auto value = static_cast<T>(gtk_spin_button_get_value(GTK_SPIN_BUTTON(w)));
-            if (std::abs(value - before) > 1e-8) c.*member = value;
+            if (std::abs(value - before) > 1e-8)
+                c.*member = value;
         });
     }
-    void text(const char* name, string Config::*member, const char* hint = "") {
-        auto* w = gtk_entry_new();
+    void text(const char *name, string Config::*member, const char *hint = "") {
+        auto *w = gtk_entry_new();
         const auto before = initial.*member;
         gtk_editable_set_text(GTK_EDITABLE(w), before.c_str());
         gtk_entry_set_placeholder_text(GTK_ENTRY(w), hint);
         gtk_widget_set_size_request(w, 260, -1);
         field(name, w);
-        edits.emplace_back([=](Config& c) {
+        edits.emplace_back([=](Config &c) {
             string value = gtk_editable_get_text(GTK_EDITABLE(w));
-            if (before != value) c.*member = std::move(value);
+            if (before != value)
+                c.*member = std::move(value);
         });
     }
-    void select(const char* name, string Config::*member, Strings options) {
+    void select(const char *name, string Config::*member, Strings options) {
         const auto before = initial.*member;
-        if (std::ranges::find(options, before) == options.end()) options.push_back(before);
-        auto* choices = gtk_string_list_new(nullptr);
-        for (auto& s : options) {
+        if (std::ranges::find(options, before) == options.end())
+            options.push_back(before);
+        auto *choices = gtk_string_list_new(nullptr);
+        for (auto &s : options) {
             auto display = member == &Config::welcome_theme ? wallpaper_title(s) : s;
             gtk_string_list_append(choices, display.c_str());
         }
-        auto* w = gtk_drop_down_new(G_LIST_MODEL(choices), nullptr);
+        auto *w = gtk_drop_down_new(G_LIST_MODEL(choices), nullptr);
         gtk_drop_down_set_selected(GTK_DROP_DOWN(w), std::ranges::find(options, before) - options.begin());
         gtk_widget_set_size_request(w, 164, -1);
         field(name, w);
-        edits.emplace_back([=](Config& c) {
+        edits.emplace_back([=](Config &c) {
             auto i = gtk_drop_down_get_selected(GTK_DROP_DOWN(w));
-            if (i < options.size() && options[i] != before) c.*member = options[i];
+            if (i < options.size() && options[i] != before)
+                c.*member = options[i];
         });
     }
 };
@@ -94,11 +99,11 @@ void Window::settings() {
         notify("Settings are unavailable in safe mode");
         return;
     }
-    auto* box = pad(column(12), 16);
-    auto* d = dialog(win, "Settings", 610, 640, box);
-    auto* switcher = add(box, gtk_stack_switcher_new());
+    auto *box = pad(column(12), 16);
+    auto *d = dialog(win, "Settings", 610, 640, box);
+    auto *switcher = add(box, gtk_stack_switcher_new());
     gtk_widget_set_halign(switcher, GTK_ALIGN_CENTER);
-    auto* pages = add(box, expand(gtk_stack_new(), true));
+    auto *pages = add(box, expand(gtk_stack_new(), true));
     gtk_stack_switcher_set_stack(GTK_STACK_SWITCHER(switcher), GTK_STACK(pages));
     Form f(cfg, pages);
     f.page("Terminal");
@@ -146,17 +151,19 @@ void Window::settings() {
     f.page("Shortcuts");
     f.group("Keyboard shortcuts");
     add(f.section, label("Edit [keybindings] in the configuration file to customize shortcuts.", "muted"));
-    for (const auto& cmd : commands) {
-        if (!cmd.keys.empty()) f.field(cmd.title.c_str(), label(cmd.keys, "monospace"));
+    for (const auto &cmd : commands) {
+        if (!cmd.keys.empty())
+            f.field(cmd.title.c_str(), label(cmd.keys, "monospace"));
     }
-    auto* footer = add(box, row(8));
-    add(footer, button("Copy config path", [this,box] { copy(box, launch.config); }, launch.config.c_str()));
-    auto* error = add(footer, expand(label("", "bad")));
+    auto *footer = add(box, row(8));
+    add(footer, button("Copy config path", [this, box] { copy(box, launch.config); }, launch.config.c_str()));
+    auto *error = add(footer, expand(label("", "bad")));
     add(footer, button("Cancel", [d] { gtk_window_destroy(d); }));
-    auto apply_changes = [this,d,error,edits = std::move(f.edits)] {
+    auto apply_changes = [this, d, error, edits = std::move(f.edits)] {
         Config next = cfg;
-        for (auto& edit : edits) edit(next);
-        auto* shell = g_find_program_in_path(next.shell.c_str());
+        for (auto &edit : edits)
+            edit(next);
+        auto *shell = g_find_program_in_path(next.shell.c_str());
         if (!shell || next.font.find_first_not_of(" \t") == string::npos) {
             gtk_label_set_text(GTK_LABEL(error), shell ? "Enter a font" : "Shell not found");
             g_free(shell);

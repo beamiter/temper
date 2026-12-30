@@ -1,0 +1,286 @@
+#include "tasks.hpp"
+#include "ui.hpp"
+
+#include <algorithm>
+#include <cerrno>
+#include <fcntl.h>
+#include <memory>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
+
+namespace temper {
+namespace {
+using namespace ui;
+using std::string;
+using std::to_string;
+enum class Phase { Draft, Ready, Running, Checking, Passed, Failed, Skipped, Stopped };
+
+struct Job {
+    string name, command, check;
+    Phase phase = Phase::Draft;
+    GtkWidget *status{}, *review{}, *skip{}, *log{};
+    size_t bytes = 0;
+    void set(Phase value, const string &message) {
+        phase = value;
+        gtk_label_set_text(GTK_LABEL(status), message.c_str());
+        visible(review, value == Phase::Draft);
+        visible(skip, value == Phase::Draft || value == Phase::Ready);
+    }
+    void append(const string &message) {
+        auto *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(log));
+        GtkTextIter end;
+        gtk_text_buffer_get_end_iter(buffer, &end);
+        gtk_text_buffer_insert(buffer, &end, message.c_str(), -1);
+        gtk_text_view_scroll_to_iter(GTK_TEXT_VIEW(log), &end, 0, false, 0, 0);
+    }
+};
+
+struct Queue {
+    GtkWindow *window{};
+    GtkWidget *list{}, *start{}, *stop{}, *message{};
+    string cwd;
+    std::vector<std::unique_ptr<Job>> jobs;
+    Job *current = nullptr;
+    GPid child = 0;
+    int fd = -1;
+    guint timer = 0;
+    bool clipped = false;
+
+    void say(const string &s) { gtk_label_set_text(GTK_LABEL(message), s.c_str()); }
+    void idle(const string &s) {
+        current = nullptr;
+        gtk_widget_set_sensitive(start, true);
+        gtk_widget_set_sensitive(stop, false);
+        say(s);
+    }
+    void drain() {
+        // Keep consuming output after the cap to avoid stalling a child.
+        constexpr size_t limit = 128 * 1024;
+        char bytes[8192];
+        for (int n = 0; n < 16; ++n) {
+            auto count = read(fd, bytes, sizeof(bytes));
+            if (count <= 0)
+                break;
+            auto keep = std::min(limit - current->bytes, size_t(count));
+            if (keep)
+                current->append(take(g_utf8_make_valid(bytes, keep)));
+            current->bytes += keep;
+            if (keep < size_t(count) && !clipped) {
+                clipped = true;
+                current->append("\n[Output truncated]\n");
+            }
+        }
+    }
+    int reap(bool display) {
+        if (!child)
+            return -1;
+        if (timer)
+            g_source_remove(timer);
+        timer = 0;
+        // Signal the group before reaping the leader. Its PID is still reserved.
+        kill(-child, SIGKILL);
+        int result = 0;
+        pid_t waited;
+        do {
+            waited = waitpid(child, &result, 0);
+        } while (waited < 0 && errno == EINTR);
+        if (display)
+            drain();
+        g_spawn_close_pid(child);
+        child = 0;
+        close(fd);
+        fd = -1;
+        return waited > 0 && WIFEXITED(result) ? WEXITSTATUS(result) : -1;
+    }
+    ~Queue() { reap(false); }
+
+    void cancel() {
+        if (!current)
+            return;
+        reap(true);
+        current->set(Phase::Stopped, "Stopped");
+        idle("Queue paused after stop");
+    }
+
+    void launch(bool checking) {
+        const auto &command = checking ? current->check : current->command;
+        current->set(checking ? Phase::Checking : Phase::Running, checking ? "Verifying" : "Running");
+        current->append((checking ? "\nVerify $ " : "$ ") + command + "\n");
+        const char *args[] = {"/bin/sh", "-c", command.c_str(), nullptr};
+        GError *error = nullptr;
+        auto success = g_spawn_async_with_pipes_and_fds(
+            cwd.c_str(), args, nullptr, GSpawnFlags(G_SPAWN_DO_NOT_REAP_CHILD | G_SPAWN_CLOEXEC_PIPES),
+            [](gpointer) {
+                if (setpgid(0, 0) != 0 || dup2(STDOUT_FILENO, STDERR_FILENO) < 0)
+                    _exit(125);
+            },
+            nullptr, -1, -1, -1, nullptr, nullptr, 0, &child, nullptr, &fd, nullptr, &error);
+        if (!success || fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
+            if (success)
+                reap(false);
+            else
+                child = 0;
+            current->set(Phase::Failed, "Launch failed");
+            if (error)
+                current->append(error->message);
+            g_clear_error(&error);
+            return idle("Queue paused after launch failure");
+        }
+        current->bytes = 0;
+        clipped = false;
+        timer =
+            g_timeout_add(40, [](gpointer p) -> gboolean { return static_cast<Queue *>(p)->poll(); }, this);
+    }
+    bool poll() {
+        drain();
+        siginfo_t info{};
+        if (waitid(P_PID, child, &info, WEXITED | WNOHANG | WNOWAIT) != 0 || info.si_pid != child)
+            return true;
+        timer = 0;
+        auto code = reap(true);
+        bool verifying = current->phase == Phase::Checking;
+        auto result = code < 0 ? "Terminated" : "Exit " + to_string(code);
+        current->append("\n" + result + "\n");
+        if (code != 0) {
+            current->set(Phase::Failed, (verifying ? "Check failed · " : "Failed · ") + result);
+            idle("Queue paused after failure");
+        } else if (!verifying && !current->check.empty()) {
+            launch(true);
+        } else {
+            current->set(Phase::Passed, verifying ? "Verified" : "Passed");
+            current = nullptr;
+            run();
+        }
+        return false;
+    }
+    void run() {
+        if (current)
+            return;
+        for (auto &item : jobs) {
+            if (item->phase == Phase::Draft)
+                return idle("Review or skip the next draft");
+            if (item->phase != Phase::Ready)
+                continue;
+            current = item.get();
+            gtk_widget_set_sensitive(start, false);
+            gtk_widget_set_sensitive(stop, true);
+            say("Running · " + current->name);
+            launch(false);
+            return;
+        }
+        idle("No pending tasks");
+    }
+
+    void review(Job *job) {
+        auto *body = pad(column(12), 18);
+        auto *d = dialog(window, "Review task", 580, 360, body);
+        auto *preview = gtk_text_view_new();
+        gtk_text_view_set_monospace(GTK_TEXT_VIEW(preview), true);
+        gtk_text_view_set_editable(GTK_TEXT_VIEW(preview), false);
+        gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(preview), GTK_WRAP_WORD_CHAR);
+        string text = "Task\n" + job->name + "\n\nDirectory\n" + cwd + "\n\nCommand\n" + job->command;
+        if (!job->check.empty())
+            text += "\n\nVerify on success\n" + job->check;
+        gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(preview)), text.c_str(), -1);
+        add(body, scroll(preview));
+        add(body, label("Runs locally with /bin/sh. An active queue continues in order.", "caption"));
+        auto *bar = add(body, row());
+        add(bar, button("Cancel", [d] { gtk_window_destroy(d); }));
+        add(bar, styled(button("Approve for queue",
+                               [job, d] {
+                                   if (job->phase == Phase::Draft)
+                                       job->set(Phase::Ready, "Approved");
+                                   gtk_window_destroy(d);
+                               }),
+                        "suggested-action"));
+        gtk_window_present(d);
+    }
+    void draft(string name, string cmd, string verify) {
+        if (jobs.size() >= 48)
+            return say("Task limit reached. Close the window to clear the queue.");
+        auto *job = jobs.emplace_back(std::make_unique<Job>()).get();
+        job->name = std::move(name);
+        job->command = std::move(cmd);
+        job->check = std::move(verify);
+        auto *card = add(list, styled(column(6), "card"));
+        auto *bar = add(card, row(6));
+        add(bar, expand(label(to_string(jobs.size()) + "   " + job->name)));
+        job->status = add(bar, label("Draft", "caption"));
+        job->review = add(bar, button("Review", [this, job] { review(job); }));
+        job->skip = add(bar, button("Skip", [job] {
+                            if (job->phase == Phase::Draft || job->phase == Phase::Ready)
+                                job->set(Phase::Skipped, "Skipped");
+                        }));
+        auto *expander = add(card, gtk_expander_new("Commands and output"));
+        job->log = gtk_text_view_new();
+        gtk_text_view_set_editable(GTK_TEXT_VIEW(job->log), false);
+        gtk_text_view_set_monospace(GTK_TEXT_VIEW(job->log), true);
+        gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(job->log), GTK_WRAP_WORD_CHAR);
+        auto *area = scroll(job->log);
+        gtk_widget_set_size_request(area, -1, 150);
+        gtk_expander_set_child(GTK_EXPANDER(expander), area);
+        job->append(job->command + "\n");
+        if (!job->check.empty())
+            job->append("Verify: " + job->check + "\n");
+        if (!current)
+            say("Review each draft, then start the queue");
+    }
+};
+
+bool is_plain(const string &text) {
+    for (auto *p = text.c_str(); *p; p = g_utf8_next_char(p)) {
+        auto ch = g_utf8_get_char(p);
+        if (!g_unichar_isprint(ch) || g_unichar_type(ch) == G_UNICODE_FORMAT || ch == 0x2028 || ch == 0x2029)
+            return false;
+    }
+    return true;
+}
+} // namespace
+
+void tasks(GtkWindow *parent, string cwd) {
+    auto *box = pad(column(10), 18);
+    auto *window = dialog(parent, "Agent Workspace · Local tasks", 720, 620, box);
+    auto *q = new Queue;
+    g_object_set_data_full(G_OBJECT(window), "temper-tasks", q,
+                           [](gpointer v) { delete static_cast<Queue *>(v); });
+    q->cwd = std::move(cwd);
+    q->window = window;
+    add(box, label("Task queue", "title"));
+    add(box, label(q->cwd, "monospace"));
+    add(box,
+        label("Closing this window stops the running task and discards all drafts and results.", "caption"));
+    auto input = [box](const char *title, int count) {
+        auto *entry = add(box, gtk_entry_new());
+        gtk_entry_set_placeholder_text(GTK_ENTRY(entry), title);
+        gtk_entry_set_max_length(GTK_ENTRY(entry), count);
+        return entry;
+    };
+    auto *name = input("Task name", 120);
+    auto *cmd = input("Local shell command", 4096);
+    auto *check = input("Verification command after success (optional)", 4096);
+    auto *bar = add(box, row());
+    add(bar, button("Add draft", [q, name, cmd, check] {
+            auto get = [](GtkWidget *w) { return string(gtk_editable_get_text(GTK_EDITABLE(w))); };
+            auto title = get(name), script = get(cmd), test = get(check);
+            if (title.find_first_not_of(' ') == string::npos ||
+                script.find_first_not_of(' ') == string::npos || !is_plain(title) || !is_plain(script) ||
+                !is_plain(test)) {
+                q->say("Enter a task name and one-line commands without controls");
+                return;
+            }
+            auto size = q->jobs.size();
+            q->draft(title, script, test);
+            if (q->jobs.size() > size)
+                for (auto *w : {name, cmd, check})
+                    gtk_editable_set_text(GTK_EDITABLE(w), "");
+        }));
+    q->message = add(bar, expand(label("", "muted")));
+    q->stop = add(bar, button("Stop", [q] { q->cancel(); }));
+    q->start = add(bar, styled(button("Start queue", [q] { q->run(); }), "suggested-action"));
+    q->list = column(8);
+    add(box, scroll(q->list));
+    q->idle("Add a draft to begin");
+    gtk_window_present(window);
+}
+} // namespace temper

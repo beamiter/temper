@@ -1,0 +1,49 @@
+# ~/.config/temper/config.toml
+# Inspect with temper --check-config and reload with Ctrl+Shift+R.
+terminal_mode = "unified" # shell / unified / block / chat
+shell = "/bin/bash"
+font = "Monospace 12"
+font_scale = 1.0
+theme = "tokyo-night"
+opacity = 1.0
+scrollback = 5000
+max_visible_blocks = 200
+
+tab_placement = "sidebar" # sidebar / top
+sidebar_visible = true
+sidebar_view = "tabs" # tabs / files
+sidebar_width = 237
+bottom_bar = true
+show_welcome_on_startup = true
+workspace_wallpaper = true
+wallpaper_animation = true
+# winter, christmas, rain, aurora, sakura, aura, ocean, meteors,
+# daylight, dunes, fireflies, orbit
+welcome_theme = "winter"
+eva_companion_enabled = true
+
+command_history_enabled = true
+notify_long_blocks = true
+notify_long_block_threshold_ms = 10000
+
+# No API requests until Send. Keep keys in the environment.
+ai_enabled = true
+ai_provider = "openai" # openai / anthropic / ollama
+ai_share_command_context = false
+ai_max_tokens = 1024
+# ai_model = "..."
+# ai_base_url = "https://example.org/v1"
+
+# [[remote_hosts]]
+# name = "Development"
+# user = "dev"
+# host = "dev.example.org"
+# ssh_args = ["-p", "2222"]
+
+[keybindings]
+# new_tab = "Ctrl+Shift+T"
+# new_block_tab = "Ctrl+Shift+F2"
+# toggle_tab_pinned = "Ctrl+Alt+Y"
+# rename_tab = "Ctrl+Alt+R"
+# toggle_tab_privacy = "Ctrl+Alt+T"
+# toggle_debug_dashboard = false

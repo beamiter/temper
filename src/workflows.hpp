@@ -22,6 +22,6 @@ struct WorkflowLibrary {
     std::string first_error;
 };
 WorkflowLibrary discover_workflows();
-std::string render_workflow(const Workflow&, const std::map<std::string,std::string>& values);
-void workflows(GtkWindow* parent, std::string query, std::function<void(std::string)> paste);
-}
+std::string render_workflow(const Workflow &, const std::map<std::string, std::string> &values);
+void workflows(GtkWindow *parent, std::string query, std::function<void(std::string)> paste);
+} // namespace temper

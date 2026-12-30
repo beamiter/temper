@@ -1,9 +1,10 @@
 #include "diagnostics.hpp"
-#include "window.hpp"
-#include "wallpaper.hpp"
-#include "workflows.hpp"
 #include "notebook.hpp"
 #include "quick.hpp"
+#include "tasks.hpp"
+#include "wallpaper.hpp"
+#include "window.hpp"
+#include "workflows.hpp"
 #include <algorithm>
 #include <sstream>
 
@@ -11,206 +12,315 @@ namespace temper {
 using namespace std;
 using namespace ui;
 namespace {
-pair<guint,guint> binding(const string& chord) {
-    guint mods=0;
+pair<guint, guint> binding(const string &chord) {
+    guint mods = 0;
     istringstream input(chord);
     string part;
-    while(getline(input,part,'+')) {
-        if(part=="Ctrl" || part=="Control") mods|=GDK_CONTROL_MASK;
-        else if(part=="Shift") mods|=GDK_SHIFT_MASK;
-        else if(part=="Alt") mods|=GDK_ALT_MASK;
-        else if(part=="Super") mods|=GDK_SUPER_MASK;
+    while (getline(input, part, '+')) {
+        if (part == "Ctrl" || part == "Control")
+            mods |= GDK_CONTROL_MASK;
+        else if (part == "Shift")
+            mods |= GDK_SHIFT_MASK;
+        else if (part == "Alt")
+            mods |= GDK_ALT_MASK;
+        else if (part == "Super")
+            mods |= GDK_SUPER_MASK;
         else {
-            if(part=="PageDown") part="Page_Down";
-            if(part=="PageUp") part="Page_Up";
-            if(part=="Space") part="space";
-            guint val=part.size()==1?gdk_unicode_to_keyval(static_cast<guchar>(part[0])):gdk_keyval_from_name(part.c_str());
-            return {gdk_keyval_to_lower(val),mods};
+            if (part == "PageDown")
+                part = "Page_Down";
+            if (part == "PageUp")
+                part = "Page_Up";
+            if (part == "Space")
+                part = "space";
+            guint val = part.size() == 1 ? gdk_unicode_to_keyval(static_cast<guchar>(part[0]))
+                                         : gdk_keyval_from_name(part.c_str());
+            return {gdk_keyval_to_lower(val), mods};
         }
     }
-    return {0,0};
+    return {0, 0};
 }
-}
+} // namespace
 void Window::setup_commands() {
-    commands.clear();shortcuts.clear();
-    auto bind=[this](string id,string title,string keys,Action action){
-        auto i=cfg.keybindings.find(id);
-        if(i!=cfg.keybindings.end()) keys=i->second;
-        commands.push_back({id,title,keys,action});
+    commands.clear();
+    shortcuts.clear();
+    auto bind = [this](string id, string title, string keys, Action action) {
+        auto i = cfg.keybindings.find(id);
+        if (i != cfg.keybindings.end())
+            keys = i->second;
+        commands.push_back({id, title, keys, action});
     };
-    bind("new_tab","New tab · 新建标签","Ctrl+Shift+T",[this]{new_tab();});
-    if(!launch.safe) for(string name:{"Shell","Unified","Block","Chat"}) {
-        auto m=name;
-        m[0]=g_ascii_tolower(m[0]);
-        bind("new_"+m+"_tab","New "+name+" tab","",[this,m]{new_tab(m);});
-    }
-    bind("close_pane_or_tab","Close pane or tab · 关闭窗格","Ctrl+Shift+W",[this]{close(active());});
-    bind("copy","Copy · 复制","Ctrl+Shift+C",[this]{vte_terminal_copy_clipboard_format(active()->term->vte,VTE_FORMAT_TEXT);});
-    bind("paste","Paste · 粘贴","Ctrl+Shift+V",[this]{vte_terminal_paste_clipboard(active()->term->vte);});
-    bind("copy_current_directory","Copy current directory · 复制当前目录","",[this]{
-        if(current->privacy || active()->external) notify("Directory not available");
-        else {copy(stack,cwd());notify("Directory copied");}
+    bind("new_tab", "New tab · 新建标签", "Ctrl+Shift+T", [this] { new_tab(); });
+    if (!launch.safe)
+        for (string name : {"Shell", "Unified", "Block", "Chat"}) {
+            auto m = name;
+            m[0] = g_ascii_tolower(m[0]);
+            bind("new_" + m + "_tab", "New " + name + " tab", "", [this, m] { new_tab(m); });
+        }
+    bind("close_pane_or_tab", "Close pane or tab · 关闭窗格", "Ctrl+Shift+W", [this] { close(active()); });
+    bind("copy", "Copy · 复制", "Ctrl+Shift+C",
+         [this] { vte_terminal_copy_clipboard_format(active()->term->vte, VTE_FORMAT_TEXT); });
+    bind("paste", "Paste · 粘贴", "Ctrl+Shift+V",
+         [this] { vte_terminal_paste_clipboard(active()->term->vte); });
+    bind("copy_current_directory", "Copy current directory · 复制当前目录", "", [this] {
+        if (current->privacy || active()->external)
+            notify("Directory not available");
+        else {
+            copy(stack, cwd());
+            notify("Directory copied");
+        }
     });
-    bind("toggle_command_palette","Command palette · 命令面板","Ctrl+Shift+P",[this]{palette();});
-    bind("toggle_search","Find · 查找文本","Ctrl+Shift+F",[this]{search();});
-    bind("toggle_debug_dashboard","Debug dashboard · 诊断信息","F12",[this]{diagnostics(win,groups,active());});
-    bind("open_history_palette","Command history · 命令历史","Ctrl+Shift+H",[this]{palette("@");});
-    bind("cross_block_search","Search blocks · 跨块搜索","Ctrl+Shift+G",[this]{browse(active(),-1);});
-    bind("compare_command_output","Review and compare command output · 比较输出","",[this]{browse(active(),active()->index);});
-    bind("split_horizontal","Split left/right · 左右分屏","Ctrl+Shift+E",[this]{split(GTK_ORIENTATION_HORIZONTAL);});
-    bind("split_vertical","Split top/bottom · 上下分屏","Ctrl+Shift+D",[this]{split(GTK_ORIENTATION_VERTICAL);});
-    bind("toggle_pane_zoom","Toggle pane zoom · 缩放窗格","Ctrl+Shift+Z",[this]{zoom();});
-    bind("move_pane_to_new_tab","Move pane to new tab · 拆分窗格","Ctrl+Shift+!",[this]{move_pane();});
-    bind("prev_tab","Previous tab · 上一标签","Ctrl+PageUp",[this]{cycle(-1);});
-    bind("next_tab","Next tab · 下一标签","Ctrl+PageDown",[this]{cycle(1);});
-    bind("switch_to_last_used_tab","Switch to last used tab · 最近标签","Ctrl+Alt+P",[this]{
-        if(previous && matches(previous,true)) focus(previous->current);
-        else notify("No previous tab matches the filter");
+    bind("toggle_command_palette", "Command palette · 命令面板", "Ctrl+Shift+P", [this] { palette(); });
+    bind("toggle_search", "Find · 查找文本", "Ctrl+Shift+F", [this] { search(); });
+    bind("toggle_debug_dashboard", "Debug dashboard · 诊断信息", "F12",
+         [this] { diagnostics(win, groups, active()); });
+    bind("open_history_palette", "Command history · 命令历史", "Ctrl+Shift+H", [this] { palette("@"); });
+    bind("cross_block_search", "Search blocks · 跨块搜索", "Ctrl+Shift+G", [this] { browse(active(), -1); });
+    bind("compare_command_output", "Review and compare command output · 比较输出", "",
+         [this] { browse(active(), active()->index); });
+    bind("split_horizontal", "Split left/right · 左右分屏", "Ctrl+Shift+E",
+         [this] { split(GTK_ORIENTATION_HORIZONTAL); });
+    bind("split_vertical", "Split top/bottom · 上下分屏", "Ctrl+Shift+D",
+         [this] { split(GTK_ORIENTATION_VERTICAL); });
+    bind("toggle_pane_zoom", "Toggle pane zoom · 缩放窗格", "Ctrl+Shift+Z", [this] { zoom(); });
+    bind("move_pane_to_new_tab", "Move pane to new tab · 拆分窗格", "Ctrl+Shift+!", [this] { move_pane(); });
+    bind("prev_tab", "Previous tab · 上一标签", "Ctrl+PageUp", [this] { cycle(-1); });
+    bind("next_tab", "Next tab · 下一标签", "Ctrl+PageDown", [this] { cycle(1); });
+    bind("switch_to_last_used_tab", "Switch to last used tab · 最近标签", "Ctrl+Alt+P", [this] {
+        if (previous && matches(previous, true))
+            focus(previous->current);
+        else
+            notify("No previous tab matches the filter");
     });
-    bind("duplicate_tab","Duplicate tab · 复制标签","",[this]{new_tab(active()->mode);});
-    bind("rename_tab","Rename tab · 重命名标签","",[this]{rename();});
-    bind("toggle_tab_pinned","Pin or unpin tab · 置顶标签","",[this]{
-        current->pinned=!current->pinned;
-        stable_partition(groups.begin(),groups.end(),[](auto& t){return t->pinned;});
-        refresh_tabs();dirty=true;
+    bind("duplicate_tab", "Duplicate tab · 复制标签", "", [this] { new_tab(active()->mode); });
+    bind("rename_tab", "Rename tab · 重命名标签", "", [this] { rename(); });
+    bind("toggle_tab_pinned", "Pin or unpin tab · 置顶标签", "", [this] {
+        current->pinned = !current->pinned;
+        stable_partition(groups.begin(), groups.end(), [](auto &t) { return t->pinned; });
+        refresh_tabs();
+        dirty = true;
     });
-    bind("toggle_tab_marked","Mark or unmark tab · 标记标签","",[this]{
-        current->marked=!current->marked;refresh_tabs();dirty=true;
+    bind("toggle_tab_marked", "Mark or unmark tab · 标记标签", "", [this] {
+        current->marked = !current->marked;
+        refresh_tabs();
+        dirty = true;
     });
-    bind("toggle_tab_privacy","Toggle private title · 私密标题","",[this]{
-        current->privacy=!current->privacy;focus(active());save_session();
+    bind("toggle_tab_privacy", "Toggle private title · 私密标题", "", [this] {
+        current->privacy = !current->privacy;
+        focus(active());
+        save_session();
     });
-    bind("close_selected_tabs","Close marked tabs · 关闭标记标签","",[this]{
-        auto count=ranges::count_if(groups,[](auto& t){return t->marked;});
-        if(!count) return notify("No marked tabs");
-        confirm("Close "+to_string(count)+" marked tabs and their processes?",[this]{
-            for(size_t i=groups.size();i>0;--i) if(groups[i-1]->marked) close_tab(groups[i-1].get());
+    bind("close_selected_tabs", "Close marked tabs · 关闭标记标签", "", [this] {
+        auto count = ranges::count_if(groups, [](auto &t) { return t->marked; });
+        if (!count)
+            return notify("No marked tabs");
+        confirm("Close " + to_string(count) + " marked tabs and their processes?", [this] {
+            for (size_t i = groups.size(); i > 0; --i)
+                if (groups[i - 1]->marked)
+                    close_tab(groups[i - 1].get());
         });
     });
-    bind("toggle_sidebar","Toggle sidebar · 侧栏","Ctrl+backslash",[this]{cfg.sidebar_visible=!cfg.sidebar_visible;save();});
-    bind("toggle_tab_placement","Toggle tab placement · 标签位置","Ctrl+Alt+B",[this]{
-        cfg.tab_placement=cfg.tab_placement=="top"?"sidebar":"top";
-        cfg.sidebar_visible=cfg.tab_placement=="sidebar";save();
+    bind("toggle_sidebar", "Toggle sidebar · 侧栏", "Ctrl+backslash", [this] {
+        cfg.sidebar_visible = !cfg.sidebar_visible;
+        save();
     });
-    bind("filter_tabs","Filter tabs · 筛选标签","Ctrl+Shift+L",[this]{
-        visible(sidebar,true);sidebar_files(false);gtk_widget_grab_focus(filter);
+    bind("toggle_tab_placement", "Toggle tab placement · 标签位置", "Ctrl+Alt+B", [this] {
+        cfg.tab_placement = cfg.tab_placement == "top" ? "sidebar" : "top";
+        cfg.sidebar_visible = cfg.tab_placement == "sidebar";
+        save();
     });
-    bind("open_files","Browse files · 文件浏览器","",[this]{visible(sidebar,true);sidebar_files(true);});
-    bind("toggle_settings","Settings · 设置","Ctrl+Shift+O",[this]{settings();});
-    bind("reload_config","Reload configuration · 重载配置","Ctrl+Shift+R",[this]{reload();});
-    bind("font_increase","Increase font · 放大字体","Ctrl+equal",[this]{cfg.font_scale=min(10.,cfg.font_scale+.1);save();});
-    bind("font_decrease","Decrease font · 缩小字体","Ctrl+minus",[this]{cfg.font_scale=max(.1,cfg.font_scale-.1);save();});
-    bind("font_reset","Reset font · 重置字体","Ctrl+0",[this]{cfg.font_scale=1;save();});
-    bind("opacity_increase","Increase opacity","Ctrl+Alt+equal",[this]{cfg.opacity=min(1.,cfg.opacity+.05);save();});
-    bind("opacity_decrease","Decrease opacity","Ctrl+Alt+minus",[this]{cfg.opacity=max(.01,cfg.opacity-.05);save();});
-    bind("select_all_blocks","Select all blocks · 全选命令块","Ctrl+Shift+A",[this]{browse(active(),-2);});
-    bind("clear_blocks","Clear finished blocks · 清除命令块","Ctrl+Shift+K",[this]{
-        auto* p=active();
-        p->blocks.clear();p->rows.clear();p->unread=0;p->index=-1;clear(p->list);layout(p);
+    bind("filter_tabs", "Filter tabs · 筛选标签", "Ctrl+Shift+L", [this] {
+        visible(sidebar, true);
+        sidebar_files(false);
+        gtk_widget_grab_focus(filter);
     });
-    bind("clear_block_filter","Go to oldest command · 最早记录","Ctrl+Shift+N",[this]{navigate(active(),0);});
-    bind("jump_to_next_failed","Next failed command · 下一失败命令","Ctrl+Shift+X",[this]{
-        auto* p=active();int n=p->blocks.size();
-        for(int i=1;i<=n;++i) {
-            int idx=(p->index+i)%n;
-            if(is_failure(p->blocks[idx].status)) return navigate(p,idx);
+    bind("open_files", "Browse files · 文件浏览器", "", [this] {
+        visible(sidebar, true);
+        sidebar_files(true);
+    });
+    bind("toggle_settings", "Settings · 设置", "Ctrl+Shift+O", [this] { settings(); });
+    bind("reload_config", "Reload configuration · 重载配置", "Ctrl+Shift+R", [this] { reload(); });
+    bind("font_increase", "Increase font · 放大字体", "Ctrl+equal", [this] {
+        cfg.font_scale = min(10., cfg.font_scale + .1);
+        save();
+    });
+    bind("font_decrease", "Decrease font · 缩小字体", "Ctrl+minus", [this] {
+        cfg.font_scale = max(.1, cfg.font_scale - .1);
+        save();
+    });
+    bind("font_reset", "Reset font · 重置字体", "Ctrl+0", [this] {
+        cfg.font_scale = 1;
+        save();
+    });
+    bind("opacity_increase", "Increase opacity", "Ctrl+Alt+equal", [this] {
+        cfg.opacity = min(1., cfg.opacity + .05);
+        save();
+    });
+    bind("opacity_decrease", "Decrease opacity", "Ctrl+Alt+minus", [this] {
+        cfg.opacity = max(.01, cfg.opacity - .05);
+        save();
+    });
+    bind("select_all_blocks", "Select all blocks · 全选命令块", "Ctrl+Shift+A",
+         [this] { browse(active(), -2); });
+    bind("clear_blocks", "Clear finished blocks · 清除命令块", "Ctrl+Shift+K", [this] {
+        auto *p = active();
+        p->blocks.clear();
+        p->rows.clear();
+        p->unread = 0;
+        p->index = -1;
+        clear(p->list);
+        layout(p);
+    });
+    bind("clear_block_filter", "Go to oldest command · 最早记录", "Ctrl+Shift+N",
+         [this] { navigate(active(), 0); });
+    bind("jump_to_next_failed", "Next failed command · 下一失败命令", "Ctrl+Shift+X", [this] {
+        auto *p = active();
+        int n = p->blocks.size();
+        for (int i = 1; i <= n; ++i) {
+            int idx = (p->index + i) % n;
+            if (is_failure(p->blocks[idx].status))
+                return navigate(p, idx);
         }
         notify("No failed commands");
     });
-    bind("copy_selected_output","Copy selected output · 复制输出","Ctrl+Alt+Shift+C",[this]{
-        auto* p=active();
-        if(p->index>=0 && p->blocks[p->index].output_available) copy(stack,p->blocks[p->index].output);
-        else notify("Select a command with retained output");
+    bind("copy_selected_output", "Copy selected output · 复制输出", "Ctrl+Alt+Shift+C", [this] {
+        auto *p = active();
+        if (p->index >= 0 && p->blocks[p->index].output_available)
+            copy(stack, p->blocks[p->index].output);
+        else
+            notify("Select a command with retained output");
     });
-    bind("reinput_selected_commands","Reinput selected command · 回填命令","Ctrl+Shift+I",[this]{
-        auto* p=active();
-        if(p->index<0 || p->term->busy() || !safe_history_text(p->blocks[p->index].command))
+    bind("reinput_selected_commands", "Reinput selected command · 回填命令", "Ctrl+Shift+I", [this] {
+        auto *p = active();
+        if (p->index < 0 || p->term->busy() || !safe_history_text(p->blocks[p->index].command))
             return notify("Select a single-line command in an idle pane");
         p->term->paste(p->blocks[p->index].command);
     });
-    if(!launch.safe) {
-        bind("open_notebook","Open notebook · 打开笔记本","",[this]{
-            if(!active()->external) notebook(win,cwd(),{},cfg.shell);
-            else notify("Choose a local shell to open a notebook");
+    if (!launch.safe) {
+        bind("open_agent", "Agent Workspace · 本地任务队列", "Ctrl+Alt+G", [this] {
+            if (!active()->external && !current->privacy)
+                tasks(win, cwd());
+            else
+                notify("Choose a non-private local pane");
         });
-        bind("quick_select","Quick Select · 快速提取","Ctrl+Shift+Space",[this]{
-            quick_select(win,active()->term->text(),active()->external || current->privacy ? "" : cwd());
+        bind("open_notebook", "Open notebook · 打开笔记本", "", [this] {
+            if (!active()->external)
+                notebook(win, cwd(), {}, cfg.shell);
+            else
+                notify("Choose a local shell to open a notebook");
         });
-        bind("show_remote_picker","Connect over SSH · 远程主机","Ctrl+Shift+S",[this]{ssh();});
-        bind("open_workflows","Workflows · 工作流","Ctrl+Shift+M",[this]{
-            if(current->privacy) return notify("Workflows are disabled in private tabs");
-            workflows(win,"",[this,w=weak_ptr(active()->term)](string s){
-                auto t=w.lock();
-                if(t && active() && t==active()->term && !current->privacy && !active()->external && !t->busy()
-                   && safe_history_text(s)) t->paste(s);
-                else notify("Choose an idle local shell");
+        bind("quick_select", "Quick Select · 快速提取", "Ctrl+Shift+Space", [this] {
+            quick_select(win, active()->term->text(), active()->external || current->privacy ? "" : cwd());
+        });
+        bind("show_remote_picker", "Connect over SSH · 远程主机", "Ctrl+Shift+S", [this] { ssh(); });
+        bind("open_workflows", "Workflows · 工作流", "Ctrl+Shift+M", [this] {
+            if (current->privacy)
+                return notify("Workflows are disabled in private tabs");
+            workflows(win, "", [this, w = weak_ptr(active()->term)](string s) {
+                auto t = w.lock();
+                if (t && active() && t == active()->term && !current->privacy && !active()->external &&
+                    !t->busy() && safe_history_text(s))
+                    t->paste(s);
+                else
+                    notify("Choose an idle local shell");
             });
         });
-        bind("open_vim9_ide","Open Vim · 编辑器","Ctrl+Alt+I",[this]{new_tab("shell",cwd(),{"vim"});});
-        bind("toggle_ai_panel","Ask AI · 询问 AI","Ctrl+Shift+Alt+A",[this]{ai();});
-        bind("ask_ai_about_selected_block","Ask AI about selected block · 询问命令","Ctrl+Shift+Q",[this]{ai();});
-        bind("show_eva","Eva · 伙伴","",[this]{show_eva();});
-        bind("show_workspace_wallpaper","Show wallpaper · 显示壁纸","",[this]{cfg.workspace_wallpaper=true;save();});
-        bind("hide_workspace_wallpaper","Hide wallpaper · 隐藏壁纸","",[this]{cfg.workspace_wallpaper=false;save();});
-        bind("toggle_workspace_wallpaper","Toggle workspace wallpaper · 切换壁纸","",[this]{
-            cfg.workspace_wallpaper=!cfg.workspace_wallpaper;save();
+        bind("open_vim9_ide", "Open Vim · 编辑器", "Ctrl+Alt+I",
+             [this] { new_tab("shell", cwd(), {"vim"}); });
+        bind("toggle_ai_panel", "Ask AI · 询问 AI", "Ctrl+Shift+Alt+A", [this] { ai(); });
+        bind("ask_ai_about_selected_block", "Ask AI about selected block · 询问命令", "Ctrl+Shift+Q",
+             [this] { ai(); });
+        bind("show_eva", "Eva · 伙伴", "", [this] { show_eva(); });
+        bind("show_workspace_wallpaper", "Show wallpaper · 显示壁纸", "", [this] {
+            cfg.workspace_wallpaper = true;
+            save();
         });
-        bind("toggle_wallpaper_animation","Toggle wallpaper animation · 切换壁纸动画","",[this]{
-            cfg.wallpaper_animation=!cfg.wallpaper_animation;save();
+        bind("hide_workspace_wallpaper", "Hide wallpaper · 隐藏壁纸", "", [this] {
+            cfg.workspace_wallpaper = false;
+            save();
         });
-        for(int step:{1,-1}) {
-            bind(step>0?"next_wallpaper":"previous_wallpaper",step>0?"Next wallpaper · 下一张壁纸":"Previous wallpaper · 上一张壁纸","",[this,step]{
-                auto scenes=wallpaper_names();
-                auto idx=ranges::find(scenes,cfg.welcome_theme)-scenes.begin();
-                cfg.welcome_theme=scenes[(idx+scenes.size()+step)%scenes.size()];cfg.workspace_wallpaper=true;save();
-            });
+        bind("toggle_workspace_wallpaper", "Toggle workspace wallpaper · 切换壁纸", "", [this] {
+            cfg.workspace_wallpaper = !cfg.workspace_wallpaper;
+            save();
+        });
+        bind("toggle_wallpaper_animation", "Toggle wallpaper animation · 切换壁纸动画", "", [this] {
+            cfg.wallpaper_animation = !cfg.wallpaper_animation;
+            save();
+        });
+        for (int step : {1, -1}) {
+            bind(step > 0 ? "next_wallpaper" : "previous_wallpaper",
+                 step > 0 ? "Next wallpaper · 下一张壁纸" : "Previous wallpaper · 上一张壁纸", "",
+                 [this, step] {
+                     auto scenes = wallpaper_names();
+                     auto idx = ranges::find(scenes, cfg.welcome_theme) - scenes.begin();
+                     cfg.welcome_theme = scenes[(idx + scenes.size() + step) % scenes.size()];
+                     cfg.workspace_wallpaper = true;
+                     save();
+                 });
         }
     }
-    for(auto [keyname,letter,vertical,delta]:vector<tuple<string,string,bool,int>>{
-         {"Up","K",true,-1},{"Down","J",true,1},{"Left","H",false,-1},{"Right","L",false,1}}) {
-        for(bool resize:{false,true}) {
-            auto name=take(g_ascii_strdown(keyname.c_str(),-1));
-            auto id=(resize?"resize_pane_":"focus_pane_")+name;
-            string prefix=resize?"Ctrl+Shift+Alt+":"Ctrl+Alt+";
-            Action handle=[this,vertical,delta,resize]{direction(vertical,delta,resize);};
-            bind(id,(resize?"Resize pane ":"Focus pane ")+name,prefix+keyname,handle);
-            if(!cfg.keybindings.contains(id)) shortcuts[binding(prefix+letter)]=handle;
+    for (auto [keyname, letter, vertical, delta] :
+         vector<tuple<string, string, bool, int>>{{"Up", "K", true, -1},
+                                                  {"Down", "J", true, 1},
+                                                  {"Left", "H", false, -1},
+                                                  {"Right", "L", false, 1}}) {
+        for (bool resize : {false, true}) {
+            auto name = take(g_ascii_strdown(keyname.c_str(), -1));
+            auto id = (resize ? "resize_pane_" : "focus_pane_") + name;
+            string prefix = resize ? "Ctrl+Shift+Alt+" : "Ctrl+Alt+";
+            Action handle = [this, vertical, delta, resize] { direction(vertical, delta, resize); };
+            bind(id, (resize ? "Resize pane " : "Focus pane ") + name, prefix + keyname, handle);
+            if (!cfg.keybindings.contains(id))
+                shortcuts[binding(prefix + letter)] = handle;
         }
     }
-    for(int d:{1,-1}) bind(d>0?"scroll_down":"scroll_up",d>0?"Scroll down":"Scroll up",d>0?"Ctrl+Down":"Ctrl+Up",[this,d]{
-        auto* a=gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(active()->term->vte));
-        gtk_adjustment_set_value(a,gtk_adjustment_get_value(a)+3*d);
-    });
-    for(int n=1;n<=9;++n) shortcuts[binding("Ctrl+"+to_string(n))]=[this,n]{cycle(0,n);};
-    shortcuts[binding("Ctrl+Tab")]=[this]{cycle(1);};
-    shortcuts[binding("Ctrl+Shift+Tab")]=[this]{cycle(-1);};
-    for(bool custom:{false,true}) for(auto& cmd:commands) {
-        if(cmd.keys.empty() || custom!=cfg.keybindings.contains(cmd.id)) continue;
-        shortcuts[binding(cmd.keys)]=cmd.run;
-    }
+    for (int d : {1, -1})
+        bind(d > 0 ? "scroll_down" : "scroll_up", d > 0 ? "Scroll down" : "Scroll up",
+             d > 0 ? "Ctrl+Down" : "Ctrl+Up", [this, d] {
+                 auto *a = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(active()->term->vte));
+                 gtk_adjustment_set_value(a, gtk_adjustment_get_value(a) + 3 * d);
+             });
+    for (int n = 1; n <= 9; ++n)
+        shortcuts[binding("Ctrl+" + to_string(n))] = [this, n] { cycle(0, n); };
+    shortcuts[binding("Ctrl+Tab")] = [this] { cycle(1); };
+    shortcuts[binding("Ctrl+Shift+Tab")] = [this] { cycle(-1); };
+    for (bool custom : {false, true})
+        for (auto &cmd : commands) {
+            if (cmd.keys.empty() || custom != cfg.keybindings.contains(cmd.id))
+                continue;
+            shortcuts[binding(cmd.keys)] = cmd.run;
+        }
 }
-bool Window::key(guint keyval,GdkModifierType state) {
-    if(!active() || closing) return false;
-    auto mods=state & gtk_accelerator_get_default_mod_mask();
-    if(welcome && (keyval<GDK_KEY_Shift_L || keyval>GDK_KEY_Hyper_R)) {
-        gtk_overlay_remove_overlay(GTK_OVERLAY(workspace),welcome);
-        welcome=nullptr;
+bool Window::key(guint keyval, GdkModifierType state) {
+    if (!active() || closing)
+        return false;
+    auto mods = state & gtk_accelerator_get_default_mod_mask();
+    if (welcome && (keyval < GDK_KEY_Shift_L || keyval > GDK_KEY_Hyper_R)) {
+        gtk_overlay_remove_overlay(GTK_OVERLAY(workspace), welcome);
+        welcome = nullptr;
+        gtk_widget_set_opacity(stack, 1.0);
         gtk_widget_queue_draw(wall);
         gtk_widget_grab_focus(active()->term->widget());
-        if(keyval==GDK_KEY_Escape) return true;
+        if (keyval == GDK_KEY_Escape)
+            return true;
     }
-    if(gtk_window_get_focus(win) && gtk_widget_is_ancestor(gtk_window_get_focus(win),filter)) {
-        if(keyval==GDK_KEY_Escape) {gtk_widget_grab_focus(active()->term->widget());return true;}
+    if (gtk_window_get_focus(win) && gtk_widget_is_ancestor(gtk_window_get_focus(win), filter)) {
+        if (keyval == GDK_KEY_Escape) {
+            gtk_widget_grab_focus(active()->term->widget());
+            return true;
+        }
         return false;
     }
-    if(keyval==GDK_KEY_ISO_Left_Tab) keyval=GDK_KEY_Tab;
-    auto found=shortcuts.find({gdk_keyval_to_lower(keyval),mods});
-    if(found!=shortcuts.end()) {
-        auto run=found->second;
-        run();return true;
+    if (keyval == GDK_KEY_ISO_Left_Tab)
+        keyval = GDK_KEY_Tab;
+    auto found = shortcuts.find({gdk_keyval_to_lower(keyval), mods});
+    if (found != shortcuts.end()) {
+        auto run = found->second;
+        run();
+        return true;
     }
-    if(keyval==GDK_KEY_Return || keyval==GDK_KEY_KP_Enter || (mods==GDK_CONTROL_MASK && keyval==GDK_KEY_j))
+    if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter ||
+        (mods == GDK_CONTROL_MASK && keyval == GDK_KEY_j))
         active()->term->note_input();
     return false;
 }
-}
+} // namespace temper
