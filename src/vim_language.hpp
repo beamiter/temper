@@ -3,14 +3,14 @@
 namespace temper {
 // Appended to the single-use Vim9 script. The channel accepts fixed action
 // numbers, positions, files, search results or one identifier, never arbitrary Ex or key input.
-inline constexpr char vim_language[] = R"VIM(
+inline constexpr char vim_navigation[] = R"VIM(
 const providers = ['LspGotoDefinition', 'LspHover', 'LspShowReferences', 'LspFormat', 'LspRename']
 var inspected = ''
 var ticket = 0
 var lastRequest = 0
 var navContext = ''
 var navToken = 0
-var navTicks = 0
+var navHeartbeat = reltime()
 var searchList: dict<any> = {}
 
 def Identifier(word: string): bool
@@ -36,14 +36,13 @@ def NavigationState(timer: number)
     var supported = &buftype == '' || &buftype == 'quickfix' || &filetype == 'netrw'
     var context = supported && NormalView()
         ? string([win_getid(), bufnr(), b:changedtick, line('.'), col('.'), &buftype, expand('%:p')]) : ''
-    navTicks += 1
     if context !=# navContext
         navContext = context
         navToken += 1
-    elseif navTicks < 5
+    elseif timer != 0 && reltimefloat(reltime(navHeartbeat)) < 0.15
         return
     endif
-    navTicks = 0
+    navHeartbeat = reltime()
     ch_sendraw(wire, empty(context) ? "N0 0 0\n" : printf("N%d %d %d\n", navToken, line('.'), col('.')))
 enddef
 
@@ -157,7 +156,7 @@ enddef
 
 # Validate the complete batch before creating one new list. No search text
 # is interpreted as a command, and the previous list remains in :colder.
-def PublishSearch(id: number, token: number, deadline: number, payload: string)
+def PublishSearch(id: number, token: number, deadline: number, payload: string, build: bool)
     NavigationState(0)
     if navContext == '' || token != navToken
         Reply(id, 'changed')
@@ -192,7 +191,8 @@ def PublishSearch(id: number, token: number, deadline: number, payload: string)
         Reply(id, 'busy')
         return
     endif
-    var status = setqflist([], ' ', {title: 'Temper project search', items: entries})
+    var title = build ? 'Temper build' : 'Temper project search'
+    var status = setqflist([], ' ', {title: title, items: entries})
     if status == 0
         searchList = getqflist({id: 0, changedtick: 0})
     endif
@@ -205,11 +205,19 @@ func JumpTag(word)
     execute 'tag ' .. a:word
 endfunc
 
+)VIM";
+
+inline constexpr char vim_language[] = R"VIM(
 def Language(ch: channel, msg: string)
     var header = 0
     if msg[0] ==# 'Q'
-        header = matchend(msg, '^Q[0-9]\{1,10} 0 [0-9]\{1,10} [0-9]\{1,10} ')
+        header = matchend(msg, '^Q[0-9]\{1,10} [01] [0-9]\{1,10} [0-9]\{1,10} ')
         if header < 1 || len(msg) > 600 * 1024 + 64
+            return
+        endif
+    elseif msg[0] ==# 'P' || msg[0] ==# 'J'
+        if len(msg) > 72 || (msg !~# '^P[0-9]\{1,10} [1-8] [0-9]\{1,10} [0-9]\{1,10} -$'
+                && msg !~# '^J[0-9]\{1,10} [0-9]\{1,3} [0-9]\{1,10} [0-9]\{1,10} [1-9][0-9]\{0,9}$')
             return
         endif
     elseif msg[0] ==# 'F'
@@ -235,7 +243,19 @@ def Language(ch: channel, msg: string)
             return
         endif
         if msg[0] ==# 'Q'
-            PublishSearch(id, str2nr(parts[2]), str2nr(parts[3]), strpart(msg, header))
+            PublishSearch(id, str2nr(parts[2]), str2nr(parts[3]), strpart(msg, header), kind == 1)
+            return
+        endif
+        if msg[0] ==# 'P'
+            ListChoices(id, kind, str2nr(parts[2]))
+            return
+        endif
+        if msg[0] ==# 'J'
+            try
+                Choose(id, kind, str2nr(parts[2]), str2nr(parts[4]))
+            catch /E\%(37\|162\):/
+                Reply(id, 'modified')
+            endtry
             return
         endif
         if msg[0] ==# 'N' || msg[0] ==# 'F'

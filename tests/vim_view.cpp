@@ -143,15 +143,35 @@ void shortcuts() {
     cfg.keybindings = {{"vim_goto_line", "F7"}, {"vim_next_diagnostic", ""}};
     assert(!ide_shortcut(cfg, GDK_KEY_G, shifted) && !ide_shortcut(cfg, GDK_KEY_F8, 0));
     assert(ide_shortcut(cfg, GDK_KEY_F7, 0) == IdeAction::GoTo);
+    cfg.keybindings["vim_build"] = "Ctrl+S";
+    auto keys =
+        ide_shortcuts(cfg, [](guint key, guint mods) { return key == GDK_KEY_Left && mods == GDK_ALT_MASK; });
+    auto find = [&](string id) {
+        for (const auto &key : keys)
+            if (key.id == id)
+                return key;
+        abort();
+    };
+    assert(find("vim_goto_line").chord == "F7" && find("vim_goto_line").status == "Custom");
+    assert(find("vim_next_diagnostic").status == "Disabled");
+    assert(find("vim_navigate_back").status == "Workspace override");
+    assert(find("vim_save").status == "Vim shortcut conflict");
+    assert(find("vim_build").status == "Custom");
+    assert(find("vim_quick_open").chord == "Ctrl+Shift+P");
+    assert(find("vim_previous_buffer").chord == "Ctrl+Shift+PageUp");
 }
 
 void navigation(VteTerminal *vte, const string &dir) {
     auto at = [vte](int line, int column) {
         vim::Position pos;
-        assert(until([&] {
-            pos = vim::navigation_state(vte);
-            return pos.ticket && pos.line == line && pos.column == column;
-        }));
+        if (!until([&] {
+                pos = vim::navigation_state(vte);
+                return pos.ticket && pos.line == line && pos.column == column;
+            })) {
+            cerr << "Vim expected " << line << ':' << column << " but saw " << pos.line << ':' << pos.column
+                 << " (ticket " << pos.ticket << ")\n";
+            abort();
+        }
         return pos;
     };
     auto request = [vte](IdeAction action, vim::Position target) {
@@ -160,6 +180,12 @@ void navigation(VteTerminal *vte, const string &dir) {
         assert(until([&] { return !status.empty(); }));
         return status;
     };
+    // On startup the first paint can precede the final Normal-mode
+    // notification. Observe an actual cursor round trip before capturing it.
+    at(1, 1);
+    vte_terminal_feed_child(vte, "2G0", -1);
+    at(2, 1);
+    vte_terminal_feed_child(vte, "gg0", -1);
     auto first = at(1, 1);
     auto destination = vim::Position{2, 4, first.ticket}; // second character of 第二行
     assert(request(IdeAction::GoTo, destination) == "moved");
@@ -261,12 +287,93 @@ void navigation(VteTerminal *vte, const string &dir) {
     assert(publish(at(1, 1).ticket, batch) == "moved");
     vte_terminal_feed_child(vte,
                             ":call writefile([string(len(getqflist())),string(getqflist()[499].lnum)],"
-                            "'count.txt')\r",
+                            "'count.txt')\r2G0",
                             -1);
     assert(until([&] {
         ifstream report(dir + "/count.txt");
         return string(istreambuf_iterator<char>(report), {}) == "500\n500\n";
     }));
+
+    // Read the actual editor list over the private channel. Slots are tied
+    // to one response, even when the editor is still at the same position.
+    auto list = [&](vim::Source kind, unsigned ticket) {
+        optional<vim::Choices> rows;
+        vim::list_choices(vte, ticket, kind, [&](vim::Choices received) { rows = std::move(received); });
+        assert(until([&] { return bool(rows); }));
+        return std::move(*rows);
+    };
+    auto select = [&](const vim::Target &target, unsigned ticket) {
+        string status;
+        vim::select_choice(vte, ticket, target, [&](vim::LanguageReply r) { status = r.status; });
+        assert(until([&] { return !status.empty(); }));
+        return status;
+    };
+    // Writing the marker happens during the Ex command. A *different*
+    // cursor position proves its trailing Normal-mode input has run.
+    auto home = at(2, 1);
+    assert(vim::same_context(vte, home.ticket) && !vim::same_context(vte, first.ticket));
+    // A new list request after immediate dismissal supersedes the first,
+    // without accepting the abandoned reply as a different source.
+    optional<vim::Choices> abandoned;
+    vim::list_choices(vte, home.ticket, vim::Source::Windows,
+                      [&](vim::Choices rows) { abandoned = std::move(rows); });
+    auto many = list(vim::Source::Quickfix, home.ticket);
+    assert(until([&] { return abandoned.has_value(); }) && !abandoned->error.empty());
+    assert(many.error.empty() && many.capped && !many.items.empty() && many.items.size() < 500);
+    assert(many.items.front().text == string(150, 'x') && many.items.front().path == long_path);
+    auto doc = list(vim::Source::Document, home.ticket);
+    assert(doc.items.size() == 1 && doc.items[0].path == dir + "/example.txt");
+    assert(select(many.items.front(), home.ticket) == "changed");
+    assert(!list(vim::Source::Quickfix, first.ticket).error.empty());
+
+    ofstream(dir + "/replace.vim") << R"VIM(
+func! Replace(timer)
+    if filereadable('replace-now')
+        call timer_stop(a:timer)
+        call setqflist([{'bufnr':bufnr(),'lnum':1,'col':3,'text':'updated'}],'r')
+        call writefile(['ready'],'changed.txt')
+    endif
+endfunc
+call timer_start(25, 'Replace', {'repeat': -1})
+)VIM";
+    vte_terminal_feed_child(
+        vte,
+        ":source replace.vim\r"
+        ":call setloclist(0,[{'bufnr':bufnr(),'lnum':3,'col':4,'text':\"note\\tsample\"}])\r"
+        ":call setqflist([{'bufnr':bufnr(),'lnum':1,'col':2,'text':'previous'},"
+        "{'bufnr':bufnr(),'lnum':2,'pattern':'^other$','text':'unknowable'}])\r"
+        "gg0",
+        -1);
+    home = at(1, 1);
+    auto old = list(vim::Source::FileIssues, home.ticket);
+    assert(old.items.size() == 1 && old.items[0].text == "previous");
+    // A plugin may mutate the list without moving the cursor or entering
+    // command mode. This must invalidate the selection, not the view token.
+    ofstream(dir + "/replace-now") << "ready\n";
+    assert(until([&] { return filesystem::exists(dir + "/changed.txt"); }));
+    assert(vim::same_context(vte, home.ticket));
+    assert(select(old.items[0], home.ticket) == "changed");
+    auto refreshed = list(vim::Source::Quickfix, home.ticket);
+    assert(refreshed.items.size() == 1 && refreshed.items[0].text == "updated");
+    assert(select(refreshed.items[0], home.ticket) == "moved");
+    auto selected = at(1, 3);
+    auto diagnostics = list(vim::Source::Problems, selected.ticket);
+    assert(diagnostics.items.size() == 1 && diagnostics.items[0].text == "note sample");
+    assert(select(diagnostics.items[0], selected.ticket) == "moved");
+    at(3, 4);
+
+    // Recent edits use Vim's change list, including unsaved text. Document
+    // symbols on disk must wait for a save, and no action may auto-save it.
+    vte_terminal_feed_child(vte, "2G0Amarker\033gg0", -1);
+    auto dirty = at(1, 1);
+    assert(!list(vim::Source::Document, dirty.ticket).error.empty());
+    auto edits = list(vim::Source::Edits, dirty.ticket);
+    assert(!edits.items.empty() && edits.items.front().line == 2 &&
+           edits.items.front().text.ends_with("marker"));
+    assert(select(edits.items.front(), dirty.ticket) == "moved");
+    assert(until([&] { return vim::navigation_state(vte).line == 2; }));
+    vte_terminal_feed_child(vte, "ugg0", -1);
+    at(1, 1);
 }
 
 void language(VteTerminal *vte, GtkMenuButton *code, const string &dir) {
@@ -412,6 +519,9 @@ void mapped() {
         cerr << "No native Vim frame. Terminal reports:\n" << term->text() << endl;
         abort();
     }
+    GWeakRef status_ref;
+    g_weak_ref_init(&status_ref, status_label);
+    g_object_set_data(G_OBJECT(term->vte), "vim-status", &status_ref);
     navigation(term->vte, dir);
     assert(until(active));
     Ink styled;
@@ -485,6 +595,20 @@ void mapped() {
     assert(until([&] { return !gtk_widget_get_visible(view); }));
     expect(":call popup_clear()\r", native_splits);
     language(term->vte, GTK_MENU_BUTTON(code), dir);
+    // Full-screen redraw after growing beyond the initial PTY size must
+    // keep the first line visible in VTE, even under native rendering.
+    auto old_rows = vte_terminal_get_row_count(term->vte);
+    gtk_window_set_default_size(window, 820, 710);
+    assert(until([&] { return vte_terminal_get_row_count(term->vte) > old_rows; }));
+    send(":only!\r:enew!\r:setlocal number\r:call setline(1, map(range(1, 80), '\"item_\" .. v:val'))\r"
+         "gg02l:redraw!\r");
+    assert(until([&] {
+        g_autofree char *screen = vte_terminal_get_text_format(term->vte, VTE_FORMAT_TEXT);
+        return screen && string_view(screen).starts_with("  1 item_1\n") &&
+               string_view(gtk_label_get_text(GTK_LABEL(status_label))).ends_with("1:3");
+    }));
+    g_object_set_data(G_OBJECT(term->vte), "vim-status", nullptr);
+    g_weak_ref_clear(&status_ref);
     send(":qa!\r");
     assert(until([&] { return !term->alive(); }));
     gtk_window_destroy(window);

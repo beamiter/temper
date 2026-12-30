@@ -103,6 +103,7 @@ class Window {
     void setup_block_menu(Pane *, GtkWidget *card = nullptr);
     void place_card(Pane *);
     void layout(Pane *);
+    bool overrides_ide(guint key, guint mods) const;
     void setup_commands();
     bool key(guint keyval, guint code, GdkModifierType state);
     void palette(std::string query = {});

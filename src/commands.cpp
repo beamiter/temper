@@ -53,30 +53,67 @@ pair<guint, guint> binding(const string &chord) {
     }
     return {0, 0};
 }
+constexpr guint shift = GDK_CONTROL_MASK | GDK_SHIFT_MASK;
+const struct {
+    string id, title;
+    guint key, mods;
+    IdeAction action;
+} bindings[] = {
+    {"vim_goto_line", "Go to line", GDK_KEY_g, shift, IdeAction::GoTo},
+    {"vim_navigate_back", "Back in jump history", GDK_KEY_Left, GDK_ALT_MASK, IdeAction::Back},
+    {"vim_navigate_forward", "Forward in jump history", GDK_KEY_Right, GDK_ALT_MASK, IdeAction::Forward},
+    {"vim_next_diagnostic", "Next diagnostic", GDK_KEY_F8, 0, IdeAction::NextDiagnostic},
+    {"vim_previous_diagnostic", "Previous diagnostic", GDK_KEY_F8, GDK_SHIFT_MASK,
+     IdeAction::PreviousDiagnostic},
+    {"vim_previous_buffer", "Previous buffer", GDK_KEY_Page_Up, shift, IdeAction::PreviousBuffer},
+    {"vim_next_buffer", "Next buffer", GDK_KEY_Page_Down, shift, IdeAction::NextBuffer},
+    {"vim_save", "Save current buffer", GDK_KEY_s, GDK_CONTROL_MASK, IdeAction::Save},
+    {"vim_save_all", "Save all buffers", GDK_KEY_s, shift, IdeAction::SaveAll},
+    {"vim_close_buffer", "Close buffer", GDK_KEY_w, shift, IdeAction::CloseBuffer},
+    {"vim_open_file", "Open file dialog", GDK_KEY_o, shift, IdeAction::OpenFileDialog},
+    {"vim_quick_open", "Quick open", GDK_KEY_p, shift, IdeAction::QuickOpen},
+    {"vim_project_search", "Search project", GDK_KEY_f, shift, IdeAction::Search},
+    {"vim_build", "Build project", GDK_KEY_b, shift, IdeAction::Build},
+};
+
+string chord_label(guint key, guint mods) {
+    string label;
+    if (mods & GDK_CONTROL_MASK)
+        label += "Ctrl+";
+    if (mods & GDK_SHIFT_MASK)
+        label += "Shift+";
+    if (mods & GDK_ALT_MASK)
+        label += "Alt+";
+    return label + (key == GDK_KEY_Page_Down ? "PageDown"
+                    : key == GDK_KEY_Page_Up ? "PageUp"
+                                             : gdk_keyval_name(gdk_keyval_to_upper(key)));
+}
 } // namespace
 
+vector<vim::Shortcut> ide_shortcuts(const Config &cfg, function<bool(guint, guint)> global_override) {
+    vector<vim::Shortcut> results;
+    for (const auto &item : bindings) {
+        auto it = cfg.keybindings.find(item.id);
+        bool custom = it != cfg.keybindings.end();
+        string label = custom ? it->second : chord_label(item.key, item.mods);
+        auto [key, mods] = custom ? binding(label) : pair{item.key, item.mods};
+        string status;
+        if (label.empty())
+            status = "Disabled";
+        else if (!key || key == GDK_KEY_VoidSymbol)
+            status = "Invalid key";
+        else if (global_override && global_override(key, mods))
+            status = "Workspace override";
+        else if (ide_shortcut(cfg, key, mods) != item.action)
+            status = "Vim shortcut conflict";
+        else if (custom)
+            status = "Custom";
+        results.push_back({item.title, item.id, label, status});
+    }
+    return results;
+}
+
 optional<IdeAction> ide_shortcut(const Config &cfg, guint key, guint mods) {
-    constexpr guint shift = GDK_CONTROL_MASK | GDK_SHIFT_MASK;
-    static const struct {
-        string id;
-        guint key, mods;
-        IdeAction action;
-    } bindings[] = {
-        {"vim_goto_line", GDK_KEY_g, shift, IdeAction::GoTo},
-        {"vim_navigate_back", GDK_KEY_Left, GDK_ALT_MASK, IdeAction::Back},
-        {"vim_navigate_forward", GDK_KEY_Right, GDK_ALT_MASK, IdeAction::Forward},
-        {"vim_next_diagnostic", GDK_KEY_F8, 0, IdeAction::NextDiagnostic},
-        {"vim_previous_diagnostic", GDK_KEY_F8, GDK_SHIFT_MASK, IdeAction::PreviousDiagnostic},
-        {"vim_previous_buffer", GDK_KEY_Page_Up, shift, IdeAction::PreviousBuffer},
-        {"vim_next_buffer", GDK_KEY_Page_Down, shift, IdeAction::NextBuffer},
-        {"vim_save", GDK_KEY_s, GDK_CONTROL_MASK, IdeAction::Save},
-        {"vim_save_all", GDK_KEY_s, shift, IdeAction::SaveAll},
-        {"vim_close_buffer", GDK_KEY_w, shift, IdeAction::CloseBuffer},
-        {"vim_open_file", GDK_KEY_o, shift, IdeAction::OpenFileDialog},
-        {"vim_quick_open", GDK_KEY_p, shift, IdeAction::QuickOpen},
-        {"vim_project_search", GDK_KEY_f, shift, IdeAction::Search},
-        {"vim_build", GDK_KEY_b, shift, IdeAction::Build},
-    };
     const auto chord = pair{gdk_keyval_to_lower(key), mods};
     optional<IdeAction> fallback;
     for (const auto &item : bindings) {
@@ -109,6 +146,13 @@ WorkflowInsert workflow_target(weak_ptr<Terminal> source, function<Pane *()> cur
         return nullopt;
     };
 }
+bool Window::overrides_ide(guint key, guint mods) const {
+    auto chord = pair{gdk_keyval_to_lower(key), mods};
+    return shortcuts.contains(chord) && ranges::any_of(cfg.keybindings, [&](const auto &item) {
+               return !item.first.starts_with("vim_") && binding(item.second) == chord;
+           });
+}
+
 void Window::setup_commands() {
     commands.clear();
     shortcuts.clear();
@@ -567,9 +611,7 @@ bool Window::key(guint keyval, guint code, GdkModifierType state) {
     // An explicitly bound workspace command still wins a conflicting chord.
     if (pane->vim_ide && !launch.safe && gtk_window_get_focus(win) == pane->term->widget()) {
         auto action = ide_shortcut(cfg, keyval, mods);
-        if (action && (found == shortcuts.end() || !ranges::any_of(cfg.keybindings, [&](const auto &item) {
-                           return binding(item.second) == found->first && !item.first.starts_with("vim_");
-                       })))
+        if (action && !overrides_ide(keyval, mods))
             return ide_action(pane->term, win, *action);
     }
     bool at_cards = (pane->mode == "block" || pane->mode == "chat") && !pane->term->busy() &&

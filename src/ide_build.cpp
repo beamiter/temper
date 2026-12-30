@@ -1,8 +1,11 @@
 #include "ide_build.hpp"
+#include "file_access.hpp"
 #include "ui.hpp"
+#include <algorithm>
 #include <charconv>
 #include <fcntl.h>
 #include <filesystem>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -11,13 +14,15 @@ namespace {
 using namespace std;
 using namespace ui;
 namespace fs = std::filesystem;
+constexpr size_t log_limit = 128 * 1024;
+using Publish = function<bool(const vector<project_search::Match> &)>;
 
 bool readable(string_view s) {
     if (!g_utf8_validate(s.data(), s.size(), nullptr))
         return false;
     for (const char *p = s.data(); p < s.data() + s.size(); p = g_utf8_next_char(p)) {
         gunichar c = g_utf8_get_char(p);
-        if (g_unichar_iscntrl(c) || g_unichar_type(c) == G_UNICODE_FORMAT || c == 0x2028 || c == 0x2029)
+        if (local::unsafe(c))
             return false;
     }
     return true;
@@ -36,11 +41,94 @@ string suggestion(const string &root) {
     return "";
 }
 
+// Only link literal regular files inside the project. Validate again on click,
+// since a compiler may replace a directory or file after printing a diagnostic.
+optional<string> project_file(const string &root, const fs::path &name) {
+    fs::path base(root), path = base / name;
+    if (!base.is_absolute() || base == base.root_path() || !local::valid_path(path.native()))
+        return nullopt;
+    path = path.lexically_normal();
+    auto relative = path.lexically_relative(base);
+    if (relative.empty() || *relative.begin() == ".." || path.native().size() > 900)
+        return nullopt;
+    local::Fd file{local::lookup(path)};
+    struct stat st{};
+    if (file.fd < 0 || fstat(file.fd, &st) || !S_ISREG(st.st_mode))
+        return nullopt;
+    return path.string();
+}
+
+// GCC and Clang may wrap the filename and message in SGR colors. Accept
+// only those markers and GCC's trailing clear-to-end-of-line, never arbitrary
+// control sequences, cursor movement or OSC links.
+optional<BuildLocation> parse_location(const string &root, string_view row, bool &shortened) {
+    if (row.ends_with('\r'))
+        row.remove_suffix(1);
+    string plain;
+    if (row.find('\x1b') != string_view::npos) {
+        while (!row.empty()) {
+            auto esc = row.find('\x1b');
+            plain.append(row.substr(0, esc));
+            if (esc == string_view::npos)
+                break;
+            row.remove_prefix(esc);
+            if (row.starts_with("\x1b[K")) {
+                row.remove_prefix(3);
+                continue;
+            }
+            if (!row.starts_with("\x1b["))
+                return nullopt;
+            auto end = row.find_first_not_of("0123456789;:", 2);
+            if (end == string_view::npos || row[end] != 'm')
+                return nullopt;
+            row.remove_prefix(end + 1);
+        }
+        row = plain;
+    }
+    auto sep = row.find(':');
+    if (!sep || sep == string_view::npos || sep > 900)
+        return nullopt;
+    const auto *end = row.data() + row.size();
+    int line = 0, column = 0;
+    auto [p, err] = from_chars(row.data() + sep + 1, end, line);
+    if (err != errc{} || line <= 0 || (p != end && *p != ':'))
+        return nullopt;
+    if (p != end && p + 1 != end && g_ascii_isdigit(p[1])) {
+        auto [next, ec] = from_chars(p + 1, end, column);
+        if (ec != errc{} || column <= 0 || (next != end && *next != ':'))
+            return nullopt;
+        p = next;
+    }
+    auto path = project_file(root, row.substr(0, sep));
+    if (!path)
+        return nullopt;
+    if (p != end)
+        ++p;
+    while (p != end && (*p == ' ' || *p == '\t'))
+        ++p;
+    string text(p, end);
+    replace(text.begin(), text.end(), '\t', ' ');
+    if (!readable(text))
+        return nullopt;
+    if (text.size() > 256) {
+        auto len = size_t(253);
+        while ((text[len] & 0xc0) == 0x80)
+            --len;
+        text.resize(len);
+        text += "…";
+        shortened = true;
+    }
+    return BuildLocation{*path, line, column, std::move(text)};
+}
+
 // Keep only the most recent output so errors at the end of a long build
 // remain available. Continue draining the pipe even when the log is full.
 struct Build {
     string root, log;
     function<bool(const BuildLocation &)> jump;
+    Publish publish;
+    vector<BuildLocation> points;
+    GtkWidget *send{};
     GtkWidget *command{}, *run{}, *stop{}, *status{}, *view{}, *locations{};
     int fd = -1;
     GPid child = 0;
@@ -50,7 +138,6 @@ struct Build {
     void report(const string &s) { gtk_label_set_text(GTK_LABEL(status), s.c_str()); }
 
     void drain() {
-        constexpr size_t limit = 128 * 1024;
         bool changed = false;
         for (int i = 0; i < 32; ++i) {
             char bytes[8192];
@@ -62,8 +149,8 @@ struct Build {
         }
         if (!changed)
             return;
-        if (log.size() > limit) {
-            log.erase(0, log.size() - limit);
+        if (log.size() > log_limit) {
+            log.erase(0, log.size() - log_limit);
             clipped = true;
         }
         // GTK's word-wrap cost can dominate the UI for a single huge line.
@@ -88,43 +175,48 @@ struct Build {
         gtk_text_buffer_set_text(buffer, text.c_str(), -1);
     }
 
-    void diagnostics() {
-        string_view rest(log);
-        if (clipped) {
-            auto lf = rest.find('\n');
-            if (lf == string_view::npos)
-                return;
-            rest.remove_prefix(lf + 1);
+    void send_diagnostics(GtkWindow *window) {
+        if (child || !publish || points.empty() || !gtk_widget_is_sensitive(send))
+            return;
+        vector<project_search::Match> items;
+        for (const auto &point : points) {
+            if (!project_file(root, point.path))
+                return report("A diagnostic file is no longer available. Run the build again.");
+            items.push_back({point.path, point.line, point.snippet, max(1, point.column)});
         }
-        int count = 0;
-        while (!rest.empty() && count < 48) {
-            auto lf = rest.find('\n');
-            auto row = rest.substr(0, lf);
-            if (auto point = build_location(root, row)) {
-                auto title =
-                    fs::path(point->path).lexically_relative(root).string() + ":" + to_string(point->line);
-                if (point->column)
-                    title += ":" + to_string(point->column);
-                auto *b = add(
-                    locations,
-                    styled(
-                        button(title,
-                               [this, target = *point] {
-                                   auto fresh =
-                                       build_location(root, target.path + ":" + to_string(target.line));
-                                   if (!fresh || fresh->path != target.path || !jump(target))
-                                       report(
-                                           "Check the project file and return to Vim before trying again.");
-                               }),
-                        "flat"));
-                auto *l = GTK_LABEL(gtk_button_get_child(GTK_BUTTON(b)));
-                gtk_label_set_xalign(l, 0);
-                gtk_label_set_ellipsize(l, PANGO_ELLIPSIZE_MIDDLE);
-                ++count;
-            }
-            if (lf == string_view::npos)
-                break;
-            rest.remove_prefix(lf + 1);
+        if (!publish(items))
+            return report("Vim quickfix is unavailable. Return to normal mode and try again.");
+        gtk_window_destroy(window);
+    }
+
+    void diagnostics(string message, bool cancelled) {
+        auto parsed = build_diagnostics(root, log, clipped);
+        points = std::move(parsed.items);
+        if (clipped)
+            message += " · last 128 KiB shown";
+        message += " · " + to_string(points.size()) + " diagnostics";
+        if (parsed.truncated)
+            message += " (truncated)";
+        report(message);
+        if (send)
+            gtk_widget_set_sensitive(send, !cancelled && !points.empty());
+        for (const auto &point : points) {
+            auto title = fs::path(point.path).lexically_relative(root).string() + ":" + to_string(point.line);
+            if (point.column)
+                title += ":" + to_string(point.column);
+            auto *b = add(
+                locations,
+                styled(button(title,
+                              [this, point] {
+                                  if (!project_file(root, point.path) || !jump(point))
+                                      report("Check the project file and return to Vim before trying again.");
+                              }),
+                       "flat"));
+            if (!point.snippet.empty())
+                gtk_widget_set_tooltip_text(b, point.snippet.c_str());
+            auto *l = GTK_LABEL(gtk_button_get_child(GTK_BUTTON(b)));
+            gtk_label_set_xalign(l, 0);
+            gtk_label_set_ellipsize(l, PANGO_ELLIPSIZE_MIDDLE);
         }
     }
 
@@ -149,11 +241,10 @@ struct Build {
             string message = cancelled                         ? "Cancelled"
                              : waited > 0 && WIFEXITED(result) ? "Exit " + to_string(WEXITSTATUS(result))
                                                                : "Terminated";
-            report(message + (clipped ? " · last 128 KiB shown" : ""));
             gtk_widget_set_sensitive(command, true);
             gtk_widget_set_sensitive(run, true);
             gtk_widget_set_sensitive(stop, false);
-            diagnostics();
+            diagnostics(message, cancelled);
         }
         close(fd);
         fd = -1;
@@ -186,6 +277,9 @@ struct Build {
             return report("Cannot monitor build output.");
         }
         clear(locations);
+        points.clear();
+        if (send)
+            gtk_widget_set_sensitive(send, false);
         log.clear();
         clipped = false;
         gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(view)), "", 0);
@@ -214,35 +308,44 @@ struct Build {
 } // namespace
 
 optional<BuildLocation> build_location(const string &root, string_view message) {
-    auto sep = message.find(':');
-    if (!sep || sep == string_view::npos || sep > 900 || !readable(message.substr(0, sep)))
-        return nullopt;
-    const auto *end = message.data() + message.size();
-    int line = 0, column = 0;
-    auto [p, err] = from_chars(message.data() + sep + 1, end, line);
-    if (err != errc{} || line <= 0 || (p != end && *p != ':'))
-        return nullopt;
-    if (p != end && p + 1 != end && g_ascii_isdigit(p[1])) {
-        auto [next, ec] = from_chars(p + 1, end, column);
-        if (ec != errc{} || column <= 0 || (next != end && *next != ':'))
-            return nullopt;
-    }
-    // Build output is untrusted. Only link regular project files. Never treat
-    // the rest of the compiler message as a Vim command or path.
-    fs::path name(message.substr(0, sep));
-    if (root.empty() || !fs::path(root).is_absolute())
-        return nullopt;
-    error_code ec;
-    auto path = fs::canonical(fs::path(root) / name, ec);
-    if (ec || !fs::is_regular_file(path, ec) || path.string().size() > 900 || !readable(path.string()))
-        return nullopt;
-    auto relative = path.lexically_relative(root);
-    if (relative.empty() || *relative.begin() == "..")
-        return nullopt;
-    return BuildLocation{path.string(), line, column};
+    bool shortened = false;
+    return parse_location(root, message, shortened);
 }
 
-void build_dialog(GtkWindow *parent, const string &root, function<bool(const BuildLocation &)> jump) {
+BuildDiagnostics build_diagnostics(const string &root, string_view log, bool clipped) {
+    BuildDiagnostics result;
+    if (log.size() > log_limit) {
+        log.remove_prefix(log.size() - log_limit);
+        clipped = true;
+    }
+    if (clipped) {
+        result.truncated = true;
+        auto first = log.find('\n');
+        if (first == string_view::npos)
+            return result;
+        log.remove_prefix(first + 1);
+    }
+    size_t bytes = 0;
+    while (!log.empty()) {
+        auto end = log.find('\n');
+        if (auto point = parse_location(root, log.substr(0, end), result.truncated)) {
+            // Bound the complete wire request, including numeric fields and tabs.
+            bytes += point->path.size() + point->snippet.size() + 24;
+            if (result.items.size() == 48 || bytes > 48 * 1024) {
+                result.truncated = true;
+                break;
+            }
+            result.items.push_back(std::move(*point));
+        }
+        if (end == string_view::npos)
+            break;
+        log.remove_prefix(end + 1);
+    }
+    return result;
+}
+
+void build_dialog(GtkWindow *parent, const string &root, function<bool(const BuildLocation &)> jump,
+                  Publish publish) {
     auto *panel = pad(column(8), 14);
     auto *window = dialog(parent, "Build project", 750, 480, panel);
     gtk_window_set_modal(window, false);
@@ -258,6 +361,7 @@ void build_dialog(GtkWindow *parent, const string &root, function<bool(const Bui
                            [](gpointer data) { delete static_cast<Build *>(data); });
     b->root = path.string();
     b->jump = std::move(jump);
+    b->publish = std::move(publish);
     auto *dir = add(panel, label(b->root));
     gtk_label_set_ellipsize(GTK_LABEL(dir), PANGO_ELLIPSIZE_NONE);
     gtk_label_set_wrap(GTK_LABEL(dir), true);
@@ -297,7 +401,16 @@ void build_dialog(GtkWindow *parent, const string &root, function<bool(const Bui
                          gtk_adjustment_set_value(adjustment, gtk_adjustment_get_upper(adjustment));
                      }),
                      nullptr);
-    add(panel, label("Diagnostics · select a project location to open it in Vim", "dim-label"));
+    auto *heading = add(panel, row());
+    add(heading, expand(label("Diagnostics · select a project location to open it in Vim", "dim-label")));
+    if (b->publish) {
+        b->send = add(
+            heading,
+            button(
+                "Send to quickfix", [b, window] { b->send_diagnostics(window); },
+                "Create a new Vim quickfix list from these diagnostics. Use :colder for the previous list."));
+        gtk_widget_set_sensitive(b->send, false);
+    }
     b->locations = column(1);
     auto *links = add(panel, scroll(b->locations));
     gtk_widget_set_vexpand(links, false);

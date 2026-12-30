@@ -17,7 +17,7 @@ void jump(const shared_ptr<Terminal> &term, IdeAction action, vim::Position targ
 
 bool open_at(const shared_ptr<Terminal> &term, vim::Position origin, const Match &file) {
     if (!term || !origin.ticket || !gtk_widget_get_mapped(term->widget()) ||
-        vim::navigation_state(term->vte).ticket != origin.ticket)
+        !vim::same_context(term->vte, origin.ticket))
         return false;
     gtk_widget_grab_focus(term->widget());
     vim::Position target{file.line, file.column, origin.ticket};
@@ -61,9 +61,11 @@ void choose_file(const shared_ptr<Terminal> &term, GtkWindow *parent, vim::Posit
 }
 
 void goto_line(const shared_ptr<Terminal> &term, GtkWindow *parent, vim::Position origin);
-void project(shared_ptr<Terminal> term, GtkWindow *parent, bool text);
+void project(shared_ptr<Terminal> term, GtkWindow *parent, bool text, project_search::Options initial = {});
 using Commands = vector<project_search::Command>;
-using OpenGitHistory = function<void(const string &)>;
+IdeProject *integration(const shared_ptr<Terminal> &term) {
+    return static_cast<IdeProject *>(g_object_get_data(G_OBJECT(term->vte), "vim-project"));
+}
 
 Commands catalog(const shared_ptr<Terminal> &term, GtkWindow *parent, vim::Position origin) {
     Commands commands;
@@ -71,7 +73,7 @@ Commands catalog(const shared_ptr<Terminal> &term, GtkWindow *parent, vim::Posit
     auto ready = [weak = weak_ptr(term), origin] {
         auto t = weak.lock();
         return t && origin.ticket && gtk_widget_get_mapped(t->widget()) &&
-               vim::navigation_state(t->vte).ticket == origin.ticket;
+               vim::same_context(t->vte, origin.ticket);
     };
     auto add_command = [&](const char *name, const char *aliases, auto action) {
         commands.push_back({name, aliases, ready, [weak = weak_ptr(term), action, ready](const string &) {
@@ -81,21 +83,39 @@ Commands catalog(const shared_ptr<Terminal> &term, GtkWindow *parent, vim::Posit
                                 }
                             }});
     };
-    add_command("Search project", "find text grep", [parent](auto t) { project(t, parent, true); });
+    auto search = [weak = weak_ptr(term), parent, ready](bool todos, const string &query) {
+        if (auto t = weak.lock(); t && ready()) {
+            gtk_widget_grab_focus(t->widget());
+            project_search::Options options;
+            options.query = query;
+            if (todos) {
+                options.regex = true;
+                options.mode = project_search::Case::Ignore;
+                options.query = R"(\b(?:TODO|FIXME|HACK|XXX|BUG)\b)";
+                if (!query.empty()) {
+                    g_autofree char *literal = g_regex_escape_string(query.c_str(), -1);
+                    options.query += string(".*") + literal;
+                }
+            }
+            project(t, parent, true, std::move(options));
+        }
+    };
+    commands.push_back({"Search project", "find text grep", ready,
+                        [search](const string &text) { search(false, text); }, '!'});
+    commands.push_back(
+        {"Find TODOs", "todo fixme hack", ready, [search](const string &text) { search(true, text); }, '^'});
     add_command("Go to line or column", "goto jump",
                 [parent, origin](auto t) { goto_line(t, parent, origin); });
     add_command("Build project…", "make compile", [parent](auto t) { open_build(t, parent); });
-    if (auto *changes =
-            static_cast<function<void()> *>(g_object_get_data(G_OBJECT(term->vte), "vim-changes")))
+    if (auto *git = integration(term)) {
         add_command("Git changes", "simplegit status diff stage unstage",
-                    [open = *changes](auto) { open(); });
-    if (auto *history = static_cast<OpenGitHistory *>(g_object_get_data(G_OBJECT(term->vte), "vim-history"));
-        history && *history)
+                    [open = git->changes](auto) { open(); });
         commands.push_back(
-            project_search::history_command(ready, [open = *history, ready](const string &query) {
+            project_search::history_command(ready, [open = git->history, ready](const string &query) {
                 if (ready())
                     open(query);
             }));
+    }
     auto nav = [&](const char *name, const char *aliases, IdeAction action) {
         add_command(name, aliases, [action, origin](auto t) { jump(t, action, origin); });
     };
@@ -116,9 +136,31 @@ Commands catalog(const shared_ptr<Terminal> &term, GtkWindow *parent, vim::Posit
     return commands;
 }
 
-void project(shared_ptr<Terminal> term, GtkWindow *parent, bool text) {
+void project(shared_ptr<Terminal> term, GtkWindow *parent, bool text, project_search::Options initial) {
     auto origin = vim::navigation_state(term->vte);
-    project_search::picker(
+    vim::Picker picker;
+    if (!text) {
+        if (auto *project = integration(term))
+            picker.shortcuts = project->shortcuts();
+        picker.load = [weak = weak_ptr(term), origin](vim::Source source, function<void(vim::Choices)> done) {
+            auto t = weak.lock();
+            if (!t || !gtk_widget_get_mapped(t->widget()) || !vim::same_context(t->vte, origin.ticket))
+                return done({{}, "Vim changed. Reopen Quick open."});
+            if (auto *project = integration(t);
+                source == vim::Source::Recent && project && project->is_private())
+                return done({{}, "Recent files are hidden in private tabs."});
+            vim::list_choices(t->vte, origin.ticket, source, std::move(done));
+        };
+        picker.select = [weak = weak_ptr(term), origin](const vim::Target &target) {
+            auto t = weak.lock();
+            if (!t || !gtk_widget_get_mapped(t->widget()) || !vim::same_context(t->vte, origin.ticket))
+                return false;
+            gtk_widget_grab_focus(t->widget());
+            vim::select_choice(t->vte, origin.ticket, target, feedback(t));
+            return true;
+        };
+    }
+    auto *dialog = project_search::picker(
         parent, term->cwd(), text,
         [weak = weak_ptr<Terminal>(term), origin](const Match &file) {
             return open_at(weak.lock(), origin, file);
@@ -127,19 +169,33 @@ void project(shared_ptr<Terminal> term, GtkWindow *parent, bool text) {
         [weak = weak_ptr(term), origin](const vector<Match> &matches) {
             if (auto t = weak.lock(); t && gtk_widget_get_mapped(t->widget()))
                 vim::publish_search(t->vte, origin.ticket, matches, feedback(t));
-        });
+        },
+        std::move(picker), std::move(initial));
+    // Another pane may keep the parent window alive after this Vim exits.
+    g_signal_connect_object(term->vte, "unmap", G_CALLBACK(gtk_window_destroy), dialog, G_CONNECT_SWAPPED);
 }
 } // namespace
 
 static void open_build(const shared_ptr<Terminal> &term, GtkWindow *parent) {
-    build_dialog(parent, term->cwd(), [weak = weak_ptr(term)](const BuildLocation &point) {
-        auto t = weak.lock();
-        return t && open_at(t, vim::navigation_state(t->vte), {point.path, point.line, {}, point.column});
-    });
+    auto origin = vim::navigation_state(term->vte);
+    build_dialog(
+        parent, term->cwd(),
+        [weak = weak_ptr(term)](const BuildLocation &point) {
+            auto t = weak.lock();
+            return t && open_at(t, vim::navigation_state(t->vte), {point.path, point.line, {}, point.column});
+        },
+        [weak = weak_ptr(term), origin](const vector<Match> &items) {
+            auto t = weak.lock();
+            if (!t || !origin.ticket || !gtk_widget_get_mapped(t->widget()) ||
+                !vim::same_context(t->vte, origin.ticket))
+                return false;
+            gtk_widget_grab_focus(t->widget());
+            vim::publish_search(t->vte, origin.ticket, items, feedback(t), true);
+            return true;
+        });
 }
 
-GtkWidget *ide_toolbar(shared_ptr<Terminal> term, GtkWindow *parent, function<void()> changes,
-                       OpenGitHistory history) {
+GtkWidget *ide_toolbar(shared_ptr<Terminal> term, GtkWindow *parent, IdeProject project) {
     auto *bar = row(2);
     auto *status = add(bar, expand(label("Vim 9", "dim-label")));
     auto *ref = new GWeakRef{};
@@ -166,11 +222,9 @@ GtkWidget *ide_toolbar(shared_ptr<Terminal> term, GtkWindow *parent, function<vo
     navigation("go-previous-symbolic", "Back in Vim jump history", IdeAction::Back);
     navigation("go-next-symbolic", "Forward in Vim jump history", IdeAction::Forward);
     navigation("go-jump-symbolic", "Go to line or line:byte-column", IdeAction::GoTo);
-    g_object_set_data_full(G_OBJECT(term->vte), "vim-changes", new function<void()>(changes),
-                           [](gpointer p) { delete static_cast<function<void()> *>(p); });
-    g_object_set_data_full(G_OBJECT(term->vte), "vim-history", new OpenGitHistory(std::move(history)),
-                           [](gpointer p) { delete static_cast<OpenGitHistory *>(p); });
-    add(controls, button("Git", std::move(changes), "Review working tree and staged changes"));
+    add(controls, button("Git", project.changes, "Review working tree and staged changes"));
+    g_object_set_data_full(G_OBJECT(term->vte), "vim-project", new IdeProject(std::move(project)),
+                           [](gpointer p) { delete static_cast<IdeProject *>(p); });
     navigation("folder-open-symbolic", "Quick open in Vim", IdeAction::QuickOpen);
     navigation("system-search-symbolic", "Search project", IdeAction::Search);
     navigation("sidebar-show-symbolic", "Toggle project explorer (Vim netrw)", IdeAction::Explorer);
@@ -184,15 +238,6 @@ GtkWidget *ide_toolbar(shared_ptr<Terminal> term, GtkWindow *parent, function<vo
     navigation("go-up-symbolic", "Previous quickfix diagnostic", IdeAction::PreviousDiagnostic);
     navigation("go-down-symbolic", "Next quickfix diagnostic", IdeAction::NextDiagnostic);
     navigation("view-list-symbolic", "Open quickfix", IdeAction::Quickfix);
-    g_signal_connect_object(term->vte, "cursor-moved", G_CALLBACK(+[](VteTerminal *vte, GtkWidget *w) {
-                                long col = 0;
-                                long line = 0;
-                                vte_terminal_get_cursor_position(vte, &col, &line);
-                                string title = "Vim 9  ·  " + to_string(line + 1) + ":" + to_string(col + 1);
-                                gtk_label_set_text(GTK_LABEL(w), title.c_str());
-                                gtk_widget_set_tooltip_text(w, "Cursor position in terminal cells");
-                            }),
-                            status, G_CONNECT_DEFAULT);
     return bar;
 }
 
@@ -213,7 +258,7 @@ function<void(vim::LanguageReply)> feedback(const shared_ptr<Terminal> &term) {
         const char *text = result.status == "end"        ? "No more entries"
                            : result.status == "modified" ? "Save changes first"
                            : result.status == "busy"     ? "Return to Normal mode"
-                           : result.status == "changed"  ? "Position changed · retry"
+                           : result.status == "changed"  ? "Vim changed · retry"
                            : result.status == "invalid"  ? "Invalid file or position"
                            : result.status == "error"    ? "Vim command failed"
                                                          : "Vim unavailable";

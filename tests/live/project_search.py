@@ -27,14 +27,15 @@ func! Trace(timer)
         let g:last_position = pos
     endif
     let hits = getqflist()
-    if !empty(hits) && !exists('g:recorded_hits')
+    let active = getqflist({'id': 0}).id
+    if !empty(hits) && get(g:, 'recorded_hits', 0) != active
         let rows = []
         for hit in hits
             call add(rows, fnamemodify(bufname(hit.bufnr), ':p') . ':' . hit.lnum . ':' . hit.col)
         endfor
         call writefile(rows, $HOME . '/next')
         call rename($HOME . '/next', $HOME . '/matches')
-        let g:recorded_hits = 1
+        let g:recorded_hits = active
     endif
 endfunc
 au VimEnter * call timer_start(100, 'Trace', {'repeat': -1})
@@ -147,6 +148,8 @@ def check(proc, home, work):
         key("ctrl+shift+p")
         window("^Quick open$")
         text(query)
+        if query[0] in "&%~=[,'@#":
+            time.sleep(.55)
         key(*moves, "Return")
         time.sleep(.65)  # Let GTK unmap the modal before refocusing the parent.
 
@@ -251,6 +254,10 @@ def check(proc, home, work):
         hidden("^Quick open$")
         hidden("^Git history$")
         assert xdo("getwindowname", main).startswith("Private ")
+    quick("'start")
+    window("^Quick open$")
+    key("Escape")
+    hidden("^Quick open$")
     privacy(False)
     quick(">Git history")
     window("^Git history$")
@@ -259,6 +266,39 @@ def check(proc, home, work):
     key("l")
     expect("src/candidate.rs", 5, 3)
     print("PASS private tabs blocked both Git history shortcuts and public access resumed", flush=True)
+    # Exercise both real tags addresses, a search, and the original Vim
+    # list selection after hiding every result except the one we need.
+    (work / "helpers.cpp").write_text("int size();\nint square(int x) { return x * x; }\n")
+    (work / "tags").write_text('test34\tsrc/candidate.rs\t5;"\tf\n'
+                               'square\thelpers.cpp\t/^int square(int x) { return x * x; }$/;"\tf\n')
+    quick(":2")
+    expect("src/candidate.rs", 2, 1)
+    quick("@test34")
+    expect("src/candidate.rs", 5, 3)
+    quick("#square")
+    expect("helpers.cpp", 2, 5)
+    quick("'candidate")
+    expect("src/candidate.rs", 5, 1)  # Vim's default :buffer resets the column.
+    quick("[needle42")
+    expect("src/candidate.rs", 4, 5)
+    print("PASS document and project tags, recent file and current-file diagnostics", flush=True)
+
+    (work / "src/todo.txt").write_text("urgent.run\n// FIXME: urgent.run task\n// TODO: urgentXrun\n")
+    for query, entries in (("!urgent.run", ["1:1", "2:11"]), ("^urgent.run", ["2:4"])):
+        matches.unlink(missing_ok=True)
+        quick(query)
+        window("^Search project$")
+        deadline = time.monotonic() + 8
+        while not matches.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(.05)
+        assert matches.exists(), query
+        actual = matches.read_text().splitlines()
+        assert actual == [f"{work}/src/todo.txt:{loc}" for loc in entries], (query, actual)
+        key("Escape")
+    quick("&fixme")
+    expect("src/todo.txt", 2, 4)
+    print("PASS literal text and filtered TODO shortcuts, opening the published quickfix result", flush=True)
+    editor()
     text(":qa!")
     key("Return")
     assert proc.wait(timeout=8) == 0

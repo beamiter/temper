@@ -2,6 +2,7 @@
 #include "file_access.hpp"
 #include "ui.hpp"
 #include "vim_position.hpp"
+#include "vim_symbols.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -373,10 +374,17 @@ struct Picker : enable_shared_from_this<Picker> {
     Results files;
     function<void(const vector<Match> &)> publish;
     vector<Command> commands;
+    vim::Picker editor;
+    vim::Source source = vim::Source::None;
+    vim::Choices choices;
+    shared_ptr<GCancellable> loading;
+    bool waiting_for_vim = false;
     bool showing_commands = false;
     size_t generation = 0;
     shared_ptr<GCancellable> cancel;
     ~Picker() {
+        if (loading)
+            g_cancellable_cancel(loading.get());
         if (cancel)
             g_cancellable_cancel(cancel.get());
     }
@@ -445,9 +453,147 @@ struct Picker : enable_shared_from_this<Picker> {
         gtk_widget_set_sensitive(entry, cmd.available());
     }
 
+    void reset_choices(vim::Source next = vim::Source::None) {
+        if (loading)
+            g_cancellable_cancel(loading.get());
+        loading.reset();
+        choices = {};
+        source = next;
+        gtk_widget_set_sensitive(stop, bool(cancel));
+    }
+
+    void collect() {
+        if (!loading || waiting_for_vim)
+            return;
+        if (source == vim::Source::Workspace) {
+            check_paths({});
+            return;
+        }
+        waiting_for_vim = true;
+        editor.load(source, [weak = weak_from_this(), token = loading](vim::Choices result) {
+            auto self = weak.lock();
+            if (!self)
+                return;
+            self->waiting_for_vim = false;
+            if (self->loading != token) {
+                // The Vim bridge accepts one request at a time. Send only the
+                // most recent prefix when the previous reply finally arrives.
+                self->collect();
+                return;
+            }
+            self->check_paths(std::move(result));
+        });
+    }
+
+    void check_paths(vim::Choices rows) {
+        local::background<vim::Choices>(
+            GTK_WIDGET(dialog),
+            [root = root, source = source, rows = std::move(rows), token = loading]() mutable {
+                if (source != vim::Source::Workspace)
+                    vim::project_only(root, rows);
+                if (!rows.error.empty() ||
+                    (source != vim::Source::Workspace && source != vim::Source::Document))
+                    return std::move(rows);
+                if (source == vim::Source::Document && rows.items.size() != 1)
+                    return vim::Choices{{}, "Open a saved file in this project to find symbols."};
+                auto result = symbols(root, rows.items.empty() ? "" : rows.items[0].path, token.get());
+                vim::Choices out{{}, std::move(result.error), result.capped, result.skipped};
+                for (auto &m : result.items)
+                    out.items.push_back({std::move(m.path), std::move(m.snippet), m.line, m.column});
+                return out;
+            },
+            [weak = weak_from_this(), token = loading](vim::Choices result) {
+                if (auto self = weak.lock(); self && self->loading == token) {
+                    self->loading.reset();
+                    gtk_widget_set_sensitive(self->stop, bool(self->cancel));
+                    self->choices = std::move(result);
+                    self->render();
+                }
+            });
+    }
+
+    bool show_choices(const string &text) {
+        auto next = editor.load && !text.empty() ? vim::source(text.front()) : vim::Source::None;
+        if (next != source) {
+            reset_choices(next);
+            if (source != vim::Source::None) {
+                loading = shared_ptr<GCancellable>(g_cancellable_new(), g_object_unref);
+                gtk_widget_set_sensitive(stop, true);
+                collect();
+            }
+        }
+        if (source == vim::Source::None)
+            return false;
+        string name = vim::source_name(source);
+        if (loading || !choices.error.empty()) {
+            message(summary, loading ? "Reading " + name + "…" : choices.error);
+            return true;
+        }
+        auto matches = vim::filter_choices(choices, root, text.substr(1));
+        size_t count = min<size_t>(8, matches.size());
+        for (size_t i = 0; i < count; ++i) {
+            auto &target = choices.items[matches[i]];
+            auto path = fs::path(target.path).lexically_relative(root).string();
+            if (source != vim::Source::Windows && source != vim::Source::Buffers &&
+                source != vim::Source::Recent)
+                path += ":" + to_string(target.line) + ":" + to_string(target.column);
+            auto title = path;
+            if (!target.text.empty())
+                title = !target.snapshot || source == vim::Source::Windows ? target.text + "    " + path
+                                                                           : path + "    " + target.text;
+            auto *button = option(title, [weak = weak_from_this(), target, stamp = generation] {
+                auto self = weak.lock();
+                if (!self || self->generation != stamp)
+                    return;
+                if (!target.snapshot)
+                    self->open({target.path, target.line, {}, target.column});
+                else if (self->editor.select && self->editor.select(target))
+                    gtk_window_destroy(self->dialog);
+                else
+                    message(self->summary, "Vim changed. Reopen Quick open.");
+            });
+            gtk_widget_set_tooltip_text(button, title.c_str());
+        }
+        string msg =
+            name + " · " + (count ? to_string(count) + " of " + to_string(matches.size()) : "No matches");
+        if (choices.capped)
+            msg += " · Limit reached";
+        if (choices.skipped)
+            msg += " · " + to_string(choices.skipped) + " skipped";
+        if (count)
+            msg += " · ↑ ↓ select · Enter to open";
+        message(summary, msg);
+        return true;
+    }
+
     bool catalog(const string &text) {
+        if (show_choices(text))
+            return true;
         if (text.empty())
             return false;
+        // This is a reference, not a command list. Enter shows the config
+        // key and never runs an action such as Save or Close.
+        if (text.front() == '?' && !editor.shortcuts.empty()) {
+            auto query = local::fold(text.substr(1));
+            for (const auto &key : editor.shortcuts) {
+                auto title = key.title;
+                if (!key.chord.empty())
+                    title += "    " + key.chord;
+                if (!key.status.empty())
+                    title += "  ·  " + key.status;
+                if (local::fold(title + " " + key.id).find(query) == string::npos)
+                    continue;
+                auto *row = option(title, [weak = weak_from_this(), stamp = generation, key] {
+                    if (auto self = weak.lock(); self && self->generation == stamp)
+                        message(self->summary, "[keybindings]  " + key.id);
+                });
+                gtk_widget_set_tooltip_text(row, key.id.c_str());
+            }
+            message(summary, gtk_widget_get_first_child(list)
+                                 ? "Vim shortcuts · Enter to show the configuration key"
+                                 : "No matching shortcuts");
+            return true;
+        }
         if (text.front() != '>') {
             for (size_t i = 0; i < commands.size(); ++i)
                 if (text.front() == commands[i].prefix) {
@@ -558,6 +704,11 @@ struct Picker : enable_shared_from_this<Picker> {
     }
 
     void cancel_work() {
+        if (loading) {
+            reset_choices(source);
+            choices.error = "Cancelled. Refresh to reload.";
+            render();
+        }
         if (!cancel)
             return;
         g_cancellable_cancel(cancel.get());
@@ -567,6 +718,11 @@ struct Picker : enable_shared_from_this<Picker> {
     }
 
     void refresh() {
+        if (source != vim::Source::None) {
+            reset_choices();
+            render();
+            return;
+        }
         cancel_work();
         optional<Options> search;
         if (mode) {
@@ -595,7 +751,7 @@ struct Picker : enable_shared_from_this<Picker> {
                 if (!self || self->cancel != token)
                     return;
                 self->cancel.reset();
-                gtk_widget_set_sensitive(self->stop, false);
+                gtk_widget_set_sensitive(self->stop, bool(self->loading));
                 if (!result.error.empty()) {
                     message(self->note, result.error + (self->mode ? " · " + self->pending : ""));
                     return;
@@ -641,8 +797,10 @@ gboolean navigate(GtkEventControllerKey *, guint key, guint, GdkModifierType mod
 } // namespace
 
 GtkWindow *picker(GtkWindow *parent, const string &root, bool search, function<bool(const Match &)> open,
-                  vector<Command> commands, function<void(const vector<Match> &)> publish) {
+                  vector<Command> commands, function<void(const vector<Match> &)> publish,
+                  vim::Picker vim_picker, Options initial) {
     auto state = make_shared<Picker>();
+    state->editor = std::move(vim_picker);
     state->commands = std::move(commands);
     state->publish = std::move(publish);
     state->root = root;
@@ -659,17 +817,43 @@ GtkWindow *picker(GtkWindow *parent, const string &root, bool search, function<b
                           [](const Command &cmd) { return cmd.prefix == '$'; }))
         gtk_widget_set_tooltip_text(state->filter,
                                     "$query searches Git history. Use ./ for a literal filename.");
-    gtk_entry_set_max_length(GTK_ENTRY(state->filter), 256);
+    gtk_entry_set_max_length(GTK_ENTRY(state->filter), search ? 1024 : 256);
     connect(state->filter, "activate", [state] {
         if (state->mode)
             state->refresh();
         else if (auto *row = gtk_list_box_get_selected_row(GTK_LIST_BOX(state->list)))
             g_signal_emit_by_name(gtk_list_box_row_get_child(row), "clicked");
     });
-    if (search)
+    if (search) {
         add(controls, state->options());
-    else
+        gtk_editable_set_text(GTK_EDITABLE(state->filter), initial.query.c_str());
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(state->mode), unsigned(initial.mode));
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(state->regex), initial.regex);
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(state->whole), initial.whole);
+        gtk_editable_set_text(GTK_EDITABLE(state->glob), initial.glob.c_str());
+    } else {
         connect(state->filter, "changed", [state] { state->render(); });
+        if (state->editor.load) {
+            gtk_entry_set_placeholder_text(GTK_ENTRY(state->filter),
+                                           "Filter project files · :line · >command · &quickfix");
+            auto *help = gtk_menu_button_new();
+            gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(help), "help-about-symbolic");
+            gtk_widget_set_tooltip_text(help, "Quick open shortcuts");
+            auto *popup = GTK_POPOVER(gtk_popover_new());
+            auto *guide = pad(column(6), 14);
+            add(guide, label("Quick open", "heading"));
+            for (const char *line :
+                 {"file:line:column  ·  :line  ·  >command    ? Shortcuts",
+                  "& Quickfix    [ This file    = Location list",
+                  "% Buffers    ~ Windows    , Edits    ' Recent files",
+                  "@ Document symbols    # Project symbols", "! Search text    ^ TODOs    $ Git history",
+                  "Use ./ for a literal filename."})
+                add(guide, label(line));
+            gtk_popover_set_child(popup, guide);
+            gtk_menu_button_set_popover(GTK_MENU_BUTTON(help), GTK_WIDGET(popup));
+            add(controls, help);
+        }
+    }
     add(controls, button(search ? "Search" : "Refresh", [state] { state->refresh(); }));
     state->stop = add(controls, button("Stop", [state] { state->cancel_work(); }));
     gtk_widget_set_sensitive(state->stop, false);
@@ -686,6 +870,7 @@ GtkWindow *picker(GtkWindow *parent, const string &root, bool search, function<b
     }
     connect(GTK_WIDGET(state->dialog), "unmap", [state] {
         ++state->generation;
+        state->reset_choices();
         state->cancel_work();
     });
     state->refresh();

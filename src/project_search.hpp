@@ -1,4 +1,5 @@
 #pragma once
+#include "vim_picker.hpp"
 #include <functional>
 #include <gtk/gtk.h>
 #include <optional>
@@ -47,5 +48,6 @@ struct Command {
 Command history_command(std::function<bool()> available, std::function<void(const std::string &)> open);
 GtkWindow *picker(GtkWindow *parent, const std::string &root, bool search,
                   std::function<bool(const Match &)> open, std::vector<Command> commands = {},
-                  std::function<void(const std::vector<Match> &)> publish = {});
+                  std::function<void(const std::vector<Match> &)> publish = {}, vim::Picker vim_picker = {},
+                  Options initial = {});
 } // namespace temper::project_search

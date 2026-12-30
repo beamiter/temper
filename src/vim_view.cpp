@@ -5,6 +5,7 @@
 #include "ui.hpp"
 #include "vim_bridge.hpp"
 #include "vim_language.hpp"
+#include "vim_pick_script.hpp"
 #include <fcntl.h>
 #include <sstream>
 #include <sys/socket.h>
@@ -46,6 +47,7 @@ struct Viewer {
     unsigned serial = 0;
     gint64 deadline = 0;
     function<void(LanguageReply)> pending;
+    bool listing = false;
 
     // A large quickfix list may not fit in the socket buffer. Keep at most
     // one bounded frame in flight. Only a complete line can be applied by Vim.
@@ -131,7 +133,7 @@ struct Viewer {
         int file = open(script.c_str(), O_CREAT | O_WRONLY | O_EXCL | O_CLOEXEC, 0600);
         if (file < 0)
             return false;
-        auto source = string(vim_bridge) + vim_language;
+        auto source = string(vim_bridge) + vim_navigation + vim_pick_script + vim_language;
         auto written = write(file, source.data(), source.size());
         close(file);
         if (written != ssize_t(source.size()))
@@ -184,6 +186,13 @@ struct Viewer {
                 if (end == string::npos)
                     break;
                 auto line = string_view(incoming).substr(start, end - start);
+                if (line.starts_with('P')) {
+                    auto prefix = "P" + to_string(serial) + " ";
+                    if (pending && line.starts_with(prefix))
+                        finish({"choices", "00000", "-", serial, string(line.substr(prefix.size()))});
+                    start = end + 1;
+                    continue;
+                }
                 if (line.starts_with('T')) {
                     receive_reply(line);
                     start = end + 1;
@@ -217,12 +226,28 @@ struct Viewer {
         return true;
     }
 
+    // VTE reports a scrollback row and a screen cell, including any
+    // number/sign columns. Only Vim knows the document byte position.
+    void show_position(VteTerminal *vte) {
+        auto *ref = static_cast<GWeakRef *>(g_object_get_data(G_OBJECT(vte), "vim-status"));
+        g_autoptr(GtkLabel) label = ref ? GTK_LABEL(g_weak_ref_get(ref)) : nullptr;
+        if (!label)
+            return;
+        string text = "Vim 9";
+        if (position.ticket)
+            text += "  ·  " + to_string(position.line) + ":" + to_string(position.column);
+        gtk_label_set_text(label, text.c_str());
+        gtk_widget_set_tooltip_text(GTK_WIDGET(label),
+                                    position.ticket ? "Vim line and UTF-8 byte column" : nullptr);
+    }
+
     bool tick() {
         auto t = terminal.lock();
         if (!t)
             return false;
         if (listener >= 0)
             accept_vim(t->vte);
+        auto previous = position.ticket;
         bool changed = false;
         bool connected =
             peer < 0 ? g_get_monotonic_time() - launched < 15 * G_USEC_PER_SEC : (flush() && drain(changed));
@@ -231,8 +256,11 @@ struct Viewer {
             if (peer >= 0)
                 close(peer);
             peer = -1;
+            position = {};
             clean();
         }
+        if (previous != position.ticket)
+            show_position(t->vte);
         if (pending && g_get_monotonic_time() > deadline) {
             // A second request must never become the suffix of a partial one.
             if (!outgoing.empty() && sent)
@@ -288,8 +316,15 @@ void request(VteTerminal *vte, char type, int action, unsigned ticket, string_vi
     auto view = foreground(vte);
     if (!view)
         return deliver(std::move(reply), {"offline"});
-    if (view->pending)
-        return deliver(std::move(reply), {"busy"});
+    if (view->pending) {
+        // Reopening a picker can overtake a read from the dismissed one.
+        // Only supersede a fully transmitted list request. The old response
+        // carries a different serial and may no longer publish any rows.
+        if (type != 'P' || !view->listing || !view->outgoing.empty())
+            return deliver(std::move(reply), {"busy"});
+        view->finish({"changed"});
+    }
+    view->listing = type == 'P';
     // A blocked editor must not apply a request after the UI reports a timeout.
     auto command = type + to_string(++view->serial) + " " + to_string(action) + " " + to_string(ticket) +
                    " " + to_string(g_get_real_time() / G_USEC_PER_SEC + 3) + " " + string(parameter) + "\n";
@@ -327,6 +362,15 @@ vim::Position vim::navigation_state(VteTerminal *vte) {
     return view->position;
 }
 
+// While a modal picker owns focus, a busy Vim can delay a heartbeat.
+// Only reuse the original context for a bounded, token-checked request.
+// Vim repeats NavigationState at dispatch and rejects any changed target.
+bool vim::same_context(VteTerminal *vte, unsigned ticket) {
+    auto view = foreground(vte);
+    return ticket && view && view->position.ticket == ticket &&
+           g_get_monotonic_time() - view->position_time < 3 * G_USEC_PER_SEC;
+}
+
 void vim::navigate(VteTerminal *vte, IdeAction action, Position target, function<void(LanguageReply)> reply) {
     if (action < IdeAction::GoTo || action > IdeAction::Quickfix || !target.ticket || target.line < 1 ||
         target.column < 1)
@@ -352,7 +396,7 @@ void vim::open_file(VteTerminal *vte, Position target, const string &path,
 }
 
 void vim::publish_search(VteTerminal *vte, unsigned ticket, const vector<project_search::Match> &matches,
-                         function<void(LanguageReply)> reply) {
+                         function<void(LanguageReply)> reply, bool build) {
     if (!ticket || matches.empty() || matches.size() > 500)
         return deliver(std::move(reply), {"invalid"});
     string payload;
@@ -372,7 +416,35 @@ void vim::publish_search(VteTerminal *vte, unsigned ticket, const vector<project
         if (payload.size() > 600 * 1024)
             return deliver(std::move(reply), {"invalid"});
     }
-    request(vte, 'Q', 0, ticket, payload, std::move(reply));
+    request(vte, 'Q', int(build), ticket, payload, std::move(reply));
+}
+
+void vim::list_choices(VteTerminal *vte, unsigned ticket, Source kind, function<void(Choices)> reply) {
+    if (!ticket || kind < Source::Quickfix || kind > Source::Document) {
+        reply({{}, "Invalid Vim list"});
+        return;
+    }
+    request(vte, 'P', int(kind), ticket, "-", [reply = std::move(reply)](LanguageReply result) {
+        if (result.status == "choices")
+            reply(decode_choices(result.ticket, result.payload));
+        else if (result.status == "modified")
+            reply({{}, "Save this file before finding symbols."});
+        else if (result.status == "changed")
+            reply({{}, "Vim position changed. Reopen Quick open."});
+        else
+            reply({{}, "Vim is unavailable. Return to Normal mode and refresh."});
+    });
+}
+
+void vim::select_choice(VteTerminal *vte, unsigned ticket, const Target &item,
+                        function<void(LanguageReply)> reply) {
+    if (!ticket || !item.snapshot || !item.slot || item.slot > 500 || !local::valid_path(item.path))
+        return deliver(std::move(reply), {"invalid"});
+    local::Fd pinned{local::lookup(item.path)};
+    struct stat st{};
+    if (pinned.fd < 0 || fstat(pinned.fd, &st) || !S_ISREG(st.st_mode))
+        return deliver(std::move(reply), {"invalid"});
+    request(vte, 'J', int(item.slot), ticket, to_string(item.snapshot), std::move(reply));
 }
 
 GtkWidget *vim_render_switch(VteTerminal *vte) {

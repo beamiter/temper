@@ -122,8 +122,16 @@ Pane *Window::make_pane(Tab *tab, string mode, string dir, Strings args, int dir
             else
                 git_changes(win, owner->cwd());
         };
+        auto hidden = [this, p, weak = weak_ptr(p->term)] {
+            auto owner = weak.lock();
+            return !owner || closing || !has(p) || p->term != owner || p->tab->privacy;
+        };
+        auto keys = [this] {
+            return ide_shortcuts(cfg, [this](guint key, guint mods) { return overrides_ide(key, mods); });
+        };
         auto *toolbar =
-            ide_toolbar(p->term, win, [git] { git(nullopt); }, [git](const string &query) { git(query); });
+            ide_toolbar(p->term, win,
+                        {[git] { git(nullopt); }, [git](const string &query) { git(query); }, hidden, keys});
         gtk_box_insert_child_after(GTK_BOX(p->root), toolbar, p->nav);
     }
     auto *v = expand(p->term->widget(), true);

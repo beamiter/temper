@@ -1,4 +1,5 @@
 #pragma once
+#include "vim_picker.hpp"
 #include "vim_position.hpp"
 #include <functional>
 #include <string>
@@ -19,18 +20,23 @@ enum class LanguageAction { Inspect, Definition, Hover, References, Format, Rena
 struct LanguageReply {
     std::string status, capabilities = "00000", symbol = "-";
     unsigned ticket = 0;
+    std::string payload{};
 };
 bool identifier(std::string_view name);
 void language_request(VteTerminal *vte, LanguageAction action, unsigned ticket, std::string_view name,
                       std::function<void(LanguageReply)> reply);
 
 Position navigation_state(VteTerminal *vte);
+bool same_context(VteTerminal *vte, unsigned ticket);
 void navigate(VteTerminal *vte, IdeAction action, Position target, std::function<void(LanguageReply)> reply);
 void open_file(VteTerminal *vte, Position target, const std::string &absolute_path,
                std::function<void(LanguageReply)> reply);
 
 void publish_search(VteTerminal *vte, unsigned ticket, const std::vector<project_search::Match> &matches,
-                    std::function<void(LanguageReply)> reply);
+                    std::function<void(LanguageReply)> reply, bool build = false);
+void list_choices(VteTerminal *vte, unsigned ticket, Source kind, std::function<void(Choices)> reply);
+void select_choice(VteTerminal *vte, unsigned ticket, const Target &item,
+                   std::function<void(LanguageReply)> reply);
 
 struct Style {
     std::string fg, bg;

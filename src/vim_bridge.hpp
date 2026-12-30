@@ -6,6 +6,12 @@ namespace temper {
 inline constexpr char vim_bridge[] = R"VIM(vim9script
 var socket = 'unix:' .. expand('<sfile>:p:h') .. '/view'
 var wire = ch_open(socket, {mode: 'raw', noblock: true})
+# VTE can keep the initial 24-row scroll region after a resize. When
+# Vim clears the full screen, restore full-height scrolling in the same
+# output stream, before any rows are drawn. Leave custom termcaps alone.
+if &term ==# 'xterm-256color' && &t_cl ==# "\e[H\e[2J"
+    &t_cl = "\e[r" .. &t_cl
+endif
 var previous = ''
 var lastCursor = ''
 var heartbeat = 0
