@@ -2,7 +2,10 @@
 #include "file_access.hpp"
 #include "ui.hpp"
 #include "vim_git_ui.hpp"
+#include "vim_inspect.hpp"
+#include "vim_peek.hpp"
 #include "vim_position.hpp"
+#include "vim_related.hpp"
 #include "vim_symbols.hpp"
 
 #include <algorithm>
@@ -199,14 +202,14 @@ Results scan_impl(const string &root, const Options *search, const vector<string
         regex = expression(*search);
         if (!regex)
             return fail("Invalid regular expression");
-        if (!paths && !ignore.load(root))
-            return fail("Cannot read Git ignore rules");
     }
+    if (!paths && !ignore.load(root))
+        return fail("Cannot read Git ignore rules");
     Results result;
     size_t visited = 0, bytes = 0;
     constexpr size_t budget = 64 * 1024 * 1024;
     auto full = [&] {
-        if (++visited > 12000 || bytes >= budget || result.items.size() >= 6000)
+        if (++visited > (search ? 12000u : 40000u) || bytes >= budget || result.items.size() >= 20000)
             result.capped = true;
         return result.capped;
     };
@@ -307,8 +310,9 @@ Results scan_impl(const string &root, const Options *search, const vector<string
                 break;
             auto path = it->path();
             auto name = path.filename().string();
-            if (name.starts_with('.') || name == "node_modules" || name == "target" || name == "build" ||
-                it.depth() > 20 || path.native().size() > 900 || !local::valid_path(path.native())) {
+            if ((search && name.starts_with('.')) || name == ".git" || name == "node_modules" ||
+                name == "target" || name == "build" || it.depth() > 20 || path.native().size() > 900 ||
+                !local::valid_path(path.native())) {
                 it.disable_recursion_pending();
                 continue;
             }
@@ -421,18 +425,31 @@ Command history_command(function<bool()> available, function<void(const string &
 namespace {
 using namespace ui;
 
-bool fuzzy(const string &name, const string &query) {
-    auto path = local::fold(name);
-    auto *p = path.c_str();
-    for (auto *q = query.c_str(); *q; q = g_utf8_next_char(q)) {
-        auto c = g_utf8_get_char(q);
-        while (*p && g_utf8_get_char(p) != c)
+int rank_path(string_view relative, const string &query) {
+    auto path = local::fold(string(relative));
+    string_view base = string_view(path).substr(path.find_last_of('/') + 1);
+    if (base == query)
+        return 0;
+    if (base.starts_with(query))
+        return 1;
+    if (base.find(query) != string::npos)
+        return 2;
+    auto matches = [&](const char *p) {
+        for (auto *q = query.c_str(); *q; q = g_utf8_next_char(q)) {
+            auto c = g_utf8_get_char(q);
+            while (*p && g_utf8_get_char(p) != c)
+                p = g_utf8_next_char(p);
+            if (!*p)
+                return false;
             p = g_utf8_next_char(p);
-        if (!*p)
-            return false;
-        p = g_utf8_next_char(p);
-    }
-    return true;
+        }
+        return true;
+    };
+    if (matches(base.data()))
+        return 3;
+    if (path.find(query) != string::npos)
+        return 4;
+    return matches(path.c_str()) ? 5 : -1;
 }
 
 constexpr const char *modes[] = {"Smart case", "Match case", "Ignore case", nullptr};
@@ -460,6 +477,7 @@ struct Picker : enable_shared_from_this<Picker> {
     GtkWidget *list{}, *filter{}, *note{}, *summary{}, *stop{};
     GtkWidget *mode{}, *regex{}, *whole{}, *glob{};
     Results files;
+    shared_ptr<FileIndex> cache;
     bool changes_only = false;
     function<void(const vector<Match> &)> publish;
     vector<Command> commands;
@@ -467,7 +485,8 @@ struct Picker : enable_shared_from_this<Picker> {
     vim::Source source = vim::Source::None;
     vim::Choices choices;
     vim_git::Preview patch;
-    vector<size_t> visible_hunks;
+    vector<size_t> visible_rows;
+    vim::Target document;
     shared_ptr<GCancellable> loading;
     bool waiting_for_vim = false;
     bool showing_commands = false;
@@ -550,13 +569,14 @@ struct Picker : enable_shared_from_this<Picker> {
         loading.reset();
         choices = {};
         patch = {};
-        visible_hunks.clear();
+        document = {};
+        visible_rows.clear();
         source = next;
         gtk_widget_set_sensitive(stop, bool(cancel));
     }
 
     void collect() {
-        if (!loading || waiting_for_vim)
+        if (!loading || waiting_for_vim || (source == vim::Source::Related && cancel))
             return;
         if (source == vim::Source::Workspace) {
             check_paths({});
@@ -595,7 +615,8 @@ struct Picker : enable_shared_from_this<Picker> {
                     return;
                 self->loading.reset();
                 gtk_widget_set_sensitive(self->stop, bool(self->cancel));
-                if (self->patch.oid != current.oid || self->patch.text != current.text) {
+                if (self->patch.oid != current.oid || self->patch.text != current.text ||
+                    self->patch.work_hash != current.work_hash) {
                     self->choices = {{}, "The file or HEAD changed. Refresh before jumping."};
                     self->patch = {};
                     self->render();
@@ -606,18 +627,69 @@ struct Picker : enable_shared_from_this<Picker> {
             });
     }
 
+    optional<size_t> selected_index() const {
+        auto *row = gtk_list_box_get_selected_row(GTK_LIST_BOX(list));
+        if (!row || loading)
+            return nullopt;
+        size_t i = gtk_list_box_row_get_index(row);
+        if (i >= visible_rows.size() || visible_rows[i] >= choices.items.size())
+            return nullopt;
+        return visible_rows[i];
+    }
+
+    bool preview_source() {
+        if (source != vim::Source::FileIssues && source != vim::Source::Document &&
+            source != vim::Source::GitHunks)
+            return false;
+        auto index = selected_index();
+        if (!index || waiting_for_vim || !editor.peek)
+            return true;
+        auto item = choices.items[*index];
+        if (!item.snapshot && item.path == document.path) {
+            item.snapshot = document.snapshot;
+            item.slot = document.slot;
+        }
+        if (!item.snapshot || !item.slot)
+            return true;
+        auto stamp = generation;
+        auto weak = weak_from_this();
+        waiting_for_vim = true;
+        editor.peek(item, [weak, stamp, item, index](vim::Peek result) {
+            auto self = weak.lock();
+            if (!self)
+                return;
+            self->waiting_for_vim = false;
+            if (self->generation != stamp || self->selected_index() != index) {
+                self->collect();
+                return;
+            }
+            if (!result.error.empty()) {
+                message(self->summary, result.error);
+                return;
+            }
+            auto jump = [weak, stamp, index] {
+                if (auto self = weak.lock();
+                    self && self->generation == stamp && self->selected_index() == index)
+                    self->activate(self->choices.items[*index]);
+            };
+            Action diff;
+            if (self->source == vim::Source::GitHunks)
+                diff = [weak, stamp, index] {
+                    if (auto self = weak.lock();
+                        self && self->generation == stamp && self->selected_index() == index)
+                        self->show_diff();
+                };
+            vim::show_peek(self->dialog, item, result, std::move(jump), std::move(diff));
+        });
+        return true;
+    }
+
     bool show_diff() {
         if (source != vim::Source::GitHunks)
             return false;
-        auto *row = gtk_list_box_get_selected_row(GTK_LIST_BOX(list));
-        if (!row || loading)
-            return true;
-        size_t i = gtk_list_box_row_get_index(row);
-        if (i < visible_hunks.size()) {
-            auto index = visible_hunks[i];
-            if (index < patch.hunks.size() && index < choices.items.size())
-                vim_git::show_hunk(dialog, choices.items[index].path, patch.oid, patch.hunks[index]);
-        }
+        auto index = selected_index();
+        if (!waiting_for_vim && index && *index < patch.hunks.size())
+            vim_git::show_hunk(dialog, choices.items[*index].path, patch.oid, patch.hunks[*index]);
         return true;
     }
 
@@ -625,9 +697,12 @@ struct Picker : enable_shared_from_this<Picker> {
         // A separate patch travels with this one request. A late Vim reply
         // can never assign its hunks to a newer query.
         auto diff = make_shared<vim_git::Preview>();
+        if ((source == vim::Source::Document || source == vim::Source::GitHunks) && rows.items.size() == 1)
+            document = rows.items[0];
+        auto index = source == vim::Source::Related ? make_shared<Results>(files) : nullptr;
         local::background<vim::Choices>(
             GTK_WIDGET(dialog),
-            [root = root, source = source, rows = std::move(rows), token = loading, diff]() mutable {
+            [root = root, source = source, rows = std::move(rows), token = loading, diff, index]() mutable {
                 if (source != vim::Source::Workspace)
                     vim::project_only(root, rows);
                 if (source == vim::Source::GitHunks && rows.error.empty()) {
@@ -636,6 +711,11 @@ struct Picker : enable_shared_from_this<Picker> {
                     const auto &path = rows.items[0].path;
                     *diff =
                         vim_git::preview(root, "HEAD", fs::path(path).lexically_relative(root), token.get());
+                    if (!diff->hunks.empty() &&
+                        (diff->work_hash.empty() || diff->work_hash != rows.items[0].text))
+                        return vim::Choices{
+                            {},
+                            "Vim and disk differ or use an unsupported encoding. Check and reload the file."};
                     vim::Choices out;
                     out.error = diff->notice;
                     for (const auto &h : diff->hunks)
@@ -643,11 +723,13 @@ struct Picker : enable_shared_from_this<Picker> {
                     return out;
                 }
                 if (!rows.error.empty() ||
-                    (source != vim::Source::Workspace && source != vim::Source::Document))
+                    (!index && source != vim::Source::Workspace && source != vim::Source::Document))
                     return std::move(rows);
-                if (source == vim::Source::Document && rows.items.size() != 1)
-                    return vim::Choices{{}, "Open a saved file in this project to find symbols."};
-                auto result = symbols(root, rows.items.empty() ? "" : rows.items[0].path, token.get());
+                if (source != vim::Source::Workspace && rows.items.size() != 1)
+                    return vim::Choices{{}, "Open a saved file in this project."};
+                auto result = index
+                                  ? related_files(root, rows.items[0].path, *index)
+                                  : symbols(root, rows.items.empty() ? "" : rows.items[0].path, token.get());
                 vim::Choices out{{}, std::move(result.error), result.capped, result.skipped};
                 for (auto &m : result.items)
                     out.items.push_back({std::move(m.path), std::move(m.snippet), m.line, m.column});
@@ -664,10 +746,25 @@ struct Picker : enable_shared_from_this<Picker> {
             });
     }
 
+    void activate(vim::Target target) {
+        if (waiting_for_vim)
+            return;
+        if (source == vim::Source::GitHunks)
+            check_jump(target);
+        else if (!target.snapshot)
+            open({target.path, target.line, {}, target.column});
+        else if (editor.select && editor.select(target))
+            gtk_window_destroy(dialog);
+        else
+            message(summary, "Vim changed. Reopen Quick open.");
+    }
+
     bool show_choices(const string &text) {
         auto next = editor.load && !text.empty() ? vim::source(text.front()) : vim::Source::None;
-        if (next == vim::Source::FileIssues && (text == "[git" || text.starts_with("[git ")))
-            next = vim::Source::GitHunks;
+        auto inspection = vim::inspect_query(text);
+        bool inspecting = next == vim::Source::FileIssues;
+        if (inspecting)
+            next = inspection.source;
         if (next != source) {
             reset_choices(next);
             if (source != vim::Source::None) {
@@ -678,21 +775,26 @@ struct Picker : enable_shared_from_this<Picker> {
         }
         if (source == vim::Source::None)
             return false;
-        string name = vim::source_name(source);
+        string name = inspecting ? inspection.name : vim::source_name(source);
         if (loading || !choices.error.empty()) {
             message(summary, loading ? "Reading " + name + "…" : choices.error);
             return true;
         }
         bool hunks = source == vim::Source::GitHunks;
-        auto matches = vim::filter_choices(choices, root, text.substr(hunks ? 4 : 1));
+        auto matches = inspecting ? vim::inspect_matches(choices, root, inspection)
+                                  : vim::filter_choices(choices, root, text.substr(1));
+        if (source == vim::Source::Related) {
+            auto type = local::fold(text.substr(1));
+            if (type == "test" || type == "header" || type == "source" || type == "documentation")
+                erase_if(matches, [&](size_t i) { return local::fold(choices.items[i].text) != type; });
+        }
         size_t count = hunks ? matches.size() : min<size_t>(8, matches.size());
-        if (hunks)
-            visible_hunks = matches;
+        visible_rows.assign(matches.begin(), matches.begin() + count);
         for (size_t i = 0; i < count; ++i) {
             auto &target = choices.items[matches[i]];
             auto path = fs::path(target.path).lexically_relative(root).string();
             if (source != vim::Source::Windows && source != vim::Source::Buffers &&
-                source != vim::Source::Recent)
+                source != vim::Source::Recent && source != vim::Source::Related)
                 path += ":" + to_string(target.line) + ":" + to_string(target.column);
             auto title = path;
             if (!target.text.empty())
@@ -702,14 +804,7 @@ struct Picker : enable_shared_from_this<Picker> {
                 auto self = weak.lock();
                 if (!self || self->generation != stamp)
                     return;
-                if (self->source == vim::Source::GitHunks)
-                    self->check_jump(target);
-                else if (!target.snapshot)
-                    self->open({target.path, target.line, {}, target.column});
-                else if (self->editor.select && self->editor.select(target))
-                    gtk_window_destroy(self->dialog);
-                else
-                    message(self->summary, "Vim changed. Reopen Quick open.");
+                self->activate(target);
             });
             gtk_widget_set_tooltip_text(button, title.c_str());
         }
@@ -723,6 +818,8 @@ struct Picker : enable_shared_from_this<Picker> {
             msg += " · ↑ ↓ select · Enter to open";
         if (count && hunks)
             msg += " · Ctrl+D diff";
+        if (count && editor.peek && (inspecting || source == vim::Source::Document))
+            msg += " · Ctrl+Enter preview";
         message(summary, msg);
         return true;
     }
@@ -791,7 +888,7 @@ struct Picker : enable_shared_from_this<Picker> {
         return entry;
     }
 
-    void render(size_t limit = 90) {
+    void render(size_t limit = 100) {
         ++generation;
         if (mode)
             clear(list);
@@ -829,13 +926,33 @@ struct Picker : enable_shared_from_this<Picker> {
             }
         }
         auto query = local::fold(quick.filter);
-        size_t count = 0;
-        for (auto &match : files.items) {
+        // The index is sorted by path. Keep this order for equal scores,
+        // including empty queries and all project text results.
+        vector<pair<int, size_t>> ranked;
+        for (size_t i = 0; i < files.items.size(); ++i) {
+            int score = 0;
+            if (!query.empty()) {
+                const auto &name = files.items[i].path;
+                auto relative = string_view(name).substr(root.size());
+                if (relative.starts_with('/'))
+                    relative.remove_prefix(1);
+                if (quick.exact) {
+                    if (relative != quick.filter)
+                        continue;
+                } else {
+                    score = rank_path(relative, query);
+                    if (score < 0)
+                        continue;
+                }
+            }
+            ranked.emplace_back(score, i);
+        }
+        size_t count = ranked.size();
+        if (!query.empty() && !quick.exact)
+            partial_sort(ranked.begin(), ranked.begin() + min(count, limit), ranked.end());
+        for (size_t i = 0; i < min(count, limit); ++i) {
+            const auto &match = files.items[ranked[i].second];
             auto path = fs::path(match.path).lexically_relative(root).string();
-            if (quick.exact ? path != quick.filter : !query.empty() && !fuzzy(path, query))
-                continue;
-            if (count++ >= limit)
-                continue;
             if (quick.line)
                 item(path + " · " + location, {match.path, quick.line, {}, quick.column});
             else if (match.line)
@@ -879,10 +996,13 @@ struct Picker : enable_shared_from_this<Picker> {
     }
 
     void refresh() {
+        bool related = source == vim::Source::Related;
         if (source != vim::Source::None) {
             reset_choices();
-            render();
-            return;
+            if (!related) {
+                render();
+                return;
+            }
         }
         cancel_work();
         optional<Options> search;
@@ -900,15 +1020,23 @@ struct Picker : enable_shared_from_this<Picker> {
             search->changes_only = changes_only;
             pending = describe(*search);
         }
+        size_t revision = 0;
+        if (cache) {
+            cache->root = root;
+            cache->snapshot.reset();
+            revision = ++cache->revision;
+        }
         message(note, mode ? "Searching… · " + pending : "Reading project…");
         gtk_widget_set_sensitive(stop, true);
         cancel = shared_ptr<GCancellable>(g_cancellable_new(), g_object_unref);
+        if (related)
+            render();
         // Controls can change while a worker runs. Only the latest request
         // may replace the displayed list, and only on success.
         local::background<Results>(
             GTK_WIDGET(dialog),
             [root = root, search, token = cancel] { return scan(root, search, token.get()); },
-            [weak = weak_from_this(), token = cancel](Results result) {
+            [weak = weak_from_this(), token = cancel, revision](Results result) {
                 auto self = weak.lock();
                 if (!self || self->cancel != token)
                     return;
@@ -916,9 +1044,16 @@ struct Picker : enable_shared_from_this<Picker> {
                 gtk_widget_set_sensitive(self->stop, bool(self->loading));
                 if (!result.error.empty()) {
                     message(self->note, result.error + (self->mode ? " · " + self->pending : ""));
+                    if (self->source == vim::Source::Related) {
+                        self->reset_choices(self->source);
+                        self->choices.error = "Refresh to reload related files.";
+                        self->render();
+                    }
                     return;
                 }
                 self->files = std::move(result);
+                if (self->cache && self->cache->revision == revision)
+                    self->cache->snapshot = self->files;
                 if (self->mode && self->publish && !self->files.items.empty())
                     self->publish(self->files.items);
                 self->displayed = self->pending;
@@ -926,6 +1061,8 @@ struct Picker : enable_shared_from_this<Picker> {
                 // A completed filename scan must not reset the user's command selection.
                 if (!self->showing_commands)
                     self->render();
+                else if (self->source == vim::Source::Related)
+                    self->collect();
             });
     }
 };
@@ -960,8 +1097,10 @@ gboolean navigate(GtkEventControllerKey *, guint key, guint, GdkModifierType mod
 
 GtkWindow *picker(GtkWindow *parent, const string &root, bool search, function<bool(const Match &)> open,
                   vector<Command> commands, function<void(const vector<Match> &)> publish,
-                  vim::Picker vim_picker, Options initial) {
+                  vim::Picker vim_picker, Options initial, shared_ptr<FileIndex> index) {
     auto state = make_shared<Picker>();
+    if (!search)
+        state->cache = std::move(index);
     state->editor = std::move(vim_picker);
     state->commands = std::move(commands);
     state->publish = std::move(publish);
@@ -1014,7 +1153,9 @@ GtkWindow *picker(GtkWindow *parent, const string &root, bool search, function<b
                   "& Quickfix    [ This file    = Location list",
                   "% Buffers    ~ Windows    , Edits    ' Recent files",
                   "@ Document symbols    # Project symbols", "! Search text    ^ TODOs    $ Git history",
-                  "] Compare ref    + Search changes    [git File hunks", "Use ./ for a literal filename."})
+                  "] Compare ref    + Search changes    [git File hunks",
+                  "[error    [warning    [symbol    [test    * Related files",
+                  "Ctrl+Enter previews source in [ and @ results.", "Use ./ for a literal filename."})
                 add(guide, label(line));
             gtk_popover_set_child(popup, guide);
             gtk_menu_button_set_popover(GTK_MENU_BUTTON(help), GTK_WIDGET(popup));
@@ -1035,10 +1176,12 @@ GtkWindow *picker(GtkWindow *parent, const string &root, bool search, function<b
         g_signal_connect(keys, "key-pressed",
                          G_CALLBACK(+[](GtkEventControllerKey *, guint key, guint, GdkModifierType mods,
                                         gpointer data) -> gboolean {
-                             if (gdk_keyval_to_lower(key) != GDK_KEY_d ||
-                                 (mods & gtk_accelerator_get_default_mod_mask()) != GDK_CONTROL_MASK)
+                             if ((mods & gtk_accelerator_get_default_mod_mask()) != GDK_CONTROL_MASK)
                                  return false;
-                             return static_cast<Picker *>(data)->show_diff();
+                             auto *self = static_cast<Picker *>(data);
+                             if (key == GDK_KEY_Return || key == GDK_KEY_KP_Enter)
+                                 return self->preview_source();
+                             return gdk_keyval_to_lower(key) == GDK_KEY_d && self->show_diff();
                          }),
                          state.get());
         g_signal_connect_object(keys, "key-pressed", G_CALLBACK(navigate), state->list, G_CONNECT_DEFAULT);
@@ -1049,7 +1192,11 @@ GtkWindow *picker(GtkWindow *parent, const string &root, bool search, function<b
         state->reset_choices();
         state->cancel_work();
     });
-    state->refresh();
+    if (state->cache && state->cache->root == root && state->cache->snapshot) {
+        state->files = *state->cache->snapshot;
+        state->render();
+    } else
+        state->refresh();
     gtk_window_present(state->dialog);
     gtk_widget_grab_focus(state->filter);
     return state->dialog;

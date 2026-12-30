@@ -50,7 +50,8 @@ void search_files(const string &root) {
     assert(r.items.size() == 5 && r.items[2].line == 4 && r.items[2].column == 1);
     assert(r.items[3].line == 5 && r.items[3].column == 4); // UTF-8 bytes after 猫
     r = scan(root, nullopt, cancel);
-    assert(r.items.size() == 5 && !r.items.front().line && !r.skipped);
+    assert(r.items.size() == 6 && r.items.front().path == root + "/.hidden" && !r.items.front().line &&
+           !r.skipped);
     assert(!scan(root, Options{"(", Case::Smart, true, false, ""}, cancel).error.empty());
     assert(!scan(root, Options{"x", Case::Smart, false, false, "["}, cancel).error.empty());
     assert(!scan(root, nullopt, cancel, 0).error.empty());
@@ -77,6 +78,18 @@ void search_files(const string &root) {
     git_libgit2_shutdown();
     ofstream(root + "/.gitignore") << "src/sub/\n";
     assert(count("foo", "*.rs") == 6);
+    fs::create_directories(root + "/.github/workflows");
+    ofstream(root + "/.github/workflows/build.yml") << "test";
+    r = scan(root, nullopt, cancel);
+    assert(r.error.empty());
+    bool hidden = false;
+    for (const auto &item : r.items) {
+        if (item.path == root + "/.github/workflows/build.yml")
+            hidden = true;
+        assert(!item.path.starts_with(root + "/.git/"));
+        assert(item.path != root + "/src/sub/b.rs" && item.path != root + "/link");
+    }
+    assert(hidden);
     r = scan(root + "/src", Options{"foo", Case::Smart, false, false, "*.rs"}, cancel);
     assert(r.items.size() == 6);
 }

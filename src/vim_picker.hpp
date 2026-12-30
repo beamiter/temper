@@ -18,7 +18,8 @@ enum class Source {
     FileIssues,
     Document,
     Workspace,
-    GitHunks
+    GitHunks,
+    Related
 };
 
 struct Target {
@@ -40,10 +41,19 @@ struct Shortcut {
     std::string title, id, chord, status;
 };
 
+struct Peek {
+    std::string error;
+    int first = 0, line = 0;
+    bool modified = false;
+    std::vector<std::string> lines{};
+};
+Peek decode_peek(int line, std::string_view data);
+
 struct Picker {
     std::function<void(Source, std::function<void(Choices)>)> load;
     std::function<bool(const Target &)> select;
     std::vector<Shortcut> shortcuts{};
+    std::function<void(const Target &, std::function<void(Peek)>)> peek{};
 };
 
 Source source(char prefix);

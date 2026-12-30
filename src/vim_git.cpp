@@ -581,6 +581,11 @@ Preview preview(const string &root, const string &ref, const string &path, GCanc
         if (!change)
             throw Failure{"No visible changes for this file."};
         render(project, out, path, change, project.original(base), next);
+        if (!out.hunks.empty()) {
+            g_autofree auto *digest = g_compute_checksum_for_data(
+                G_CHECKSUM_SHA256, reinterpret_cast<const guchar *>(next.data()), next.size());
+            out.work_hash = digest;
+        }
     } catch (const Skip &e) {
         out.notice = e.message;
     } catch (const Failure &e) {

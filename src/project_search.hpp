@@ -2,6 +2,7 @@
 #include "vim_picker.hpp"
 #include <functional>
 #include <gtk/gtk.h>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -29,6 +30,14 @@ struct Results {
     size_t skipped = 0;
 };
 
+// Owned by one non-private Vim session. Only the most recent scan can
+// publish, and only file names (never buffer contents) are retained.
+struct FileIndex {
+    std::string root;
+    std::optional<Results> snapshot;
+    size_t revision = 0;
+};
+
 // With no options Quick open indexes filenames only.
 Results scan(const std::string &root, const std::optional<Options> &search, GCancellable *cancel,
              gint64 timeout_us = 15 * G_USEC_PER_SEC);
@@ -54,5 +63,5 @@ Command history_command(std::function<bool()> available, std::function<void(cons
 GtkWindow *picker(GtkWindow *parent, const std::string &root, bool search,
                   std::function<bool(const Match &)> open, std::vector<Command> commands = {},
                   std::function<void(const std::vector<Match> &)> publish = {}, vim::Picker vim_picker = {},
-                  Options initial = {});
+                  Options initial = {}, std::shared_ptr<FileIndex> index = {});
 } // namespace temper::project_search

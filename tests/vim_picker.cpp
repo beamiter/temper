@@ -14,6 +14,16 @@ using namespace vim;
 namespace fs = std::filesystem;
 
 void wire(const string &root) {
+    auto preview = decode_peek(2, "1 1 2 0:7:例子:2:x\t");
+    assert(preview.error.empty() && preview.first == 1 && preview.line == 2 && preview.modified);
+    assert((preview.lines == vector<string>{"", "例子:", "x\t"}));
+    assert(decode_peek(80, "0 76 80 0:0:0:0:0:").error.empty());
+    for (auto bad :
+         {"", "0 1 2 ", "1 1 3 0:0:0:", "0 2 2 1:X", "0 1 2 1:x", "1 1 2 0:1:\xff", "0 1 2 0:9:short",
+          "2 1 2 0:1:x", "0 1 2 0:1:\r", "1 1 2 0:3:\u202e", "0 1 2 0:0:0:0:0:0:0:", "0 1 2 0:0:extra"})
+        assert(!decode_peek(2, bad).error.empty());
+    assert(!decode_peek(1, "0 1 1 1:\0"s).error.empty());
+    assert(!decode_peek(1, "0 1 1 4097:" + string(4097, 'x')).error.empty());
     const string file = root + "/例子.txt";
     ofstream(file) << "first\nsecond\n";
     fs::create_symlink(file, root + "/alias");
@@ -192,8 +202,11 @@ void controls(const string &root) {
     type("[git");
     respond(rows);
     assert(sources.back() == Source::GitHunks);
-    auto current = [&] { respond({{{root + "/例子.txt", "", 1, 1, 9, 1}}}); };
-    current();
+    auto current = [&](const char *body) {
+        g_autofree auto *digest = g_compute_checksum_for_string(G_CHECKSUM_SHA256, body, -1);
+        respond({{{root + "/例子.txt", digest, 1, 1, 9, 1}}});
+    };
+    current("first\nsecond\n");
     wait("Git hunks · 1 of 1");
     assert(find(window, GTK_TYPE_LABEL, "Ctrl+D diff"));
     auto *refresh_hunks = find(window, GTK_TYPE_BUTTON, "Refresh");
@@ -205,7 +218,12 @@ void controls(const string &root) {
     respond({{{root + "/alias", "", 1, 1, 9, 1}}});
     wait("Open a saved file");
     click(refresh_hunks);
-    current();
+    current("first\nsecond\n");
+    wait("Vim and disk differ");
+    enter();
+    assert(!opened);
+    click(refresh_hunks);
+    current("updated file\n");
     wait("+updated file");
     int offset = 4;
     gtk_editable_insert_text(entry, " unknown", -1, &offset);

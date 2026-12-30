@@ -8,6 +8,7 @@ var pickId = 0
 var pickOrigin = 0
 var pickKind = 0
 var pickList: dict<any> = {}
+var pickLocal: dict<any> = {}
 var pickRows: list<dict<any>> = []
 
 def PickName(buf: number): string
@@ -19,18 +20,48 @@ def Diagnostics(kind: number, fields: dict<any>): dict<any>
     return kind == 4 ? getloclist(0, fields) : getqflist(fields)
 enddef
 
+# Disk hunks only address this buffer if the saved bytes still agree.
+# Avoid reading the file in Vim or sending its contents over the bridge.
+def WorkingHash(): string
+    var size = line2byte(line('$') + 1)
+    if line('$') > 65537 || size < 0 || size > 4 * 1024 * 1024 + 2
+            || index(['', 'utf-8'], &fileencoding) < 0 || !exists('*sha256')
+        return ''
+    endif
+    var newline = &fileformat == 'dos' ? "\r\n" : &fileformat == 'mac' ? "\r" : "\n"
+    var content = (&bomb ? "\ufeff" : '') .. join(getline(1, '$'), newline)
+    if &endofline
+        content ..= newline
+    endif
+    return sha256(content)
+enddef
+
 def Gather(kind: number): list<dict<any>>
     var candidates: list<dict<any>> = []
     if kind == 1 || kind == 4 || kind == 7
-        pickList = Diagnostics(kind, {id: 0, changedtick: 0, size: 0})
-        for i in range(min([pickList.size, 500]))
-            var item = Diagnostics(kind, {items: 0, idx: i + 1}).items[0]
-            if !item.valid || item.lnum < 1 || item.bufnr <= 0 || !empty(item.pattern)
-                    || (kind == 7 && item.bufnr != bufnr())
-                continue
+        for origin in (kind == 7 ? [1, 4] : [kind])
+            var stamp = Diagnostics(origin, {id: 0, changedtick: 0, size: 0})
+            if origin == 4
+                pickLocal = stamp
+            else
+                pickList = stamp
             endif
-            var text = empty(item.type) ? item.text : item.type .. '  ' .. item.text
-            add(candidates, {buf: item.bufnr, index: i + 1, lnum: item.lnum, col: max([1, item.col]), text: text})
+            for i in range(min([stamp.size, 500]))
+                var item = Diagnostics(origin, {items: 0, idx: i + 1}).items[0]
+                if !item.valid || item.lnum < 1 || item.bufnr <= 0 || !empty(item.pattern)
+                        || (kind == 7 && item.bufnr != bufnr())
+                    continue
+                endif
+                var text = empty(item.type) ? item.text : item.type .. '  ' .. item.text
+                if kind == 7 && empty(item.type)
+                    text = '-  ' .. text
+                endif
+                if kind == 7 && origin == 4
+                    text ..= '  ·  Location list'
+                endif
+                add(candidates, {buf: item.bufnr, index: i + 1, origin: origin, lnum: item.lnum,
+                    col: max([1, item.col]), text: text})
+            endfor
         endfor
     elseif kind == 2
         for b in getbufinfo({buflisted: 1})
@@ -83,8 +114,8 @@ def Gather(kind: number): list<dict<any>>
                 break
             endif
         endfor
-    elseif kind == 8 && !&modified
-        add(candidates, {buf: bufnr(), lnum: line('.'), col: col('.'), text: ''})
+    elseif (kind == 8 || kind == 9) && !&modified
+        add(candidates, {buf: bufnr(), lnum: line('.'), col: col('.'), text: kind == 9 ? WorkingHash() : ''})
     endif
     return candidates
 enddef
@@ -98,12 +129,13 @@ def ListChoices(id: number, kind: number, token: number)
     pickId = 0
     pickRows = []
     pickList = {}
-    if kind == 8 && &modified
+    pickLocal = {}
+    if (kind == 8 || kind == 9) && &modified
         Reply(id, 'modified')
         return
     endif
     var candidates = Gather(kind)
-    var clipped = len(candidates) > 500 || get(pickList, 'size', 0) > 500
+    var clipped = len(candidates) > 500 || get(pickList, 'size', 0) > 500 || get(pickLocal, 'size', 0) > 500
     var payload: list<string> = []
     var bytes = 0
     for row in candidates
@@ -128,6 +160,47 @@ def ListChoices(id: number, kind: number, token: number)
     pickKind = kind
     pickId = id
     ch_sendraw(wire, printf("P%d %d%s\n", id, clipped ? 1 : 0, join(payload, '')))
+enddef
+
+def StillListed(row: dict<any>): bool
+    var origin = get(row, 'origin', 0)
+    var stamp = origin == 4 ? pickLocal : pickList
+    return !empty(stamp) && Diagnostics(origin, {id: 0, changedtick: 0, size: 0}) ==# stamp
+enddef
+
+# This read does not consume the list, switch a buffer or move the cursor.
+def Peek(id: number, slot: number, token: number, snapshot: number, target: number)
+    NavigationState(0)
+    if navContext == '' || token != navToken || token != pickOrigin || snapshot != pickId
+            || slot < 1 || slot > len(pickRows) || (pickKind != 7 && pickKind != 8 && pickKind != 9)
+        Reply(id, 'changed')
+        return
+    endif
+    var row = pickRows[slot - 1]
+    if row.buf != bufnr() || b:changedtick != row.tick || PickName(row.buf) !=# row.path
+            || target < 1 || target > line('$') || getftype(row.path) !=# 'file'
+            || resolve(row.path) !=# row.path || !filereadable(row.path)
+            || (pickKind >= 8 && &modified)
+            || (pickKind == 7 && (!StillListed(row) || target != row.lnum))
+        Reply(id, 'changed')
+        return
+    endif
+    var first = max([1, target - 4])
+    var last = min([line('$'), target + 4])
+    var value = printf("V%d %d %d %d ", id, &modified ? 1 : 0, first, target)
+    for n in range(first, last)
+        if line2byte(n + 1) - line2byte(n) > 4097
+            Reply(id, 'large')
+            return
+        endif
+        var text = getline(n)
+        if len(text) > 4096 || stridx(text, "\n") >= 0 || stridx(text, "\r") >= 0
+            Reply(id, 'large')
+            return
+        endif
+        value ..= printf("%d:%s", len(text), text)
+    endfor
+    ch_sendraw(wire, value .. "\n")
 enddef
 
 def Choose(id: number, slot: number, token: number, snapshot: number)
@@ -169,8 +242,8 @@ def Choose(id: number, slot: number, token: number, snapshot: number)
             Reply(id, 'changed')
             return
         endif
-    elseif !empty(pickList) && Diagnostics(pickKind, {id: 0, changedtick: 0, size: 0}) ==# pickList
-        execute (pickKind == 4 ? 'silent ll ' : 'silent cc ') .. row.index
+    elseif StillListed(row)
+        execute (row.origin == 4 ? 'silent ll ' : 'silent cc ') .. row.index
     else
         Reply(id, 'changed')
         return

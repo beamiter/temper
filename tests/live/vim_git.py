@@ -29,7 +29,7 @@ theme = "tokyo-night"
 font = "Monospace 12"
 """
 VIMRC = r"""
-set nocompatible noswapfile viminfo= nomodeline hidden nostartofline ttimeout ttimeoutlen=50
+set nocompatible noautoread noswapfile viminfo= nomodeline hidden nostartofline ttimeout ttimeoutlen=50
 func! Trace(timer)
     if mode(1) ==# 'n' && filereadable($HOME . '/normal')
         call delete($HOME . '/normal')
@@ -207,9 +207,34 @@ def exercise(proc, home, project, screenshots):
     print("PASS +needle published only the changed file's quickfix matches, including after a new search",
           flush=True)
 
+    # Simulate a concurrent same-size disk edit without changing Vim's
+    # buffer. Neither patch nor source preview may claim a matching hunk.
+    target = project / TARGET
+    before = target.stat()
+    target.write_text(EDITED.replace("minimum = 8", "minimum = 9"))
+    os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+    popup = quick("[git")
+    key("ctrl+d", "ctrl+Return", "Return")
+    time.sleep(.55)
+    assert visible("Quick open") == popup and not visible("Git diff") and not visible("Source preview")
+    key("Escape")
+    hidden("Quick open")
+    target.write_text(EDITED)
+    os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+    editor()
+    print("PASS [git rejected a disk edit that Vim had not loaded", flush=True)
+
     picker = quick("[git")
     assert visible("Quick open") == picker
     snapshot("03-hunks")
+    key("ctrl+Return")
+    source = window("Source preview")
+    time.sleep(.4)
+    preview(source, ("const int minimum = 8;", "return count < minimum;"))
+    key("Escape")
+    hidden("Source preview")
+    assert visible("Quick open") == picker
+    focus(picker)
     key("ctrl+d")
     diff = window("Git diff")
     time.sleep(.4)
@@ -224,7 +249,7 @@ def exercise(proc, home, project, screenshots):
     editor(17)  # First changed line in hunk two, not the preceding context.
     snapshot("05-second-hunk")
     assert (project / TARGET).read_text() == EDITED
-    print("PASS [git Ctrl+D, Escape, Down and Enter selected the second hunk's first edit", flush=True)
+    print("PASS [git source preview, Ctrl+D, Escape, Down and Enter selected the second hunk's first edit", flush=True)
     text(":qa!")
     key("Return")
     assert proc.wait(timeout=8) == 0

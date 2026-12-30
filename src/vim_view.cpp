@@ -186,10 +186,11 @@ struct Viewer {
                 if (end == string::npos)
                     break;
                 auto line = string_view(incoming).substr(start, end - start);
-                if (line.starts_with('P')) {
-                    auto prefix = "P" + to_string(serial) + " ";
+                if (line.starts_with('P') || line.starts_with('V')) {
+                    auto prefix = line.front() + to_string(serial) + " ";
                     if (pending && line.starts_with(prefix))
-                        finish({"choices", "00000", "-", serial, string(line.substr(prefix.size()))});
+                        finish({line.front() == 'P' ? "choices" : "peek", "00000", "-", serial,
+                                string(line.substr(prefix.size()))});
                     start = end + 1;
                     continue;
                 }
@@ -324,7 +325,7 @@ void request(VteTerminal *vte, char type, int action, unsigned ticket, string_vi
             return deliver(std::move(reply), {"busy"});
         view->finish({"changed"});
     }
-    view->listing = type == 'P';
+    view->listing = type == 'P' || type == 'V';
     // A blocked editor must not apply a request after the UI reports a timeout.
     auto command = type + to_string(++view->serial) + " " + to_string(action) + " " + to_string(ticket) +
                    " " + to_string(g_get_real_time() / G_USEC_PER_SEC + 3) + " " + string(parameter) + "\n";
@@ -420,20 +421,40 @@ void vim::publish_search(VteTerminal *vte, unsigned ticket, const vector<project
 }
 
 void vim::list_choices(VteTerminal *vte, unsigned ticket, Source kind, function<void(Choices)> reply) {
-    if (!ticket || kind < Source::Quickfix || kind > Source::Document) {
+    if (!ticket || kind < Source::Quickfix || (kind > Source::Document && kind != Source::GitHunks)) {
         reply({{}, "Invalid Vim list"});
         return;
     }
-    request(vte, 'P', int(kind), ticket, "-", [reply = std::move(reply)](LanguageReply result) {
-        if (result.status == "choices")
-            reply(decode_choices(result.ticket, result.payload));
-        else if (result.status == "modified")
-            reply({{}, "Save this file before inspecting its contents."});
-        else if (result.status == "changed")
-            reply({{}, "Vim position changed. Reopen Quick open."});
-        else
-            reply({{}, "Vim is unavailable. Return to Normal mode and refresh."});
-    });
+    request(vte, 'P', kind == Source::GitHunks ? 9 : int(kind), ticket, "-",
+            [reply = std::move(reply)](LanguageReply result) {
+                if (result.status == "choices")
+                    reply(decode_choices(result.ticket, result.payload));
+                else if (result.status == "modified")
+                    reply({{}, "Save this file before inspecting its contents."});
+                else if (result.status == "changed")
+                    reply({{}, "Vim position changed. Reopen Quick open."});
+                else
+                    reply({{}, "Vim is unavailable. Return to Normal mode and refresh."});
+            });
+}
+
+void vim::preview_choice(VteTerminal *vte, unsigned ticket, const Target &item, function<void(Peek)> reply) {
+    if (!ticket || !item.snapshot || !item.slot || item.slot > 500 || item.line < 1 ||
+        !local::valid_path(item.path))
+        return reply({"Choose a current file location."});
+    local::Fd pinned{local::lookup(item.path)};
+    struct stat st{};
+    if (pinned.fd < 0 || fstat(pinned.fd, &st) || !S_ISREG(st.st_mode))
+        return reply({"File unavailable. Refresh the list."});
+    request(vte, 'V', int(item.slot), ticket, to_string(item.snapshot) + " " + to_string(item.line),
+            [reply = std::move(reply), line = item.line](LanguageReply result) {
+                if (result.status == "peek")
+                    reply(decode_peek(line, result.payload));
+                else if (result.status == "large")
+                    reply({"Cannot preview long lines or binary content."});
+                else
+                    reply({"The editor or list changed. Refresh to preview."});
+            });
 }
 
 void vim::select_choice(VteTerminal *vte, unsigned ticket, const Target &item,

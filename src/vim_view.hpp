@@ -35,6 +35,7 @@ void open_file(VteTerminal *vte, Position target, const std::string &absolute_pa
 void publish_search(VteTerminal *vte, unsigned ticket, const std::vector<project_search::Match> &matches,
                     std::function<void(LanguageReply)> reply, bool build = false);
 void list_choices(VteTerminal *vte, unsigned ticket, Source kind, std::function<void(Choices)> reply);
+void preview_choice(VteTerminal *vte, unsigned ticket, const Target &target, std::function<void(Peek)> reply);
 void select_choice(VteTerminal *vte, unsigned ticket, const Target &item,
                    std::function<void(LanguageReply)> reply);
 

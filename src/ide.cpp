@@ -162,9 +162,16 @@ Commands catalog(const shared_ptr<Terminal> &term, GtkWindow *parent, vim::Posit
 void project(shared_ptr<Terminal> term, GtkWindow *parent, bool text, project_search::Options initial) {
     auto origin = vim::navigation_state(term->vte);
     vim::Picker picker;
+    shared_ptr<project_search::FileIndex> index;
     if (!text) {
-        if (auto *project = integration(term))
+        if (auto *project = integration(term)) {
             picker.shortcuts = project->shortcuts();
+            if (!project->is_private()) {
+                if (!project->index)
+                    project->index = make_shared<project_search::FileIndex>();
+                index = project->index;
+            }
+        }
         picker.load = [weak = weak_ptr(term), origin](vim::Source source, function<void(vim::Choices)> done) {
             auto t = weak.lock();
             if (!t || !gtk_widget_get_mapped(t->widget()) || !vim::same_context(t->vte, origin.ticket))
@@ -176,9 +183,24 @@ void project(shared_ptr<Terminal> term, GtkWindow *parent, bool text, project_se
                 auto *project = integration(t);
                 if (!project || project->is_private())
                     return done({{}, "Git details are hidden in private tabs."});
-                source = vim::Source::Document;
             }
+            if (source == vim::Source::Related)
+                source = vim::Source::Document;
             vim::list_choices(t->vte, origin.ticket, source, std::move(done));
+        };
+        picker.peek = [weak = weak_ptr(term), origin](const vim::Target &target,
+                                                      function<void(vim::Peek)> done) {
+            auto t = weak.lock();
+            if (!t || !gtk_widget_get_mapped(t->widget()) || !vim::same_context(t->vte, origin.ticket))
+                return done({"Vim changed. Reopen Quick open."});
+            vim::preview_choice(t->vte, origin.ticket, target,
+                                [weak, origin, done = std::move(done)](vim::Peek result) {
+                                    auto t = weak.lock();
+                                    if (!t || !gtk_widget_get_mapped(t->widget()) ||
+                                        !vim::same_context(t->vte, origin.ticket))
+                                        return done({"Vim changed. Reopen Quick open."});
+                                    done(std::move(result));
+                                });
         };
         picker.select = [weak = weak_ptr(term), origin](const vim::Target &target) {
             auto t = weak.lock();
@@ -199,11 +221,17 @@ void project(shared_ptr<Terminal> term, GtkWindow *parent, bool text, project_se
             if (auto t = weak.lock(); t && gtk_widget_get_mapped(t->widget()))
                 vim::publish_search(t->vte, origin.ticket, matches, feedback(t));
         },
-        std::move(picker), std::move(initial));
+        std::move(picker), std::move(initial), std::move(index));
     // Another pane may keep the parent window alive after this Vim exits.
     g_signal_connect_object(term->vte, "unmap", G_CALLBACK(gtk_window_destroy), dialog, G_CONNECT_SWAPPED);
 }
 } // namespace
+
+void forget_ide_index(const shared_ptr<Terminal> &term) {
+    if (term && term->vte)
+        if (auto *project = integration(term))
+            project->index.reset();
+}
 
 static void open_build(const shared_ptr<Terminal> &term, GtkWindow *parent) {
     auto origin = vim::navigation_state(term->vte);

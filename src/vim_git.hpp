@@ -22,6 +22,7 @@ struct Hunk {
 struct Preview {
     std::string oid, text, notice;
     std::vector<Hunk> hunks;
+    std::string work_hash{};
 };
 
 // Read-only, synchronous worker calls. Compare the selected local commit

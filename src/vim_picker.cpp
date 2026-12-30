@@ -22,7 +22,7 @@ constexpr Mode modes[]{{'&', Source::Quickfix, "Quickfix"},
                        {'=', Source::Problems, "Location list"},
                        {',', Source::Edits, "Recent edits"},
                        {'\'', Source::Recent, "Recent files"},
-                       {'[', Source::FileIssues, "Quickfix in this file"},
+                       {'[', Source::FileIssues, "Diagnostics in this file"},
                        {'@', Source::Document, "Document symbols"},
                        {'#', Source::Workspace, "Project symbols"}};
 
@@ -45,6 +45,8 @@ bool safe_text(string_view s) {
 } // namespace
 
 Source source(char prefix) {
+    if (prefix == '*')
+        return Source::Related;
     for (auto &m : modes)
         if (m.prefix == prefix)
             return m.kind;
@@ -52,6 +54,8 @@ Source source(char prefix) {
 }
 
 const char *source_name(Source kind) {
+    if (kind == Source::Related)
+        return "Related files";
     if (kind == Source::GitHunks)
         return "Git hunks";
     for (auto &m : modes)

@@ -215,8 +215,12 @@ def Language(ch: channel, msg: string)
         if header < 1 || len(msg) > 600 * 1024 + 64
             return
         endif
+    elseif msg[0] ==# 'V'
+        if len(msg) > 72 || msg !~# '^V[0-9]\{1,10} [1-9][0-9]\{0,2} [0-9]\{1,10} [0-9]\{1,10} [1-9][0-9]\{0,9} [1-9][0-9]\{0,9}$'
+            return
+        endif
     elseif msg[0] ==# 'P' || msg[0] ==# 'J'
-        if len(msg) > 72 || (msg !~# '^P[0-9]\{1,10} [1-8] [0-9]\{1,10} [0-9]\{1,10} -$'
+        if len(msg) > 72 || (msg !~# '^P[0-9]\{1,10} [1-9] [0-9]\{1,10} [0-9]\{1,10} -$'
                 && msg !~# '^J[0-9]\{1,10} [0-9]\{1,3} [0-9]\{1,10} [0-9]\{1,10} [1-9][0-9]\{0,9}$')
             return
         endif
@@ -248,6 +252,10 @@ def Language(ch: channel, msg: string)
         endif
         if msg[0] ==# 'P'
             ListChoices(id, kind, str2nr(parts[2]))
+            return
+        endif
+        if msg[0] ==# 'V'
+            Peek(id, kind, str2nr(parts[2]), str2nr(parts[4]), str2nr(parts[5]))
             return
         endif
         if msg[0] ==# 'J'

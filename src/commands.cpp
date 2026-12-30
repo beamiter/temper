@@ -278,6 +278,7 @@ void Window::setup_commands() {
     bind("toggle_tab_privacy", "Toggle private title · 私密标题", "", [this] {
         for (auto &p : current->panes) {
             excerpt::clear(p->term->widget());
+            forget_ide_index(p->term);
             p->term->mark_running_private();
             set_card_branch_privacy(p.get(), !current->privacy);
             g_object_set_data(G_OBJECT(p->root), "temper-last-clear", nullptr);
