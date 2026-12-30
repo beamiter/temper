@@ -16,7 +16,7 @@
 | 多窗口恢复 | 部分支持 | 用 Temper 自己的快照恢复布局、目录和焦点，重新启动 Shell。私密标签与外部命令跳过保存。可从命令面板预览和导入 Anvil 的 JSON 快照与 Forge 的 tab 记录，保留分屏、焦点、模式、私密与置顶设置。单次最多导入 32 个标签，每标签最多 16 个窗格，合并后最多 64 个窗格。不会执行原快照中的命令。 |
 | 托管命令行 | 部分支持 | 通过本地 tmux 分离、筛选和接回 Temper 创建的会话。侧栏 CLI sessions 与 `--jterm-*` 参数只查询本机 Temper 会话。可在新标签中打开和恢复已安装的 Codex CLI 或 agy。 |
 | SSH | 部分支持 | 可选 OpenSSH 主机别名或填写用户、主机和端口。GIO SFTP 可浏览目录，预览最多 256 KiB 的 UTF-8 文本，确认后上传或下载单个不超过 16 MiB 的普通文件。暂不支持目录传输、续传和主机间中转。可用 `connect_remote_1` 至 `connect_remote_9` 直接连接前九个本地配置。可选 OpenSSH 连接复用，主连接空闲保留 120 秒。开启重连后，仅在确认主套接字消失且 SSH 返回 255 时按 2、4、8 秒间隔使用 BatchMode 重试，无法恢复远端已退出的进程。已用本机 OpenSSH 验证连接复用和 SFTP 往返。 |
-| AI 和 Agent Workspace | 部分支持 | 支持 OpenAI、Anthropic 和 Ollama 对话，审阅后可插入单行命令。对话可手动保存、搜索、归档、恢复和删除。本地任务可逐项审阅、批准、排队、停止和验证，按工作目录保存列表。Block Shell Agent 可审阅和批准单条命令，使用当前目录下的独立 Shell，不继承交互会话状态，不自动上传输出。收到 Eva 交接后可新建本地草稿并在原连接有效时报告状态。任务可在独立 Git 工作树中执行，按起始提交审阅改动，并核对验证前后的快照。可从同一仓库找回最多 48 个保留的工作树。未实现跨连接恢复执行、自动合并或同步验证记录。 |
+| AI 和 Agent Workspace | 部分支持 | 支持 OpenAI、Anthropic 和 Ollama 对话，审阅后可插入单行命令。对话可手动保存、搜索、归档、恢复和删除。本地任务可逐项审阅、批准、排队、停止和验证，按工作目录保存列表。可单独重跑验证，逐项确认 Git 任务快照，隐藏或恢复已结束任务。验收记录只保留在当前窗口。Block Shell Agent 可审阅和批准单条命令，使用当前目录下的独立 Shell，不继承交互会话状态，不自动上传输出。收到 Eva 交接后可新建本地草稿并在原连接有效时报告状态。任务可在独立 Git 工作树中执行，按起始提交审阅改动，并核对验证前后的快照。可从同一仓库找回最多 48 个保留的工作树。未实现跨连接恢复执行、自动合并或同步验证记录。 |
 | Eva 角色 | 部分支持 | 本地 ASCII 角色、跟随鼠标、任务状态和十段表演。共享角色支持基础和扩展 v1 握手、位置与输入状态、召回、皮肤、动效及窗口撤回。模拟协调器验证了实际 GTK 画面。真实桌面的跨应用角色交接仍待验证。 |
 | [Shared Eva 工作区](shared-eva.zh-CN.md) | 部分支持 | 单次或连续问答、对话来源、同项目会话移交、选区草稿、按范围读取历史、移交历史分页、项目材料审阅和单次发送、项目与任务及全局记忆管理、记忆类型和置信度、依赖计划、节点草稿准备和批准、收件箱提案绑定到就绪节点、已保存目标校验结果、失败修复提案、计划控制权移交和断线恢复、计划退役、报告封存和分页校验、报告访问权恢复与释放、命令状态监看、目标提醒、提案收件箱和模型设置。真实 jcompaniond 离线测试覆盖两个宿主间的会话移动、撤销、分块发送、记忆共享、计划交接、恢复码、普通退役、节点草稿交接和收件箱提案绑定。项目材料按项目和任务保存在本机，尚未与其他应用的材料库同步。未接入上游 Workspace 的任务持久化与断线恢复。本地命令成功无法单独解锁后续节点。 |
 | Vim9 IDE | 部分支持 | `--ide` 和 `Ctrl+Alt+I` 在 VTE 中启动 Vim。普通模式支持缓存项目文件名索引、按文件名和行列快速打开、查找关联文件、查找内置命令、查看快捷键与冲突、用 `$关键词` 搜索提交、`]main` 对比引用、`+文本` 搜索改动文件、`[git` 查看和跳转差异块、筛选 quickfix 与位置列表、查找缓冲区和窗口、最近文件与修改位置、按 tags 查询文档和项目符号、查找待办项、按正则及路径过滤搜索项目、netrw 侧栏、保存、分屏、关闭缓冲区、跳转历史和 quickfix 导航，可手动启动异步构建、跳转到报错位置和导入诊断。符号来自本地 tags，`[` 可检查本文件的 quickfix、位置列表、符号、测试符号和 Git 差异块。Ctrl+Enter 可预览当前缓冲区的目标行。关联文件和测试符号依赖命名规则。尚未实现上游检查器中的全部操作、调试器和测试工作台。Vim 9 的普通缓冲区可通过私有套接字同步给 GTK/Pango，原生绘制文本、光标和语法颜色。支持字符、行和矩形选区，折叠行、水平滚动及嵌套分屏。弹窗及不支持的窗口选项会使整个编辑区交还 VTE。工具栏提供 Git 差异与暂存和 Code 菜单，可用 Vim tags 或已有的 LSP 插件命令跳转定义。悬停、引用、格式化和重命名依赖插件，未内置语言服务器。 |
@@ -35,7 +35,7 @@
 7. 在有 tags 文件的项目中执行 `build/temper --ide 源文件路径`，把光标放到符号上，用 **Code → Go to definition** 验证跳转。插件命令未安装时，对应菜单应不可用。按 Ctrl+Shift+P 输入 `:2:1`，核对行列后再次打开并输入 `>search`。搜索仅报告磁盘文件的内容。确认命中行列，按 F8 在 quickfix 中跳转，用 `:colder` 回到此前的列表。Ctrl+Shift+B 只打开构建窗口，在该窗口内按 F5 才运行显示的命令。
 8. 用 **Browse files via SFTP** 连接测试主机，在空目录上传文件并下载到另一个空目录。用 `cmp` 核对文件内容，再次传输同名文件应被拒绝。操作中断可能留下不完整的文件，先核对再重试。
 9. 在 Git 仓库的 Vim 快速打开中输入 `$fix`。核对提交摘要、作者或 ID 中的匹配项。Ctrl+L 填写相对仓库根目录的文件名，回车筛选，选中提交并点击 **Blame**，核对逐行来源。切换到私密标签后再试，历史窗口应无法打开。回到非私密标签，用 `]main` 核对项目与 main 的差异。用 `+needle` 检查未改动文件中的同名词是否被排除。在有多处修改的文件中用 `[git` 选择第二块，Ctrl+D 确认内容后按 Esc，再按回车核对行号。可用 `xvfb-run -a -s '-screen 0 1420x850x24' python3 tests/live/vim_git.py build/temper` 重复测试。
-10. 在有一次提交的临时仓库中保留一份未提交的文件，打开 Ctrl+Alt+Shift+G。勾选独立工作树，命令填 `echo task > result.txt`，验证填 `grep -qx task result.txt`。审阅并批准后用 `git worktree list` 确认还没有创建工作树。启动后核对 **Verified** 和 **Changes** 中的新增文件。在任务目录修改该文件，刷新差异，应提示与验证时不同。关闭后重新打开队列，用 **Worktrees → Open terminal** 进入对应目录，确认原目录中的修改仍在。
+10. 在有一次提交的临时仓库中保留一份未提交的文件，打开 Ctrl+Alt+Shift+G。勾选独立工作树，命令填 `echo task > result.txt`，验证填 `grep -qx task result.txt`。审阅并批准后用 `git worktree list` 确认还没有创建工作树。启动后核对 **Verified** 和 **Changes** 中的新增文件。在任务目录修改该文件，刷新差异，应提示与验证时不同。还原任务文件后，点 **Validate**，确认只重跑检查。核对 **Changes**，阅读至末尾后勾选并点 **Complete**。用 **Hide → Hidden tasks → Restore** 恢复，再次打开差异核对审阅记录。关闭后重新打开队列，用 **Worktrees → Open terminal** 进入对应目录，确认原目录中的修改仍在。
 11. 在本地文件树打开一个已跟踪的源文件，选中代码按 `a`。关闭预览，在另一个文件中再选一段按 `a`。按 `w` 检查两条链接和代码块，按 `0` 核对标题中的本机目录已省略。给第一个文件头部加入一行并保存，再按 `w` 应提示失效且保留剪贴板。若原文仍唯一，按 `n` 后按 `l` 可看到更新的行号。在预览正文按 `b` 和 `d` 核对已提交的逐行记录及磁盘改动。
 
 12. 在 Vim 的快速打开中输入 `@函数名` 和 `#函数名`，核对当前文件和项目范围的区别。打开多个缓冲区与分屏，用 `%` 和 `~` 选择。用 `^缓存` 查找待办项，再用 `&缓存` 跳到匹配的原始 quickfix 条目。用 `[error` 或 `[warning` 选择当前文件中的诊断，按 Ctrl+Enter 预览后按 Esc，检查光标和列表位置。用 `[symbol`、`[test` 筛选符号，再用 `*test` 找关联文件。可运行 `xvfb-run -a -s '-screen 0 1420x850x24' python3 tests/live/vim_inspect.py build/temper` 验证未保存缓冲区和过期诊断。
@@ -53,8 +53,8 @@ xvfb-run -a python3 tests/live/private_history.py build/temper
 for mode in block chat unified shell; do
     xvfb-run -a -s '-screen 0 1420x850x24' python3 tests/live/search_preview.py build/temper --mode "$mode" || exit 1
 done
-# Git、Vim 9.1、make、xdotool
-for name in git_changes project_search vim_navigation vim_picker build_quickfix task_workspace; do
+# Git、Vim 9.1、make、xdotool、python3-tk
+for name in git_changes project_search vim_navigation vim_picker vim_git vim_inspect build_quickfix task_workspace task_ui; do
     xvfb-run -a -s '-screen 0 1420x850x24' python3 tests/live/"$name".py build/temper || exit 1
 done
 for mode in block chat unified; do

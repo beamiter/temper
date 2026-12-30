@@ -176,6 +176,48 @@ void exercise(const fs::path &home) {
     click(changes, "Refresh");
     until([&] { return find(changes, GTK_TYPE_LABEL, "Changed since verification"); }, "refreshed review");
     assert(preview(changes).find("+different") != string::npos);
+    assert(!gtk_widget_is_sensitive(find(changes, GTK_TYPE_BUTTON, "Complete")));
+    gtk_window_destroy(GTK_WINDOW(changes));
+
+    // Only the check should run again. Running the original command would
+    // fail its clean-worktree precondition and try to commit a second time.
+    ofstream(location / "extra.txt") << "workspace\n";
+    fs::remove(home / "check-location");
+    auto committed = git(tree, {"rev-parse", "HEAD"});
+    click(queue, "Validate");
+    click(dialog(queue, "Run verification again?"), "Run verification");
+    until([&] { return find(queue, GTK_TYPE_LABEL, "Verified"); }, "reverification");
+    assert(first_line(home / "check-location") == location && git(tree, {"rev-parse", "HEAD"}) == committed);
+    auto record = [&](const char *button, const char *status) {
+        click(queue, "Changes");
+        auto *popup = dialog(queue, "Task changes");
+        auto *mark = find(popup, GTK_TYPE_CHECK_BUTTON, "I reviewed the entire snapshot");
+        assert(mark);
+        auto *text = find(popup, GTK_TYPE_TEXT_VIEW);
+        auto *scroll = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(text));
+        until(
+            [&] {
+                gtk_adjustment_set_value(scroll, gtk_adjustment_get_upper(scroll));
+                return gtk_widget_is_sensitive(mark);
+            },
+            "read last line");
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(mark), true);
+        click(popup, button);
+        until([&] { return find(queue, GTK_TYPE_LABEL, status); }, "review recorded");
+        auto *validate = find(queue, GTK_TYPE_BUTTON, "Validate");
+        assert(validate && !gtk_widget_get_visible(validate));
+    };
+    record("Complete", "Completed");
+    click(queue, "Hide");
+    click(queue, "Hidden tasks (1)");
+    click(queue, "Restore");
+    click(queue, "Changes");
+    changes = dialog(queue, "Task changes");
+    until([&] { return find(changes, GTK_TYPE_LABEL, "Matches recorded review"); }, "recorded task");
+    assert(!find(changes, GTK_TYPE_BUTTON, "Complete"));
+    ofstream(location / "extra.txt") << "different\n";
+    click(changes, "Refresh");
+    until([&] { return find(changes, GTK_TYPE_LABEL, "Changed since recorded review"); }, "recorded drift");
     gtk_window_destroy(GTK_WINDOW(changes));
 
     click(queue, "Save list");
@@ -232,6 +274,8 @@ void exercise(const fs::path &home) {
     click(queue, "Changes");
     changes = dialog(queue, "Task changes");
     until([&] { return find(changes, GTK_TYPE_LABEL, "Files changed during verification"); }, "local review");
+    assert(!find(changes, GTK_TYPE_BUTTON, "Complete") &&
+           !find(changes, GTK_TYPE_BUTTON, "Accept reviewed work"));
     gtk_window_destroy(GTK_WINDOW(changes));
     gtk_window_destroy(GTK_WINDOW(queue));
 
@@ -253,6 +297,14 @@ void exercise(const fs::path &home) {
         click(pending, "Approve for queue");
         assert(phase == temper::TaskPhase::Ready);
     };
+
+    // Tasks without a verification command can only be accepted by review.
+    approve({"Manual", "printf inspected > generated", ""});
+    click(queue, "Start queue");
+    until([&] { return phase == temper::TaskPhase::Passed; }, "manual review");
+    record("Accept reviewed work", "Accepted after review");
+    assert(check == temper::TaskCheck::NotRun && first_line(cwd / "generated") == "inspected");
+    gtk_window_destroy(GTK_WINDOW(queue));
 
     // Moving HEAD after review must neither allocate a tree nor fall back to
     // running in the original checkout.

@@ -109,15 +109,83 @@ struct Review : enable_shared_from_this<Review> {
     Workspace workspace;
     Evidence evidence;
     GtkWindow *window{};
-    GtkWidget *refresh{}, *status{}, *notice{}, *counts{};
+    GtkWidget *refresh{}, *status{}, *notice{}, *counts{}, *ack{}, *submit{}, *hint{};
     GtkTextView *view{};
-    bool loading = false;
+    function<void(string)> accept;
+    bool loading = false, closed = false, seen_end = false;
+    struct Proof {
+        string root, base, head, fingerprint;
+        bool operator==(const Proof &) const = default;
+    };
+    optional<Proof> displayed;
 
-    void render(task_diff::Snapshot snapshot) {
+    bool complete(const task_diff::Snapshot &s) const {
+        return s.complete && s.notice.empty() && !s.fingerprint.empty() && !s.root.empty() &&
+               !s.head.empty() && !s.base.empty() && s.base == workspace.base &&
+               (!s.files || !s.patch.empty());
+    }
+
+    optional<Proof> proof(const task_diff::Snapshot &s) const {
+        if (!accept || !evidence.accepted.empty() || !complete(s) || evidence.changed)
+            return nullopt;
+        bool verified = evidence.decision == Decision::Complete && evidence.check == TaskCheck::Passed &&
+                        evidence.fingerprint == s.fingerprint;
+        bool manual = evidence.decision == Decision::Accept && evidence.check == TaskCheck::NotRun;
+        if (!verified && !manual)
+            return nullopt;
+        return Proof{s.root, s.base, s.head, s.fingerprint};
+    }
+
+    bool acknowledged() const {
+        return !closed && !loading && displayed && seen_end &&
+               gtk_check_button_get_active(GTK_CHECK_BUTTON(ack));
+    }
+
+    // Let GTK validate its new text layout first. A just-replaced buffer can
+    // still report the last line at the end of the previous, shorter patch.
+    bool pending = false;
+    void schedule() {
+        if (closed || loading || !displayed || seen_end || pending)
+            return;
+        pending = true;
+        later([weak = weak_from_this()] {
+            if (auto self = weak.lock()) {
+                self->pending = false;
+                self->progress();
+            }
+        });
+    }
+    void progress() {
+        if (closed || loading || !displayed || seen_end)
+            return;
+        GdkRectangle viewport{}, last{};
+        GtkTextIter end;
+        gtk_text_view_get_visible_rect(view, &viewport);
+        gtk_text_buffer_get_end_iter(gtk_text_view_get_buffer(view), &end);
+        gtk_text_view_get_iter_location(view, &end, &last);
+        if (last.height < 1 || last.y + last.height > viewport.y + viewport.height)
+            return;
+        seen_end = true;
+        gtk_widget_set_sensitive(ack, true);
+        gtk_label_set_text(GTK_LABEL(hint),
+                           "Confirm only after reviewing all changes. Files will be checked again.");
+    }
+
+    void render(task_diff::Snapshot snapshot, bool stale) {
         auto result = conclusion(evidence, snapshot);
+        if (!evidence.accepted.empty()) {
+            result += "    ·    ";
+            result += !complete(snapshot)                         ? "Cannot confirm recorded review"
+                      : evidence.accepted == snapshot.fingerprint ? "Matches recorded review"
+                                                                  : "Changed since recorded review";
+        }
         gtk_label_set_text(GTK_LABEL(status), result.c_str());
-        gtk_label_set_text(GTK_LABEL(notice), snapshot.notice.c_str());
-        visible(notice, !snapshot.notice.empty());
+        auto warning = snapshot.notice;
+        if (stale)
+            warning = "Review not recorded. The snapshot changed or could not be confirmed. Review again. " +
+                      warning;
+        gtk_label_set_text(GTK_LABEL(notice), warning.c_str());
+        visible(notice, !warning.empty());
         string summary = to_string(snapshot.files) + (snapshot.files == 1 ? " file" : " files") + "    +" +
                          to_string(snapshot.added) + "   −" + to_string(snapshot.removed);
         if (!snapshot.complete)
@@ -129,25 +197,52 @@ struct Review : enable_shared_from_this<Review> {
         prefix += "Base commit  " + workspace.base + "\n";
         if (!snapshot.head.empty())
             prefix += "Current HEAD " + snapshot.head + "\n";
+        if (!evidence.accepted.empty())
+            prefix += "Reviewed     " + evidence.accepted + "\n";
+        displayed = proof(snapshot);
         if (snapshot.complete && snapshot.patch.empty())
             snapshot.patch = "No changes since the task started.";
         display_diff(gtk_text_view_get_buffer(view), prefix + "\n" + snapshot.patch);
+        reset_diff_position(view);
         gtk_widget_set_sensitive(refresh, true);
         loading = false;
+        if (ack) {
+            gtk_label_set_text(GTK_LABEL(hint), displayed
+                                                    ? "Read the changes to the end to enable confirmation."
+                                                    : "This snapshot cannot be confirmed.");
+            schedule();
+        }
     }
-    void reload() {
-        if (loading)
+
+    void reload(bool confirm = false) {
+        if (closed || loading || (confirm && !acknowledged()))
             return;
         loading = true;
+        auto expected = confirm ? displayed : nullopt;
+        displayed.reset();
+        seen_end = false;
+        if (ack) {
+            gtk_widget_set_sensitive(ack, false);
+            gtk_check_button_set_active(GTK_CHECK_BUTTON(ack), false);
+            gtk_widget_set_sensitive(submit, false);
+            gtk_label_set_text(GTK_LABEL(hint), "");
+        }
         gtk_widget_set_sensitive(refresh, false);
-        gtk_label_set_text(GTK_LABEL(status), "Checking the task directory…");
+        gtk_label_set_text(GTK_LABEL(status),
+                           confirm ? "Rechecking the reviewed snapshot…" : "Checking the task directory…");
         gtk_label_set_text(GTK_LABEL(counts), "");
         visible(notice, false);
         local::background<task_diff::Snapshot>(
             GTK_WIDGET(window), [context = workspace] { return inspect(context); },
-            [weak = weak_from_this()](task_diff::Snapshot result) {
-                if (auto self = weak.lock())
-                    self->render(std::move(result));
+            [weak = weak_from_this(), expected](task_diff::Snapshot result) {
+                auto self = weak.lock();
+                if (!self || self->closed)
+                    return;
+                if (!expected || self->proof(result) != expected)
+                    return self->render(std::move(result), expected.has_value());
+                auto done = exchange(self->accept, {});
+                gtk_window_destroy(self->window);
+                done(std::move(result.fingerprint));
             });
     }
 };
@@ -218,7 +313,8 @@ task_diff::Snapshot inspect(const Workspace &workspace) {
     return result;
 }
 
-void changes(GtkWindow *parent, const string &name, Workspace workspace, Evidence evidence) {
+void changes(GtkWindow *parent, const string &name, Workspace workspace, Evidence evidence,
+             function<void(string)> accept) {
     auto review = make_shared<Review>();
     review->workspace = std::move(workspace);
     review->evidence = std::move(evidence);
@@ -233,7 +329,41 @@ void changes(GtkWindow *parent, const string &name, Workspace workspace, Evidenc
     if (!review->workspace.tree)
         paragraph(panel, "This directory can include edits made before or outside the task.");
     review->view = diff_view(panel);
-    paragraph(panel, "Read-only comparison with the starting commit. Refresh to check for subsequent edits.");
+    connect(GTK_WIDGET(window), "unmap", [review] {
+        review->closed = true;
+        review->accept = {};
+    });
+    if (accept && review->evidence.decision != Decision::None && review->evidence.accepted.empty()) {
+        review->accept = std::move(accept);
+        bool verified = review->evidence.decision == Decision::Complete;
+        paragraph(panel, verified
+                             ? "Completion records this review in the queue. No files will be changed."
+                             : "No verification command. Acceptance records this review in the queue only.");
+        review->hint = paragraph(panel, "");
+        auto *buttons = add(panel, row());
+        review->ack = add(buttons, expand(gtk_check_button_new_with_label("I reviewed the entire snapshot")));
+        add(buttons, button("Cancel", [window] { gtk_window_destroy(window); }));
+        review->submit = add(buttons, styled(button(verified ? "Complete" : "Accept reviewed work",
+                                                    [review] { review->reload(true); }),
+                                             "suggested-action"));
+        connect(review->ack, "toggled", [review] {
+            if (!review->closed)
+                gtk_widget_set_sensitive(review->submit, review->acknowledged());
+        });
+        gtk_text_view_set_wrap_mode(review->view, GTK_WRAP_CHAR);
+        auto *adjustment = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(review->view));
+        for (auto signal : {"changed", "value-changed"})
+            g_signal_connect_data(
+                adjustment, signal, G_CALLBACK(+[](GtkAdjustment *, gpointer data) {
+                    if (auto state = static_cast<weak_ptr<Review> *>(data)->lock())
+                        state->schedule();
+                }),
+                new weak_ptr<Review>(review),
+                [](gpointer data, GClosure *) { delete static_cast<weak_ptr<Review> *>(data); },
+                G_CONNECT_DEFAULT);
+    } else
+        paragraph(panel,
+                  "Read-only comparison with the starting commit. Refresh to check for subsequent edits.");
     gtk_window_present(window);
     review->reload();
 }
