@@ -19,6 +19,33 @@ int main() {
         assert(!valid_path(bad));
     assert(!valid_path(std::string("/a\0b", 4)));
 
+    // A local GIO backend can parse SFTP URIs without contacting a host.
+    // Check the actual chain, including the advancing step in optimized builds.
+    g_setenv("GIO_USE_VFS", "local", true);
+    {
+        g_autoptr(GFile) leaf = g_file_new_for_uri("sftp://example.invalid/a/b/file");
+        g_autoptr(GFile) root = g_file_new_for_uri("sftp://example.invalid/");
+        std::vector<std::string> seen;
+        auto inspect = [&](GFile *parent) {
+            g_autofree char *uri = g_file_get_uri(parent);
+            seen.emplace_back(uri);
+            return true;
+        };
+        assert(check_remote_parents(leaf, inspect));
+        assert((seen == std::vector<std::string>{"sftp://example.invalid/", "sftp://example.invalid/a",
+                                                 "sftp://example.invalid/a/b"}));
+        int checks = 0;
+        assert(!check_remote_parents(leaf, [&](GFile *) { return ++checks < 2; }));
+        assert(checks == 2);
+        seen.clear();
+        assert(!check_remote_parents(root, inspect) && seen.empty());
+        std::string deep = "sftp://example.invalid";
+        for (int i = 0; i < 65; ++i)
+            deep += "/dir";
+        g_autoptr(GFile) nested = g_file_new_for_uri(deep.c_str());
+        assert(!check_remote_parents(nested, inspect) && seen.empty());
+    }
+
     // Exercise the GIO worker with the local filesystem and no SFTP traffic.
     namespace fs = std::filesystem;
     auto *tmp = g_dir_make_tmp("temper-sftp-test-XXXXXX", nullptr);

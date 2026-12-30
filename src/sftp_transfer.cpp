@@ -10,28 +10,30 @@ using namespace std;
 constexpr auto nofollow = G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS;
 constexpr auto type_attrs = "standard::type,standard::is-symlink";
 constexpr auto source_attrs = "standard::type,standard::is-symlink,standard::size,etag::value";
+} // namespace
 
-// Validate remote ancestors in root-to-leaf order. GIO/SFTP has no equivalent
-// of openat for holding a remote parent against concurrent server-side changes.
-bool remote_parents(GFile *file, GCancellable *stop) {
+bool check_remote_parents(GFile *file, const std::function<bool(GFile *)> &check) {
+    using namespace std;
+    if (!file || !check || !g_file_has_uri_scheme(file, "sftp"))
+        return false;
     vector<unique_ptr<GFile, decltype(&g_object_unref)>> parents;
-    for (auto *item = file; auto *parent = g_file_get_parent(item); item = parent) {
+    auto *item = file;
+    while (auto *parent = g_file_get_parent(item)) {
         parents.emplace_back(parent, g_object_unref);
         if (parents.size() > 64 || !g_file_has_uri_scheme(parent, "sftp"))
             return false;
         g_autofree char *name = g_file_get_basename(item);
         if (!name || strchr(name, '/') || !valid_path("/"s + name))
             return false;
+        item = parent;
     }
-    for (auto i = parents.rbegin(); i != parents.rend(); ++i) {
-        g_autoptr(GFileInfo) info = g_file_query_info(i->get(), type_attrs, nofollow, stop, nullptr);
-        if (!info || g_file_info_get_is_symlink(info) ||
-            g_file_info_get_file_type(info) != G_FILE_TYPE_DIRECTORY)
+    for (auto i = parents.rbegin(); i != parents.rend(); ++i)
+        if (!check(i->get()))
             return false;
-    }
     return !parents.empty();
 }
 
+namespace {
 struct Endpoint {
     int fd = -1;
     GFile *file = nullptr;
@@ -43,7 +45,12 @@ struct Endpoint {
     bool prepare(GFile *selected, bool input, GCancellable *stop) {
         if (g_file_has_uri_scheme(selected, "sftp")) {
             file = G_FILE(g_object_ref(selected));
-            return remote_parents(file, stop);
+            // GIO/SFTP cannot pin a remote directory against concurrent server-side changes.
+            return check_remote_parents(file, [stop](GFile *dir) {
+                g_autoptr(GFileInfo) info = g_file_query_info(dir, type_attrs, nofollow, stop, nullptr);
+                return info && !g_file_info_get_is_symlink(info) &&
+                       g_file_info_get_file_type(info) == G_FILE_TYPE_DIRECTORY;
+            });
         }
         if (!g_file_is_native(selected) || !g_file_has_uri_scheme(selected, "file"))
             return false;

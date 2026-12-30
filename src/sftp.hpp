@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <gtk/gtk.h>
 #include <optional>
 #include <string>
@@ -23,6 +24,9 @@ struct Transfer {
 };
 bool valid_path(const std::string &path);
 std::optional<std::string> root_uri(const std::string &address, const std::string &port);
+// Validate each SFTP ancestor, from the server root to the containing directory.
+// The callback borrows the directory and may stop traversal by returning false.
+bool check_remote_parents(GFile *file, const std::function<bool(GFile *)> &check);
 // These synchronous GIO operations run off the UI thread.
 Result read(GFile *file, bool preview, GCancellable *stop);
 Transfer transfer(GFile *source, GFile *destination, GCancellable *stop);
