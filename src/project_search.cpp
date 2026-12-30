@@ -1,6 +1,7 @@
 #include "project_search.hpp"
 #include "file_access.hpp"
 #include "ui.hpp"
+#include "vim_git_ui.hpp"
 #include "vim_position.hpp"
 #include "vim_symbols.hpp"
 
@@ -8,6 +9,7 @@
 #include <cerrno>
 #include <fnmatch.h>
 #include <git2.h>
+#include <set>
 #include <sys/stat.h>
 
 namespace temper::project_search {
@@ -150,24 +152,41 @@ string snippet(string_view line, int hit) {
     }
     return result;
 }
-} // namespace
 
-Results scan(const string &root, const optional<Options> &search, GCancellable *cancel, gint64 timeout_us) {
-    auto deadline = g_get_monotonic_time() + timeout_us;
+bool valid_relative(const string &name) {
+    if (name.empty() || name.size() > 900 || name.starts_with('/') || name.ends_with('/') ||
+        name.find("//") != string::npos || ranges::count(name, '/') > 20)
+        return false;
+    for (const auto &part : fs::path(name))
+        if (part == "." || part == ".." || part == ".git")
+            return false;
+    return true;
+}
+
+Results scan_impl(const string &root, const Options *search, const vector<string> *paths,
+                  GCancellable *cancel, gint64 timeout_us) {
+    auto started = g_get_monotonic_time();
     auto fail = [](const char *reason) { return Results{{}, reason}; };
     auto stopped = [&]() -> const char * {
         if (g_cancellable_is_cancelled(cancel))
             return "Cancelled";
-        return g_get_monotonic_time() >= deadline ? "Time limit reached" : nullptr;
+        return g_get_monotonic_time() - started >= timeout_us ? "Time limit reached" : nullptr;
     };
     if (auto *message = stopped())
         return fail(message);
     if (!local::valid_path(root))
         return fail("Invalid project folder");
     error_code ec;
-    fs::recursive_directory_iterator it(root, ec);
-    if (ec)
-        return fail("Cannot read the project folder");
+    fs::recursive_directory_iterator it;
+    if (paths) {
+        local::Fd dir{local::lookup((fs::path(root) / ".").string())};
+        if (dir.fd < 0)
+            return fail("Cannot read the project folder");
+    } else {
+        it = fs::recursive_directory_iterator(root, ec);
+        if (ec)
+            return fail("Cannot read the project folder");
+    }
     Glob files;
     Ignore ignore;
     g_autoptr(GRegex) regex = nullptr;
@@ -180,68 +199,42 @@ Results scan(const string &root, const optional<Options> &search, GCancellable *
         regex = expression(*search);
         if (!regex)
             return fail("Invalid regular expression");
-        if (!ignore.load(root))
+        if (!paths && !ignore.load(root))
             return fail("Cannot read Git ignore rules");
     }
     Results result;
     size_t visited = 0, bytes = 0;
     constexpr size_t budget = 64 * 1024 * 1024;
-    for (; !ec && it != fs::recursive_directory_iterator{}; it.increment(ec)) {
-        if (auto *message = stopped())
-            return fail(message);
-        if (++visited > 12000 || bytes >= budget || result.items.size() >= 6000) {
+    auto full = [&] {
+        if (++visited > 12000 || bytes >= budget || result.items.size() >= 6000)
             result.capped = true;
-            break;
-        }
-        auto path = it->path();
-        auto name = path.filename().string();
-        if (name.starts_with('.') || name == "node_modules" || name == "target" || name == "build" ||
-            it.depth() > 20 || path.native().size() > 900 || !local::valid_path(path.native())) {
-            it.disable_recursion_pending();
-            continue;
-        }
-        error_code error;
-        auto status = it->symlink_status(error);
-        if (!fs::is_directory(status) && !fs::is_regular_file(status))
-            continue;
-        if (ignore.repo) {
-            if (fs::is_directory(status) && !safe_rules(path / ".gitignore")) {
-                ++result.skipped;
-                it.disable_recursion_pending();
-                continue;
-            }
-            auto ignored = ignore.ignored(path);
-            if (ignored < 0)
-                return fail("Cannot read Git ignore rules");
-            if (ignored) {
-                it.disable_recursion_pending();
-                continue;
-            }
-        }
-        if (fs::is_directory(status)) {
-            if ((files.exclude && files.matches(path.lexically_relative(root))) ||
-                access(path.c_str(), R_OK | X_OK)) {
-                it.disable_recursion_pending();
-            }
-            continue;
-        }
+        return result.capped;
+    };
+    auto scan_file = [&](const fs::path &path) -> const char * {
         if (!search) {
             result.items.push_back({path.string(), 0, {}});
-            continue;
+            return nullptr;
         }
-        if (files.matches(path.lexically_relative(root)) == files.exclude)
-            continue;
+        auto relative = path.lexically_relative(root);
+        if (files.matches(relative) == files.exclude)
+            return nullptr;
+        // A list does not traverse directories. Honor the same exclusion
+        // that would have pruned a parent during a project walk.
+        if (paths && files.exclude)
+            for (auto dir = relative.parent_path(); !dir.empty(); dir = dir.parent_path())
+                if (files.matches(dir))
+                    return nullptr;
 
         // Pin the regular file before reading, including all parent checks.
         local::Fd pinned{local::lookup(path.string())};
         struct stat st{};
         if (!regular(pinned, st) || st.st_size < 0 || st.st_size > 256 * 1024) {
             ++result.skipped;
-            continue;
+            return nullptr;
         }
         if (size_t(st.st_size) > budget - bytes) {
             result.capped = true;
-            break;
+            return nullptr;
         }
         local::Fd fd{
             open(("/proc/self/fd/" + to_string(pinned.fd)).c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK)};
@@ -250,13 +243,13 @@ Results scan(const string &root, const optional<Options> &search, GCancellable *
         if (fd.fd < 0 || read(fd.fd, data.data(), data.size()) != st.st_size ||
             !g_utf8_validate(data.data(), data.size(), nullptr)) {
             ++result.skipped;
-            continue;
+            return nullptr;
         }
         size_t pos = 0;
         int line = 1;
         while (pos < data.size()) {
             if (auto *message = stopped())
-                return fail(message);
+                return message;
             auto next = data.find('\n', pos);
             auto row = string_view(data).substr(pos, next - pos);
             if (row.ends_with('\r'))
@@ -276,20 +269,115 @@ Results scan(const string &root, const optional<Options> &search, GCancellable *
                 }
             }
             if (issue)
-                return fail("Regular expression exceeded match limits");
+                return "Regular expression exceeded match limits";
             if (next == string::npos)
                 break;
             pos = next + 1;
             ++line;
         }
-        if (result.capped)
-            break;
+        return nullptr;
+    };
+
+    if (paths) {
+        set<string_view> seen;
+        for (const auto &name : *paths) {
+            if (auto *message = stopped())
+                return fail(message);
+            if (full())
+                break;
+            if (!valid_relative(name)) {
+                ++result.skipped;
+                continue;
+            }
+            auto path = fs::path(root) / name;
+            if (path.native().size() > 900 || !local::valid_path(path.native())) {
+                ++result.skipped;
+                continue;
+            }
+            if (!seen.insert(name).second)
+                continue;
+            if (auto *message = scan_file(path))
+                return fail(message);
+        }
+    } else {
+        for (; !ec && it != fs::recursive_directory_iterator{}; it.increment(ec)) {
+            if (auto *message = stopped())
+                return fail(message);
+            if (full())
+                break;
+            auto path = it->path();
+            auto name = path.filename().string();
+            if (name.starts_with('.') || name == "node_modules" || name == "target" || name == "build" ||
+                it.depth() > 20 || path.native().size() > 900 || !local::valid_path(path.native())) {
+                it.disable_recursion_pending();
+                continue;
+            }
+            error_code error;
+            auto status = it->symlink_status(error);
+            if (!fs::is_directory(status) && !fs::is_regular_file(status))
+                continue;
+            if (ignore.repo) {
+                if (fs::is_directory(status) && !safe_rules(path / ".gitignore")) {
+                    ++result.skipped;
+                    it.disable_recursion_pending();
+                    continue;
+                }
+                auto ignored = ignore.ignored(path);
+                if (ignored < 0)
+                    return fail("Cannot read Git ignore rules");
+                if (ignored) {
+                    it.disable_recursion_pending();
+                    continue;
+                }
+            }
+            if (fs::is_directory(status)) {
+                if ((files.exclude && files.matches(path.lexically_relative(root))) ||
+                    access(path.c_str(), R_OK | X_OK)) {
+                    it.disable_recursion_pending();
+                }
+                continue;
+            }
+            if (auto *message = scan_file(path))
+                return fail(message);
+            if (result.capped)
+                break;
+        }
     }
     if (ec)
         return fail("Could not finish reading the project");
     sort(result.items.begin(), result.items.end(),
          [](const Match &a, const Match &b) { return tie(a.path, a.line) < tie(b.path, b.line); });
     return result;
+}
+
+} // namespace
+
+Results scan(const string &root, const optional<Options> &search, GCancellable *cancel, gint64 timeout_us) {
+    if (!search || !search->changes_only)
+        return scan_impl(root, search ? &*search : nullptr, nullptr, cancel, timeout_us);
+    if (timeout_us <= 0)
+        return {{}, "Time limit reached"};
+    auto started = g_get_monotonic_time();
+    auto changes = vim_git::changes(root, "HEAD", cancel);
+    if (changes.root.empty() || (!changes.notice.empty() && changes.files.empty()))
+        return {{}, changes.notice, changes.capped};
+    vector<string> names;
+    for (auto &file : changes.files) {
+        if (file.change == '!')
+            ++changes.skipped;
+        else if (file.change != 'D')
+            names.push_back(std::move(file.path));
+    }
+    auto result =
+        scan_files(changes.root, names, *search, cancel, timeout_us - (g_get_monotonic_time() - started));
+    result.capped |= changes.capped;
+    result.skipped += changes.skipped;
+    return result;
+}
+
+Results scan_files(const string &root, const vector<string> &relative_paths, const Options &search,
+                   GCancellable *cancel, gint64 timeout_us) {
+    return scan_impl(root, &search, &relative_paths, cancel, timeout_us);
 }
 
 optional<QuickQuery> quick_query(const string &root, const Results &index, string text) {
@@ -372,11 +460,14 @@ struct Picker : enable_shared_from_this<Picker> {
     GtkWidget *list{}, *filter{}, *note{}, *summary{}, *stop{};
     GtkWidget *mode{}, *regex{}, *whole{}, *glob{};
     Results files;
+    bool changes_only = false;
     function<void(const vector<Match> &)> publish;
     vector<Command> commands;
     vim::Picker editor;
     vim::Source source = vim::Source::None;
     vim::Choices choices;
+    vim_git::Preview patch;
+    vector<size_t> visible_hunks;
     shared_ptr<GCancellable> loading;
     bool waiting_for_vim = false;
     bool showing_commands = false;
@@ -458,6 +549,8 @@ struct Picker : enable_shared_from_this<Picker> {
             g_cancellable_cancel(loading.get());
         loading.reset();
         choices = {};
+        patch = {};
+        visible_hunks.clear();
         source = next;
         gtk_widget_set_sensitive(stop, bool(cancel));
     }
@@ -485,12 +578,70 @@ struct Picker : enable_shared_from_this<Picker> {
         });
     }
 
+    void check_jump(const vim::Target &target) {
+        if (loading)
+            return;
+        loading = shared_ptr<GCancellable>(g_cancellable_new(), g_object_unref);
+        gtk_widget_set_sensitive(stop, true);
+        message(summary, "Checking the selected change…");
+        local::background<vim_git::Preview>(
+            GTK_WIDGET(dialog),
+            [root = root, path = target.path, token = loading] {
+                return vim_git::preview(root, "HEAD", fs::path(path).lexically_relative(root), token.get());
+            },
+            [weak = weak_from_this(), token = loading, target, stamp = generation](vim_git::Preview current) {
+                auto self = weak.lock();
+                if (!self || self->loading != token)
+                    return;
+                self->loading.reset();
+                gtk_widget_set_sensitive(self->stop, bool(self->cancel));
+                if (self->patch.oid != current.oid || self->patch.text != current.text) {
+                    self->choices = {{}, "The file or HEAD changed. Refresh before jumping."};
+                    self->patch = {};
+                    self->render();
+                } else if (self->generation != stamp)
+                    self->render();
+                else
+                    self->open({target.path, target.line, {}, target.column});
+            });
+    }
+
+    bool show_diff() {
+        if (source != vim::Source::GitHunks)
+            return false;
+        auto *row = gtk_list_box_get_selected_row(GTK_LIST_BOX(list));
+        if (!row || loading)
+            return true;
+        size_t i = gtk_list_box_row_get_index(row);
+        if (i < visible_hunks.size()) {
+            auto index = visible_hunks[i];
+            if (index < patch.hunks.size() && index < choices.items.size())
+                vim_git::show_hunk(dialog, choices.items[index].path, patch.oid, patch.hunks[index]);
+        }
+        return true;
+    }
+
     void check_paths(vim::Choices rows) {
+        // A separate patch travels with this one request. A late Vim reply
+        // can never assign its hunks to a newer query.
+        auto diff = make_shared<vim_git::Preview>();
         local::background<vim::Choices>(
             GTK_WIDGET(dialog),
-            [root = root, source = source, rows = std::move(rows), token = loading]() mutable {
+            [root = root, source = source, rows = std::move(rows), token = loading, diff]() mutable {
                 if (source != vim::Source::Workspace)
                     vim::project_only(root, rows);
+                if (source == vim::Source::GitHunks && rows.error.empty()) {
+                    if (rows.items.size() != 1)
+                        return vim::Choices{{}, "Open a saved file in this project to inspect changes."};
+                    const auto &path = rows.items[0].path;
+                    *diff =
+                        vim_git::preview(root, "HEAD", fs::path(path).lexically_relative(root), token.get());
+                    vim::Choices out;
+                    out.error = diff->notice;
+                    for (const auto &h : diff->hunks)
+                        out.items.push_back({path, h.summary, h.line, 1});
+                    return out;
+                }
                 if (!rows.error.empty() ||
                     (source != vim::Source::Workspace && source != vim::Source::Document))
                     return std::move(rows);
@@ -502,8 +653,9 @@ struct Picker : enable_shared_from_this<Picker> {
                     out.items.push_back({std::move(m.path), std::move(m.snippet), m.line, m.column});
                 return out;
             },
-            [weak = weak_from_this(), token = loading](vim::Choices result) {
+            [weak = weak_from_this(), token = loading, diff](vim::Choices result) {
                 if (auto self = weak.lock(); self && self->loading == token) {
+                    self->patch = std::move(*diff);
                     self->loading.reset();
                     gtk_widget_set_sensitive(self->stop, bool(self->cancel));
                     self->choices = std::move(result);
@@ -514,6 +666,8 @@ struct Picker : enable_shared_from_this<Picker> {
 
     bool show_choices(const string &text) {
         auto next = editor.load && !text.empty() ? vim::source(text.front()) : vim::Source::None;
+        if (next == vim::Source::FileIssues && (text == "[git" || text.starts_with("[git ")))
+            next = vim::Source::GitHunks;
         if (next != source) {
             reset_choices(next);
             if (source != vim::Source::None) {
@@ -529,8 +683,11 @@ struct Picker : enable_shared_from_this<Picker> {
             message(summary, loading ? "Reading " + name + "…" : choices.error);
             return true;
         }
-        auto matches = vim::filter_choices(choices, root, text.substr(1));
-        size_t count = min<size_t>(8, matches.size());
+        bool hunks = source == vim::Source::GitHunks;
+        auto matches = vim::filter_choices(choices, root, text.substr(hunks ? 4 : 1));
+        size_t count = hunks ? matches.size() : min<size_t>(8, matches.size());
+        if (hunks)
+            visible_hunks = matches;
         for (size_t i = 0; i < count; ++i) {
             auto &target = choices.items[matches[i]];
             auto path = fs::path(target.path).lexically_relative(root).string();
@@ -545,7 +702,9 @@ struct Picker : enable_shared_from_this<Picker> {
                 auto self = weak.lock();
                 if (!self || self->generation != stamp)
                     return;
-                if (!target.snapshot)
+                if (self->source == vim::Source::GitHunks)
+                    self->check_jump(target);
+                else if (!target.snapshot)
                     self->open({target.path, target.line, {}, target.column});
                 else if (self->editor.select && self->editor.select(target))
                     gtk_window_destroy(self->dialog);
@@ -562,6 +721,8 @@ struct Picker : enable_shared_from_this<Picker> {
             msg += " · " + to_string(choices.skipped) + " skipped";
         if (count)
             msg += " · ↑ ↓ select · Enter to open";
+        if (count && hunks)
+            msg += " · Ctrl+D diff";
         message(summary, msg);
         return true;
     }
@@ -736,6 +897,7 @@ struct Picker : enable_shared_from_this<Picker> {
                              bool(gtk_check_button_get_active(GTK_CHECK_BUTTON(regex))),
                              bool(gtk_check_button_get_active(GTK_CHECK_BUTTON(whole))),
                              gtk_editable_get_text(GTK_EDITABLE(glob))};
+            search->changes_only = changes_only;
             pending = describe(*search);
         }
         message(note, mode ? "Searching… · " + pending : "Reading project…");
@@ -806,8 +968,13 @@ GtkWindow *picker(GtkWindow *parent, const string &root, bool search, function<b
     state->root = root;
     state->jump = std::move(open);
     auto *panel = pad(column(), 14);
-    state->dialog = dialog(parent, search ? "Search project" : "Quick open", 590, 550, panel);
+    state->changes_only = search && initial.changes_only;
+    auto *title = !search ? "Quick open" : state->changes_only ? "Search changed files" : "Search project";
+    state->dialog = dialog(parent, title, 590, 550, panel);
     add(panel, label(root, "dim-label"));
+    if (state->changes_only)
+        add(panel, label("HEAD → working files   ·   Includes untracked files   ·   Searches whole files",
+                         "caption"));
     auto *controls = add(panel, row());
     state->filter = add(controls, expand(gtk_entry_new()));
     gtk_entry_set_placeholder_text(GTK_ENTRY(state->filter), search
@@ -815,8 +982,8 @@ GtkWindow *picker(GtkWindow *parent, const string &root, bool search, function<b
                                                                  : "Filter project files · :line · >command");
     if (!search && any_of(state->commands.begin(), state->commands.end(),
                           [](const Command &cmd) { return cmd.prefix == '$'; }))
-        gtk_widget_set_tooltip_text(state->filter,
-                                    "$query searches Git history. Use ./ for a literal filename.");
+        gtk_widget_set_tooltip_text(state->filter, "$ commits   ·   ] compare ref   ·   + search changes   · "
+                                                   "  [git hunks   ·   ./ literal filename");
     gtk_entry_set_max_length(GTK_ENTRY(state->filter), search ? 1024 : 256);
     connect(state->filter, "activate", [state] {
         if (state->mode)
@@ -847,7 +1014,7 @@ GtkWindow *picker(GtkWindow *parent, const string &root, bool search, function<b
                   "& Quickfix    [ This file    = Location list",
                   "% Buffers    ~ Windows    , Edits    ' Recent files",
                   "@ Document symbols    # Project symbols", "! Search text    ^ TODOs    $ Git history",
-                  "Use ./ for a literal filename."})
+                  "] Compare ref    + Search changes    [git File hunks", "Use ./ for a literal filename."})
                 add(guide, label(line));
             gtk_popover_set_child(popup, guide);
             gtk_menu_button_set_popover(GTK_MENU_BUTTON(help), GTK_WIDGET(popup));
@@ -865,6 +1032,15 @@ GtkWindow *picker(GtkWindow *parent, const string &root, bool search, function<b
     if (!search) {
         auto *keys = gtk_event_controller_key_new();
         gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
+        g_signal_connect(keys, "key-pressed",
+                         G_CALLBACK(+[](GtkEventControllerKey *, guint key, guint, GdkModifierType mods,
+                                        gpointer data) -> gboolean {
+                             if (gdk_keyval_to_lower(key) != GDK_KEY_d ||
+                                 (mods & gtk_accelerator_get_default_mod_mask()) != GDK_CONTROL_MASK)
+                                 return false;
+                             return static_cast<Picker *>(data)->show_diff();
+                         }),
+                         state.get());
         g_signal_connect_object(keys, "key-pressed", G_CALLBACK(navigate), state->list, G_CONNECT_DEFAULT);
         gtk_widget_add_controller(state->filter, keys);
     }

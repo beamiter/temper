@@ -52,6 +52,8 @@ Source source(char prefix) {
 }
 
 const char *source_name(Source kind) {
+    if (kind == Source::GitHunks)
+        return "Git hunks";
     for (auto &m : modes)
         if (m.kind == kind)
             return m.name;

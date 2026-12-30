@@ -3,6 +3,7 @@
 #include <cassert>
 #include <filesystem>
 #include <fstream>
+#include <git2.h>
 #include <sys/stat.h>
 #include <utility>
 
@@ -175,6 +176,51 @@ void controls(const string &root) {
     gtk_window_destroy(GTK_WINDOW(window));
     respond(rows);
     assert(selected.size() == 1 && !opened);
+
+    assert(git_libgit2_init() >= 0);
+    git_repository *repo = nullptr;
+    assert(!git_repository_init(&repo, root.c_str(), false));
+    git_repository_free(repo);
+    git_libgit2_shutdown();
+
+    // The short [ prefix can already have a Vim request in flight.
+    // An old quickfix reply must not replace the requested hunk list.
+    window = start();
+    entry = GTK_EDITABLE(find(window, GTK_TYPE_ENTRY));
+    type("[g");
+    assert(sources.back() == Source::FileIssues);
+    type("[git");
+    respond(rows);
+    assert(sources.back() == Source::GitHunks);
+    auto current = [&] { respond({{{root + "/例子.txt", "", 1, 1, 9, 1}}}); };
+    current();
+    wait("Git hunks · 1 of 1");
+    assert(find(window, GTK_TYPE_LABEL, "Ctrl+D diff"));
+    auto *refresh_hunks = find(window, GTK_TYPE_BUTTON, "Refresh");
+    ofstream(root + "/例子.txt") << "updated file\n";
+    enter();
+    wait("file or HEAD changed");
+    assert(!opened && selected.size() == 1);
+    click(refresh_hunks);
+    respond({{{root + "/alias", "", 1, 1, 9, 1}}});
+    wait("Open a saved file");
+    click(refresh_hunks);
+    current();
+    wait("+updated file");
+    int offset = 4;
+    gtk_editable_insert_text(entry, " unknown", -1, &offset);
+    wait("Git hunks · No matches");
+    gtk_editable_delete_text(entry, 4, -1);
+    wait("Git hunks · 1 of 1");
+    enter();
+    auto deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    while (!opened) {
+        assert(g_get_monotonic_time() < deadline);
+        g_main_context_iteration(nullptr, false);
+        g_usleep(1000);
+    }
+    assert(opened->path == root + "/例子.txt" && opened->line == 1 && opened->column == 1);
+    opened.reset();
 
     ofstream(root + "/&literal") << "exact match\n";
     window = start();

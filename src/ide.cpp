@@ -2,6 +2,7 @@
 #include "ide_build.hpp"
 #include "project_search.hpp"
 #include "ui.hpp"
+#include "vim_git_ui.hpp"
 #include "vim_view.hpp"
 #include <memory>
 
@@ -110,6 +111,28 @@ Commands catalog(const shared_ptr<Terminal> &term, GtkWindow *parent, vim::Posit
     if (auto *git = integration(term)) {
         add_command("Git changes", "simplegit status diff stage unstage",
                     [open = git->changes](auto) { open(); });
+        auto git_ready = [ready, hidden = git->is_private] { return ready() && !hidden(); };
+        string suffix = git->is_private() ? " · Hidden in private tabs" : "";
+        commands.push_back({"Compare Git ref" + suffix, "simplegit compare branch tag", git_ready,
+                            [weak = weak_ptr(term), parent, git_ready](const string &ref) {
+                                if (auto t = weak.lock(); t && git_ready()) {
+                                    auto *window = vim_git::compare_dialog(parent, t->cwd(), ref);
+                                    g_signal_connect_object(t->vte, "unmap", G_CALLBACK(gtk_window_destroy),
+                                                            window, G_CONNECT_SWAPPED);
+                                }
+                            },
+                            ']'});
+        commands.push_back({"Search changed files" + suffix, "simplegit grep changes", git_ready,
+                            [weak = weak_ptr(term), parent, git_ready](const string &query) {
+                                if (auto t = weak.lock(); t && git_ready()) {
+                                    gtk_widget_grab_focus(t->widget());
+                                    project_search::Options options;
+                                    options.changes_only = true;
+                                    options.query = query;
+                                    project(t, parent, true, std::move(options));
+                                }
+                            },
+                            '+'});
         commands.push_back(
             project_search::history_command(ready, [open = git->history, ready](const string &query) {
                 if (ready())
@@ -149,6 +172,12 @@ void project(shared_ptr<Terminal> term, GtkWindow *parent, bool text, project_se
             if (auto *project = integration(t);
                 source == vim::Source::Recent && project && project->is_private())
                 return done({{}, "Recent files are hidden in private tabs."});
+            if (source == vim::Source::GitHunks) {
+                auto *project = integration(t);
+                if (!project || project->is_private())
+                    return done({{}, "Git details are hidden in private tabs."});
+                source = vim::Source::Document;
+            }
             vim::list_choices(t->vte, origin.ticket, source, std::move(done));
         };
         picker.select = [weak = weak_ptr(term), origin](const vim::Target &target) {

@@ -13,6 +13,7 @@ struct Options {
     Case mode = Case::Smart;
     bool regex = false, whole = false;
     std::string glob;
+    bool changes_only = false;
 };
 struct Match {
     std::string path;
@@ -31,6 +32,10 @@ struct Results {
 // With no options Quick open indexes filenames only.
 Results scan(const std::string &root, const std::optional<Options> &search, GCancellable *cancel,
              gint64 timeout_us = 15 * G_USEC_PER_SEC);
+// Search a bounded, explicit list of repository-relative working files.
+// The caller selects Git candidates, including tracked dotfiles.
+Results scan_files(const std::string &root, const std::vector<std::string> &relative_paths,
+                   const Options &search, GCancellable *cancel, gint64 timeout_us = 15 * G_USEC_PER_SEC);
 struct QuickQuery {
     std::string filter;
     int line = 0, column = 0;

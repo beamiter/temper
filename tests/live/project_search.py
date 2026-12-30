@@ -254,10 +254,13 @@ def check(proc, home, work):
         hidden("^Quick open$")
         hidden("^Git history$")
         assert xdo("getwindowname", main).startswith("Private ")
-    quick("'start")
-    window("^Quick open$")
-    key("Escape")
-    hidden("^Quick open$")
+    for query in ("'start", "]HEAD", "+needle", "[git"):
+        quick(query)
+        window("^Quick open$")
+        hidden("^Compare Git ref$")
+        hidden("^Search changed files$")
+        key("Escape")
+        hidden("^Quick open$")
     privacy(False)
     quick(">Git history")
     window("^Git history$")
@@ -265,7 +268,7 @@ def check(proc, home, work):
     editor()
     key("l")
     expect("src/candidate.rs", 5, 3)
-    print("PASS private tabs blocked both Git history shortcuts and public access resumed", flush=True)
+    print("PASS private tabs blocked Git shortcuts and recent files, then public access resumed", flush=True)
     # Exercise both real tags addresses, a search, and the original Vim
     # list selection after hiding every result except the one we need.
     (work / "helpers.cpp").write_text("int size();\nint square(int x) { return x * x; }\n")

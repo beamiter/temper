@@ -17,7 +17,8 @@ enum class Source {
     Recent,
     FileIssues,
     Document,
-    Workspace
+    Workspace,
+    GitHunks
 };
 
 struct Target {

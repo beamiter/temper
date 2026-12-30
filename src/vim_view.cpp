@@ -428,7 +428,7 @@ void vim::list_choices(VteTerminal *vte, unsigned ticket, Source kind, function<
         if (result.status == "choices")
             reply(decode_choices(result.ticket, result.payload));
         else if (result.status == "modified")
-            reply({{}, "Save this file before finding symbols."});
+            reply({{}, "Save this file before inspecting its contents."});
         else if (result.status == "changed")
             reply({{}, "Vim position changed. Reopen Quick open."});
         else

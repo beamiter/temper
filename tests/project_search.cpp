@@ -81,6 +81,73 @@ void search_files(const string &root) {
     assert(r.items.size() == 6);
 }
 
+void selected_files(const string &root) {
+    // The Git candidate list replaces traversal and ignore rules. An already
+    // tracked file can still match a later .gitignore rule.
+    g_autoptr(GCancellable) cancel = g_cancellable_new();
+    const Options foo{"foo", Case::Smart, false, false, ""};
+    const vector<string> paths{"src/sub/b.rs", ".hidden", "src/a.rs", "src/a.rs"};
+    auto r = scan_files(root, paths, foo, cancel);
+    assert(r.error.empty() && !r.capped && !r.skipped && r.items.size() == 8);
+    assert(r.items.front().path == root + "/.hidden" && r.items.back().path == root + "/src/sub/b.rs");
+    auto compare = [&](Options options) {
+        auto direct = scan_files(root, {"src/a.rs"}, options, cancel);
+        options.glob = "src/a.rs";
+        auto all = scan(root, options, cancel);
+        assert(direct.error.empty() && !direct.items.empty() && direct.items.size() == all.items.size());
+        for (size_t i = 0; i < all.items.size(); ++i) {
+            auto &a = direct.items[i], &b = all.items[i];
+            assert(a.path == b.path && a.line == b.line && a.column == b.column && a.snippet == b.snippet);
+        }
+    };
+    compare({"foo", Case::Match, false, false, "src/**/a.rs"});
+    compare({"^foo", Case::Ignore, true, true, "*.rs"});
+    assert(scan_files(root, paths, {"foo", Case::Smart, false, false, "!src"}, cancel).items.size() == 1);
+    assert(scan_files(root, {}, foo, cancel).items.empty());
+    assert(scan_files(root, {"many"}, {"result", Case::Smart, false, false, ""}, cancel).capped);
+    assert(scan_files(root, {"long"}, {"x$", Case::Smart, true, false, ""}, cancel).skipped == 1);
+    assert(!scan_files(root, {}, {"(", Case::Smart, true, false, ""}, cancel).error.empty());
+    assert(!scan_files(root, {}, {"x", Case::Smart, false, false, "["}, cancel).error.empty());
+    assert(scan_files(root, paths, foo, cancel, 0).error == "Time limit reached");
+    g_cancellable_cancel(cancel);
+    assert(scan_files(root, paths, foo, cancel).error == "Cancelled");
+
+    fs::create_directories(root + "/.ci");
+    ofstream(root + "/.ci/测试") << "first\r\n猫foo\tbar\u202e.\r\n";
+    r = scan_files(root + "/", {".ci/测试"}, foo, nullptr);
+    assert(r.items.size() == 1 && r.items[0].line == 2 && r.items[0].column == 4 &&
+           r.items[0].snippet == "猫foo bar .");
+    ofstream(root + "/.ci/bad\u202e") << "foo";
+    ofstream(root + "/.ci/invalid") << "foo\xff";
+    ofstream(root + "/.ci/large") << "foo" << string(256 * 1024, 'a');
+    const vector<string> invalid{"",
+                                 ".",
+                                 "..",
+                                 root + "/.hidden",
+                                 "./.hidden",
+                                 "src/../.hidden",
+                                 "src//a.rs",
+                                 "src/a.rs/",
+                                 "src",
+                                 "missing",
+                                 "dir/a.rs",
+                                 "link",
+                                 "fifo",
+                                 "binary",
+                                 ".git/config",
+                                 ".ci/bad\u202e",
+                                 ".ci/invalid",
+                                 ".ci/large",
+                                 string(".hidden\0suffix", 14)};
+    r = scan_files(root, invalid, foo, nullptr);
+    assert(r.error.empty() && r.items.empty() && r.skipped == invalid.size());
+    assert(!scan_files(root + "/dir", {"a.rs"}, foo, nullptr).error.empty());
+    r = scan_files(root + "/src", {"../.hidden", "a.rs"}, foo, nullptr);
+    assert(r.error.empty() && r.skipped == 1 && r.items.size() == 6);
+    r = scan_files(root, vector<string>(12001, ".hidden"), foo, nullptr);
+    assert(r.capped && r.items.size() == 1);
+}
+
 void locations(const string &root) {
     ofstream(root + "/src/示例.rs") << "中文\n";
     ofstream(root + "/src/notes:12") << "literal";
@@ -308,6 +375,7 @@ int main() {
     assert(tmp);
     string root = fs::canonical(tmp).string();
     search_files(root);
+    selected_files(root);
     locations(root);
     if (gtk_init_check())
         controls(root);
