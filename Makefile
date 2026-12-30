@@ -1,0 +1,32 @@
+CXX ?= g++
+PREFIX ?= /usr/local
+PKGS = vte-2.91-gtk4 gtk4 tomlplusplus json-glib-1.0 yaml-0.1 libcurl
+CPPFLAGS += -Isrc $(shell pkg-config --cflags $(PKGS))
+CXXFLAGS ?= -O2 -g
+CXXFLAGS += -std=c++20 -Wall -Wextra -Wpedantic -MMD -MP
+LDLIBS += $(shell pkg-config --libs $(PKGS))
+OBJ := $(patsubst src/%.cpp,build/%.o,$(wildcard src/*.cpp))
+TESTS := $(patsubst tests/%.cpp,build/test-%,$(wildcard tests/*.cpp))
+
+all: build/temper
+build/temper: $(OBJ)
+	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
+build/%.o: src/%.cpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+build/test-%.o: tests/%.cpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+build/test-%: build/test-%.o $(filter-out build/main.o,$(OBJ))
+	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
+build:
+	mkdir -p $@
+check: all $(TESTS)
+	@set -e; for t in $(TESTS); do echo "Running $$t"; "$$t"; done
+install: all
+	install -Dm755 build/temper "$(DESTDIR)$(PREFIX)/bin/temper"
+	install -Dm644 data/io.github.beamiter.Temper.desktop "$(DESTDIR)$(PREFIX)/share/applications/io.github.beamiter.Temper.desktop"
+	install -Dm644 data/io.github.beamiter.Temper.svg "$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/io.github.beamiter.Temper.svg"
+clean:
+	$(RM) -r build
+-include $(wildcard build/*.d)
+.SECONDARY:
+.PHONY: all check install clean
