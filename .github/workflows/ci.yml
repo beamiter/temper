@@ -1,0 +1,46 @@
+name: Linux
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    timeout-minutes: 20
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      LANG: C.UTF-8
+      GTK_A11Y: none
+      GSK_RENDERER: cairo
+    steps:
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates git build-essential pkg-config \
+            libgtk-4-dev libvte-2.91-gtk4-dev libtomlplusplus-dev \
+            libjson-glib-dev libyaml-dev libcurl4-openssl-dev libgit2-dev libpcre2-dev \
+            xvfb xauth xdotool dbus-x11 fonts-dejavu-core fonts-noto-cjk adwaita-icon-theme
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build Temper
+        run: make -j2
+      - name: Run tests with a display
+        run: |
+          xvfb-run -a make -j2 check
+          make check-gui
+      - name: Check staged installation
+        run: |
+          stage=$(mktemp -d)
+          make install PREFIX=/usr DESTDIR="$stage"
+          "$stage/usr/bin/temper" --version
+          test -s "$stage/usr/share/applications/io.github.beamiter.Temper.desktop"
+          test -s "$stage/usr/share/icons/hicolor/scalable/apps/io.github.beamiter.Temper.svg"
+          test -s "$stage/usr/share/metainfo/io.github.beamiter.Temper.metainfo.xml"
+          test -s "$stage/usr/share/temper/workflows/find-large-files.yaml"
