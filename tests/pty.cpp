@@ -1,9 +1,11 @@
 #include "terminal.hpp"
 #include <chrono>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <thread>
+#include <unistd.h>
 
 using namespace temper;
 using namespace std::chrono_literals;
@@ -91,6 +93,27 @@ int main() {
     if (!until([&] { return !t->alive(); }))
         return 5;
     gtk_window_destroy(window);
+    // Replacing the directory between review and async terminal startup
+    // must not start the shell in the replacement or fallback directory.
+    auto pinned = std::filesystem::path(temp) / "task";
+    std::filesystem::create_directory(pinned);
+    int fd = open(pinned.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0)
+        return 10;
+    std::filesystem::rename(pinned, std::filesystem::path(temp) / "old");
+    std::filesystem::create_directory(pinned);
+    auto other = std::make_shared<Terminal>();
+    auto *second = GTK_WINDOW(gtk_window_new());
+    gtk_window_set_child(second, other->widget());
+    gtk_window_present(second);
+    int status = -1;
+    other->exited = [&](int code) { status = code; };
+    other->spawn(pinned.string(), {"/bin/sh", "-c", "touch unexpected"}, false, fd);
+    close(fd);
+    if (!until([&] { return status != -1; }) || !WIFEXITED(status) || WEXITSTATUS(status) != 125 ||
+        std::filesystem::exists(pinned / "unexpected"))
+        return 11;
+    gtk_window_destroy(second);
     std::filesystem::remove_all(temp);
     g_free(temp);
 }

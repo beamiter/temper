@@ -40,8 +40,11 @@ std::optional<QuickQuery> quick_query(const std::string &root, const Results &in
 struct Command {
     std::string title, aliases;
     std::function<bool()> available;
-    std::function<void()> run;
+    // Only a matching shortcut supplies an argument. >command is always a filter.
+    std::function<void(const std::string &)> run;
+    char prefix = 0;
 };
+Command history_command(std::function<bool()> available, std::function<void(const std::string &)> open);
 GtkWindow *picker(GtkWindow *parent, const std::string &root, bool search,
                   std::function<bool(const Match &)> open, std::vector<Command> commands = {},
                   std::function<void(const std::vector<Match> &)> publish = {});

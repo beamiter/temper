@@ -1,5 +1,6 @@
 #include "tasks.hpp"
-#include "task_plan.hpp"
+#include "file_access.hpp"
+#include "task_review.hpp"
 #include "ui.hpp"
 
 #include <algorithm>
@@ -21,6 +22,10 @@ struct Job : TaskDraft {
     Phase phase = Phase::Draft;
     TaskCheck validation = TaskCheck::NotRun;
     TaskObserver observer;
+    task_review::Workspace workspace;
+    string fingerprint;
+    bool changed = false;
+    GtkWidget *changes{}, *shell{}, *location{}, *mode{};
     GtkWidget *status{}, *review{}, *skip{}, *log{};
     size_t bytes = 0;
     ~Job() {
@@ -30,11 +35,26 @@ struct Job : TaskDraft {
                          phase == Phase::Checking))
             observer(Phase::Stopped, phase == Phase::Checking ? TaskCheck::Cancelled : validation);
     }
+    void show_mode() { gtk_label_set_text(GTK_LABEL(mode), isolated ? "Git worktree" : "Current directory"); }
+    void describe(const string &message) {
+        gtk_label_set_text(GTK_LABEL(status), message.c_str());
+        gtk_widget_set_tooltip_text(status, message.c_str());
+    }
     void set(Phase value, const string &message) {
         phase = value;
-        gtk_label_set_text(GTK_LABEL(status), message.c_str());
+        describe(message);
+        gtk_widget_remove_css_class(status, "good");
+        gtk_widget_remove_css_class(status, "bad");
+        if (value == Phase::Failed)
+            gtk_widget_add_css_class(status, "bad");
+        else if (value == Phase::Passed && validation != TaskCheck::Inconclusive)
+            gtk_widget_add_css_class(status, "good");
         visible(review, value == Phase::Draft);
         visible(skip, value == Phase::Draft || value == Phase::Ready);
+        bool finished = value == Phase::Passed || value == Phase::Failed || value == Phase::Stopped;
+        visible(changes, finished && !workspace.base.empty());
+        if (shell)
+            visible(shell, finished && workspace.tree && !workspace.base.empty());
         if (observer)
             observer(phase, validation);
     }
@@ -52,6 +72,9 @@ struct Queue {
     GtkWidget *list{}, *start{}, *stop{}, *message{};
     GtkWidget *policy{}, *load{}, *save{};
     string cwd;
+    OpenTaskShell open_shell;
+    // Stop and a subsequent Start must not allow an old worker to launch a command.
+    unsigned revision = 0;
     std::vector<std::unique_ptr<Job>> jobs;
     Job *current = nullptr;
     GPid child = 0;
@@ -61,6 +84,7 @@ struct Queue {
 
     void say(const string &s) { gtk_label_set_text(GTK_LABEL(message), s.c_str()); }
     void idle(const string &s) {
+        ++revision;
         current = nullptr;
         gtk_widget_set_sensitive(policy, true);
         gtk_widget_set_sensitive(load, true);
@@ -117,16 +141,97 @@ struct Queue {
         if (current->phase == Phase::Checking)
             current->validation = TaskCheck::Cancelled;
         current->set(Phase::Stopped, "Stopped");
+        if (current->workspace.tree)
+            current->append("\nStopped. Any worktree created during preparation is retained.\n");
         idle("Queue paused after stop");
     }
 
+    bool active(unsigned version) const {
+        // local::background only delivers to a live owner with children. A
+        // temporarily unmapped window can still have a running queue.
+        return current && revision == version;
+    }
+
+    void fail(const string &error) {
+        if (current->phase == Phase::Checking)
+            current->validation = TaskCheck::Inconclusive;
+        current->append("\n" + error + "\n");
+        current->set(Phase::Failed, "Launch failed");
+        idle("Queue paused · " + error);
+    }
+
+    void prepare() {
+        auto &job = *current;
+        job.set(Phase::Running, job.isolated ? "Preparing worktree…" : "Preparing…");
+        job.workspace.cwd = cwd;
+        if (auto &plan = job.workspace.tree) {
+            string details = plan->branch + "   ·   " + plan->cwd;
+            gtk_label_set_text(GTK_LABEL(job.location), details.c_str());
+            gtk_widget_set_tooltip_text(job.location, details.c_str());
+            visible(job.location, true);
+            job.append("\nBranch: " + plan->branch + "\nWorktree: " + plan->path + "\n");
+        } else if (job.isolated) {
+            return fail("Missing worktree approval. Review the task again.");
+        }
+        struct Prepared {
+            task_review::Workspace workspace;
+            string error;
+        };
+        local::background<Prepared>(
+            GTK_WIDGET(window),
+            [context = job.workspace]() mutable {
+                try {
+                    if (context.tree) {
+                        auto &tree = *context.tree;
+                        task_tree::create(tree);
+                        context.root = tree.path;
+                        context.base = tree.base;
+                        context.cwd = tree.cwd;
+                    } else {
+                        auto baseline = task_diff::baseline(context.cwd);
+                        context.root = baseline.root;
+                        context.base = baseline.base;
+                    }
+                    return Prepared{std::move(context), {}};
+                } catch (const std::exception &e) {
+                    return Prepared{{}, e.what()};
+                }
+            },
+            [this, version = ++revision](Prepared result) {
+                if (!active(version))
+                    return;
+                if (!result.error.empty())
+                    return fail(result.error);
+                current->workspace = std::move(result.workspace);
+                current->append("\nDirectory: " + current->workspace.cwd + "\n");
+                if (!current->workspace.base.empty())
+                    current->append("Base commit: " + current->workspace.base + "\n");
+                launch(false);
+            });
+    }
+
     void launch(bool checking) {
+        auto &workspace = current->workspace;
+        auto directory = workspace.cwd;
+        if (workspace.tree) {
+            try {
+                if (checking)
+                    task_tree::validate(*workspace.tree);
+                else
+                    task_tree::validate_start(*workspace.tree);
+                // The descriptor belongs to this reviewed worktree even if its
+                // path is renamed between validation and the child's chdir.
+                directory = "/proc/self/fd/" + to_string(task_tree::directory_fd(*workspace.tree));
+            } catch (const std::exception &e) {
+                return fail(e.what());
+            }
+        }
         const auto &command = checking ? current->check : current->command;
         current->append((checking ? "\nVerify $ " : "$ ") + command + "\n");
         const char *args[] = {"/bin/sh", "-c", command.c_str(), nullptr};
         GError *error = nullptr;
         auto success = g_spawn_async_with_pipes_and_fds(
-            cwd.c_str(), args, nullptr, GSpawnFlags(G_SPAWN_DO_NOT_REAP_CHILD | G_SPAWN_CLOEXEC_PIPES),
+            directory.c_str(), args, nullptr, GSpawnFlags(G_SPAWN_DO_NOT_REAP_CHILD | G_SPAWN_CLOEXEC_PIPES),
             [](gpointer) {
                 if (setpgid(0, 0) != 0 || dup2(STDOUT_FILENO, STDERR_FILENO) < 0)
                     _exit(125);
@@ -137,22 +242,52 @@ struct Queue {
                 reap(false);
             else
                 child = 0;
-            if (checking)
-                current->validation = TaskCheck::Inconclusive;
-            current->set(Phase::Failed, "Launch failed");
-            if (error)
-                current->append(error->message);
+            string detail = error ? error->message : "Could not open the command output";
             g_clear_error(&error);
-            return idle("Queue paused after launch failure");
+            return fail(detail);
         }
         current->bytes = 0;
         clipped = false;
-        if (checking)
-            current->validation = TaskCheck::Running;
-        current->set(checking ? Phase::Checking : Phase::Running, checking ? "Verifying" : "Running");
+        current->describe(checking ? "Verifying" : "Running");
         timer =
             g_timeout_add(40, [](gpointer p) -> gboolean { return static_cast<Queue *>(p)->poll(); }, this);
     }
+    void passed(const string &message) {
+        current->set(Phase::Passed, message);
+        current = nullptr;
+        run();
+    }
+
+    // Bind a successful check to both snapshots. A formatting step or an
+    // intervening edit must not make a different tree look verified.
+    void capture(bool after) {
+        current->describe("Comparing changes…");
+        local::background<task_diff::Snapshot>(
+            GTK_WIDGET(window), [context = current->workspace] { return task_review::inspect(context); },
+            [this, version = ++revision, after](task_diff::Snapshot result) {
+                if (!active(version))
+                    return;
+                string fingerprint = result.complete ? result.fingerprint : "";
+                if (!result.notice.empty())
+                    current->append("\nReview: " + result.notice + "\n");
+                if (!after) {
+                    current->fingerprint = std::move(fingerprint);
+                    return launch(true);
+                }
+                if (fingerprint.empty() || current->fingerprint.empty()) {
+                    current->validation = TaskCheck::Inconclusive;
+                    return passed("Check exited 0 · incomplete snapshot");
+                }
+                if (fingerprint != current->fingerprint) {
+                    current->changed = true;
+                    current->validation = TaskCheck::Inconclusive;
+                    return passed("Check exited 0 · changes differ");
+                }
+                current->validation = TaskCheck::Passed;
+                passed("Verified");
+            });
+    }
+
     bool poll() {
         drain();
         siginfo_t info{};
@@ -175,11 +310,17 @@ struct Queue {
             } else
                 idle("Paused after failure. Start to continue.");
         } else if (!verifying && !current->check.empty()) {
-            launch(true);
+            current->validation = TaskCheck::Running;
+            current->set(Phase::Checking, "Preparing check…");
+            if (current->workspace.base.empty())
+                launch(true);
+            else
+                capture(false);
+        } else if (verifying && !current->workspace.base.empty()) {
+            current->validation = TaskCheck::Running;
+            capture(true);
         } else {
-            current->set(Phase::Passed, verifying ? "Verified" : "Passed");
-            current = nullptr;
-            run();
+            passed(verifying ? "Check passed" : "Passed");
         }
         return false;
     }
@@ -198,52 +339,65 @@ struct Queue {
             gtk_widget_set_sensitive(start, false);
             gtk_widget_set_sensitive(stop, true);
             say("Running · " + current->name);
-            launch(false);
+            prepare();
             return;
         }
         idle("No pending tasks");
     }
 
     void review(Job *job) {
-        auto *body = pad(column(12), 18);
-        auto *d = dialog(window, "Review task", 580, 360, body);
-        auto *preview = gtk_text_view_new();
-        gtk_text_view_set_monospace(GTK_TEXT_VIEW(preview), true);
-        gtk_text_view_set_editable(GTK_TEXT_VIEW(preview), false);
-        gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(preview), GTK_WRAP_WORD_CHAR);
-        string text = "Task\n" + job->name + "\n\nDirectory\n" + cwd + "\n\nCommand\n" + job->command;
-        if (!job->check.empty())
-            text += "\n\nVerify on success\n" + job->check;
-        gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(preview)), text.c_str(), -1);
-        add(body, scroll(preview));
-        add(body, label("Runs locally with /bin/sh. An active queue continues in order.", "caption"));
-        auto *bar = add(body, row());
-        add(bar, button("Cancel", [d] { gtk_window_destroy(d); }));
-        add(bar, styled(button("Approve for queue",
-                               [job, d] {
-                                   if (job->phase == Phase::Draft)
-                                       job->set(Phase::Ready, "Approved");
-                                   gtk_window_destroy(d);
-                               }),
-                        "suggested-action"));
-        gtk_window_present(d);
+        task_review::approve(window, cwd, *job, [job](std::optional<task_tree::Plan> plan) {
+            if (job->phase != Phase::Draft)
+                return;
+            job->isolated = plan.has_value();
+            job->workspace.tree = std::move(plan);
+            job->show_mode();
+            job->set(Phase::Ready, "Approved");
+        });
     }
-    void draft(string name, string cmd, string verify) {
+
+    void terminal(Job *job) {
+        if (!open_shell || !job->workspace.tree || job->workspace.base.empty())
+            return;
+        try {
+            task_tree::validate(*job->workspace.tree);
+            gtk_window_set_modal(window, false);
+            open_shell(job->workspace.cwd, task_tree::directory_fd(*job->workspace.tree));
+        } catch (const std::exception &e) {
+            say(e.what());
+        }
+    }
+
+    void draft(TaskDraft task) {
         if (jobs.size() >= 48)
             return say("Task limit reached. Close the window to clear the queue.");
         auto *job = jobs.emplace_back(std::make_unique<Job>()).get();
-        job->name = std::move(name);
-        job->command = std::move(cmd);
-        job->check = std::move(verify);
-        auto *card = add(list, styled(column(6), "card"));
+        static_cast<TaskDraft &>(*job) = std::move(task);
+        auto *card = add(list, styled(column(8), "card"));
         auto *bar = add(card, row(6));
         add(bar, expand(label(to_string(jobs.size()) + "   " + job->name)));
+        job->mode = add(bar, label("", "caption"));
+        add(bar, gtk_separator_new(GTK_ORIENTATION_VERTICAL));
+        job->show_mode();
         job->status = add(bar, label("Draft", "caption"));
+        job->changes = add(bar, button("Changes", [this, job] {
+                               task_review::changes(window, job->name, job->workspace,
+                                                    {job->validation, job->fingerprint, job->changed});
+                           }));
+        visible(job->changes, false);
+        if (open_shell) {
+            job->shell = add(bar, button("Open terminal", [this, job] { terminal(job); }));
+            visible(job->shell, false);
+        }
         job->review = add(bar, button("Review", [this, job] { review(job); }));
         job->skip = add(bar, button("Skip", [job] {
                             if (job->phase == Phase::Draft || job->phase == Phase::Ready)
                                 job->set(Phase::Skipped, "Skipped");
                         }));
+        job->location = add(card, label("", "monospace"));
+        gtk_label_set_selectable(GTK_LABEL(job->location), true);
+        gtk_label_set_ellipsize(GTK_LABEL(job->location), PANGO_ELLIPSIZE_MIDDLE);
+        visible(job->location, false);
         auto *expander = add(card, gtk_expander_new("Commands and output"));
         job->log = gtk_text_view_new();
         gtk_text_view_set_editable(GTK_TEXT_VIEW(job->log), false);
@@ -268,7 +422,7 @@ struct Queue {
         jobs.clear();
         gtk_check_button_set_active(GTK_CHECK_BUTTON(policy), false);
         for (auto &item : plan)
-            draft(std::move(item.name), std::move(item.command), std::move(item.check));
+            draft(std::move(item));
         idle("Loaded as drafts. Review again before running.");
     }
 
@@ -287,7 +441,7 @@ struct Queue {
         auto *d = dialog(window, saving ? "Save task list" : "Load task list", 530, -1, body);
         add(body, label(cwd, "monospace"));
         auto *hint = add(
-            body, label(saving ? "This saves every task, including skipped ones. Commands and checks are "
+            body, label(saving ? "This saves every task and its worktree option. Commands and checks are "
                                  "stored as plain text. An existing list with the same name will be replaced."
                                : "Loading replaces the entire queue and its results. Tasks return to draft "
                                  "status and must be approved again."));
@@ -338,7 +492,7 @@ struct Queue {
         gtk_window_present(d);
     }
 };
-Queue *open_queue(GtkWindow *parent, string cwd) {
+Queue *open_queue(GtkWindow *parent, string cwd, OpenTaskShell open = {}) {
     auto *box = pad(column(10), 18);
     auto *window = dialog(parent, "Agent Workspace · Local tasks", 720, 620, box);
     auto *q = new Queue;
@@ -346,12 +500,17 @@ Queue *open_queue(GtkWindow *parent, string cwd) {
                            [](gpointer v) { delete static_cast<Queue *>(v); });
     q->cwd = std::move(cwd);
     q->window = window;
+    q->open_shell = std::move(open);
     auto *head = add(box, row());
     add(head, expand(label("Task queue", "title")));
+    add(head, button(
+                  "Worktrees", [q] { task_review::retained(q->window, q->cwd, q->open_shell); },
+                  "Find task branches and review changes from their starting commit"));
     q->save = add(head, button("Save list", [q] { q->list_dialog(true); }));
     q->load = add(head, button("Load list", [q] { q->list_dialog(false); }));
     add(box, label(q->cwd, "monospace"));
-    add(box, label("Closing stops the running task and discards unsaved drafts and results.", "caption"));
+    add(box, label("Closing stops tasks and discards results. Created worktrees and branches are kept.",
+                   "caption"));
     auto input = [box](const char *title, int count) {
         auto *entry = add(box, gtk_entry_new());
         gtk_entry_set_placeholder_text(GTK_ENTRY(entry), title);
@@ -361,10 +520,12 @@ Queue *open_queue(GtkWindow *parent, string cwd) {
     auto *name = input("Task name", 120);
     auto *cmd = input("Local shell command", 4096);
     auto *check = input("Verification command after success (optional)", 4096);
+    auto *separate = add(box, gtk_check_button_new_with_label("Use a separate Git worktree"));
+    gtk_widget_set_tooltip_text(separate, "Run in a new branch from HEAD and keep it for review.");
     q->policy =
         add(box, gtk_check_button_new_with_label("Continue with approved tasks if a command or check fails"));
     auto *bar = add(box, row());
-    add(bar, button("Add draft", [q, name, cmd, check] {
+    add(bar, button("Add draft", [q, name, cmd, check, separate] {
             auto get = [](GtkWidget *w) { return string(gtk_editable_get_text(GTK_EDITABLE(w))); };
             auto title = get(name), script = get(cmd), test = get(check);
             if (!valid_draft({title, script, test})) {
@@ -372,7 +533,7 @@ Queue *open_queue(GtkWindow *parent, string cwd) {
                 return;
             }
             auto size = q->jobs.size();
-            q->draft(title, script, test);
+            q->draft({title, script, test, bool(gtk_check_button_get_active(GTK_CHECK_BUTTON(separate)))});
             if (q->jobs.size() > size)
                 for (auto *w : {name, cmd, check})
                     gtk_editable_set_text(GTK_EDITABLE(w), "");
@@ -388,15 +549,15 @@ Queue *open_queue(GtkWindow *parent, string cwd) {
 }
 } // namespace
 
-void tasks(GtkWindow *parent, string cwd) {
-    open_queue(parent, std::move(cwd));
+void tasks(GtkWindow *parent, string cwd, OpenTaskShell open) {
+    open_queue(parent, std::move(cwd), std::move(open));
 }
 
 bool queue_task_draft(GtkWindow *parent, string cwd, TaskDraft draft, TaskObserver observer) {
     if (!valid_draft(draft) || !cwd.starts_with('/') || !g_file_test(cwd.c_str(), G_FILE_TEST_IS_DIR))
         return false;
     auto *queue = open_queue(parent, std::move(cwd));
-    queue->draft(std::move(draft.name), std::move(draft.command), std::move(draft.check));
+    queue->draft(std::move(draft));
     if (queue->jobs.empty())
         return false;
     queue->jobs.front()->observer = std::move(observer);

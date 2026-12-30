@@ -65,6 +65,7 @@ ai_max_tokens = 1024
 # undo_clear_blocks = "F10"
 
 # open_git_changes = "F6"
+# open_git_history = "Ctrl+Alt+H"
 # Vim 9 Normal mode, with the editor focused. Explicit global bindings take precedence.
 # vim_quick_open = "Ctrl+Shift+P"
 # vim_open_file = "Ctrl+Shift+O"

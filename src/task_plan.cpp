@@ -143,8 +143,14 @@ void save_task_plan(const string &cwd, const string &name, const TaskPlan &tasks
     if (lstat(path.c_str(), &st) == 0 ? !private_file(st) : errno != ENOENT)
         throw Error("Cannot replace this task file");
     toml::array items;
-    for (auto &t : tasks)
-        items.push_back(toml::table{{"name", t.name}, {"command", t.command}, {"check", t.check}});
+    for (auto &t : tasks) {
+        toml::table item{{"name", t.name}, {"command", t.command}, {"check", t.check}};
+        // Keep ordinary drafts readable by earlier versions. Only store the
+        // isolation request. The actual worktree must be planned and approved again.
+        if (t.isolated)
+            item.insert("isolated", true);
+        items.push_back(std::move(item));
+    }
     toml::table root{{"version", 1}, {"directory", cwd}, {"tasks", std::move(items)}};
     std::ostringstream out;
     out << root;
@@ -168,11 +174,13 @@ TaskPlan load_task_plan(const string &cwd, const string &name) try {
     TaskPlan plan;
     for (auto &item : *items) {
         auto *t = item.as_table();
-        if (!t || t->size() != 3 || !(*t)["name"].is_string() || !(*t)["command"].is_string() ||
-            !(*t)["check"].is_string())
+        auto *isolated = t ? t->get("isolated") : nullptr;
+        if (!t || t->size() != (isolated ? 4u : 3u) || !(*t)["name"].is_string() ||
+            !(*t)["command"].is_string() || !(*t)["check"].is_string() ||
+            (isolated && !isolated->is_boolean()))
             throw Error("Invalid task fields");
         TaskDraft d{(*t)["name"].as_string()->get(), (*t)["command"].as_string()->get(),
-                    (*t)["check"].as_string()->get()};
+                    (*t)["check"].as_string()->get(), isolated && isolated->as_boolean()->get()};
         if (!valid_draft(d))
             throw Error("Invalid task command or name");
         plan.push_back(std::move(d));

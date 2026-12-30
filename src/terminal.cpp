@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <glib-unix.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace temper {
@@ -81,7 +82,40 @@ Terminal::~Terminal() {
     g_object_unref(vte);
 }
 
-void Terminal::spawn(string cwd, vector<string> argv, bool integrate) {
+// VTE resolves its working directory asynchronously and can fall back to
+// HOME. For a reviewed worktree, require its exact inode before exec. Keep a
+// duplicate alive in the parent until the spawn operation releases the data.
+namespace {
+struct ExpectedDirectory {
+    int fd;
+    struct stat identity{};
+    ~ExpectedDirectory() {
+        if (fd >= 0)
+            close(fd);
+    }
+    static void check(gpointer data) {
+        const auto &expected = static_cast<ExpectedDirectory *>(data)->identity;
+        struct stat here{};
+        if (stat(".", &here) || here.st_dev != expected.st_dev || here.st_ino != expected.st_ino)
+            _exit(125);
+    }
+    static void release(gpointer data) { delete static_cast<ExpectedDirectory *>(data); }
+};
+} // namespace
+
+void Terminal::spawn(string cwd, vector<string> argv, bool integrate, int directory_fd) {
+    ExpectedDirectory *expected = nullptr;
+    if (directory_fd >= 0) {
+        expected = new ExpectedDirectory{fcntl(directory_fd, F_DUPFD_CLOEXEC, 3)};
+        if (expected->fd < 0 || fstat(expected->fd, &expected->identity) ||
+            !S_ISDIR(expected->identity.st_mode)) {
+            delete expected;
+            vte_terminal_feed(vte, "Task directory unavailable.\r\n", -1);
+            return;
+        }
+    }
+    auto setup = expected ? ExpectedDirectory::check : nullptr;
+    auto release = expected ? ExpectedDirectory::release : nullptr;
     cwd_ = std::move(cwd);
     explicit_command_ = argv.size() > 1 || !integrate;
     vector<int> fds, mapped;
@@ -130,7 +164,7 @@ void Terminal::spawn(string cwd, vector<string> argv, bool integrate) {
     if (auto *pty = media_pty(vte)) {
         vte_pty_spawn_with_fds_async(
             pty, cwd_.c_str(), args.data(), env.data(), fds.data(), int(fds.size()), mapped.data(),
-            int(mapped.size()), G_SPAWN_SEARCH_PATH, nullptr, nullptr, nullptr, 10000, cancel_,
+            int(mapped.size()), G_SPAWN_SEARCH_PATH, setup, expected, release, 10000, cancel_,
             [](GObject *source, GAsyncResult *result, gpointer data) {
                 unique_ptr<Weak> weak(static_cast<Weak *>(data));
                 auto t = weak->lock();
@@ -156,7 +190,7 @@ void Terminal::spawn(string cwd, vector<string> argv, bool integrate) {
     }
     vte_terminal_spawn_with_fds_async(
         vte, VTE_PTY_DEFAULT, cwd_.c_str(), args.data(), env.data(), fds.data(), int(fds.size()),
-        mapped.data(), int(mapped.size()), G_SPAWN_SEARCH_PATH, nullptr, nullptr, nullptr, 10000, cancel_,
+        mapped.data(), int(mapped.size()), G_SPAWN_SEARCH_PATH, setup, expected, release, 10000, cancel_,
         [](VteTerminal *v, GPid pid, GError *error, void *data) {
             unique_ptr<Weak> weak(static_cast<Weak *>(data));
             auto t = weak->lock();

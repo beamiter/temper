@@ -14,7 +14,7 @@ int main() {
     assert(root);
     g_setenv("XDG_STATE_HOME", root, true);
     const std::string cwd = "/local/project";
-    const TaskPlan plan{{"Build", "printf 'hello'", "true"}, {"发布", "echo test", ""}};
+    const TaskPlan plan{{"Build", "printf 'hello'", "true"}, {"发布", "echo test", "", true}};
     auto rejects = [](auto test) {
         try {
             test();
@@ -49,6 +49,19 @@ int main() {
     bad("this is not toml");
     std::string header = "version=1\ndirectory='/local/project'\n";
     std::string item = "[[tasks]]\nname='demo'\ncommand='true'\ncheck=''\n";
+    TaskPlan legacy{{"demo", "true", ""}};
+    std::ofstream(file) << header << item;
+    assert(load_task_plan(cwd, "Build jobs") == legacy && !legacy.front().isolated);
+    std::ofstream(file) << header << item << "isolated=false\n";
+    assert(load_task_plan(cwd, "Build jobs") == legacy);
+    std::ofstream(file) << header << item << "isolated=true\n";
+    legacy.front().isolated = true;
+    assert(load_task_plan(cwd, "Build jobs") == legacy);
+    for (auto *value : {"'true'", "1", "0", "[]", "{}"})
+        bad(header + item + "isolated=" + value + "\n");
+    for (auto *extra : {"approved=true", "base_commit='abc'", "branch='feature'", "worktree='/tmp'",
+                        "phase='verified'", "result='passed'"})
+        bad(header + item + "isolated=true\n" + extra + "\n");
     bad(header + item + "approved=true\n");
     bad(header + "continue_on_failure=true\n" + item);
     bad(header + item + "[[tasks]]\nname='incomplete'\n");

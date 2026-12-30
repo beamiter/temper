@@ -16,7 +16,7 @@ class Terminal : public std::enable_shared_from_this<Terminal> {
     Terminal &operator=(const Terminal &) = delete;
     VteTerminal *const vte;
     GtkWidget *widget() const { return GTK_WIDGET(vte); }
-    void spawn(std::string cwd, std::vector<std::string> argv, bool integrate);
+    void spawn(std::string cwd, std::vector<std::string> argv, bool integrate, int directory_fd = -1);
     void apply(const Config &);
     bool busy() const;
     unsigned last_sequence() const { return sequence_; }

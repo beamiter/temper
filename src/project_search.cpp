@@ -325,6 +325,10 @@ optional<QuickQuery> quick_query(const string &root, const Results &index, strin
     return QuickQuery{name, pos->line, pos->column, exact};
 }
 
+Command history_command(function<bool()> available, function<void(const string &)> open) {
+    return {"Git history", "simplegit log blame commits", std::move(available), std::move(open), '$'};
+}
+
 namespace {
 using namespace ui;
 
@@ -369,6 +373,7 @@ struct Picker : enable_shared_from_this<Picker> {
     Results files;
     function<void(const vector<Match> &)> publish;
     vector<Command> commands;
+    bool showing_commands = false;
     size_t generation = 0;
     shared_ptr<GCancellable> cancel;
     ~Picker() {
@@ -417,7 +422,7 @@ struct Picker : enable_shared_from_this<Picker> {
         gtk_window_destroy(dialog);
     }
 
-    void execute(size_t index) {
+    void execute(size_t index, const string &argument) {
         const auto &cmd = commands.at(index);
         if (!cmd.available()) {
             message(summary, "Return to Vim Normal mode and reopen Quick open.");
@@ -425,25 +430,44 @@ struct Picker : enable_shared_from_this<Picker> {
         }
         auto run = cmd.run;
         gtk_window_destroy(dialog);
-        run();
+        run(argument);
     }
 
-    void catalog(string query) {
-        query = local::fold(query);
+    void command(size_t index, const string &argument = {}) {
+        const auto &cmd = commands[index];
+        auto title = cmd.title;
+        if (!argument.empty())
+            title += " · “" + argument + "”";
+        auto *entry = option(title, [weak = weak_from_this(), index, argument, stamp = generation] {
+            if (auto self = weak.lock(); self && self->generation == stamp)
+                self->execute(index, argument);
+        });
+        gtk_widget_set_sensitive(entry, cmd.available());
+    }
+
+    bool catalog(const string &text) {
+        if (text.empty())
+            return false;
+        if (text.front() != '>') {
+            for (size_t i = 0; i < commands.size(); ++i)
+                if (text.front() == commands[i].prefix) {
+                    command(i, text.substr(1));
+                    message(summary, "Enter to open · Use ./ for a literal filename");
+                    return true;
+                }
+            return false;
+        }
+        auto query = local::fold(text.substr(1));
         auto start = query.find_first_not_of(' ');
         query = start == string::npos ? "" : query.substr(start);
         for (size_t i = 0; i < commands.size(); ++i) {
             const auto &cmd = commands[i];
-            if (local::fold(cmd.title + " " + cmd.aliases).find(query) == string::npos)
-                continue;
-            auto *entry = option(cmd.title, [weak = weak_from_this(), i, stamp = generation] {
-                if (auto self = weak.lock(); self && self->generation == stamp)
-                    self->execute(i);
-            });
-            gtk_widget_set_sensitive(entry, cmd.available());
+            if (local::fold(cmd.title + " " + cmd.aliases).find(query) != string::npos)
+                command(i);
         }
         message(summary, gtk_widget_get_first_child(list) ? "Vim commands · ↑ ↓ select · Enter to run"
                                                           : "No matching commands");
+        return true;
     }
 
     GtkWidget *option(const string &title, Action activate) {
@@ -469,9 +493,9 @@ struct Picker : enable_shared_from_this<Picker> {
                 gtk_list_box_remove(GTK_LIST_BOX(list), row);
             auto *view = GTK_SCROLLED_WINDOW(gtk_widget_get_ancestor(list, GTK_TYPE_SCROLLED_WINDOW));
             gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(view), 0);
-            string text = gtk_editable_get_text(GTK_EDITABLE(filter));
-            if (text.starts_with('>'))
-                return catalog(text.substr(1));
+            showing_commands = catalog(gtk_editable_get_text(GTK_EDITABLE(filter)));
+            if (showing_commands)
+                return;
         }
         auto item = [this](const string &title, const Match &file) {
             option(title, [weak = weak_from_this(), file, ticket = generation] {
@@ -582,8 +606,7 @@ struct Picker : enable_shared_from_this<Picker> {
                 self->displayed = self->pending;
                 message(self->note, "");
                 // A completed filename scan must not reset the user's command selection.
-                if (self->mode ||
-                    !string_view(gtk_editable_get_text(GTK_EDITABLE(self->filter))).starts_with('>'))
+                if (!self->showing_commands)
                     self->render();
             });
     }
@@ -632,6 +655,10 @@ GtkWindow *picker(GtkWindow *parent, const string &root, bool search, function<b
     gtk_entry_set_placeholder_text(GTK_ENTRY(state->filter), search
                                                                  ? "Search text, then Enter"
                                                                  : "Filter project files · :line · >command");
+    if (!search && any_of(state->commands.begin(), state->commands.end(),
+                          [](const Command &cmd) { return cmd.prefix == '$'; }))
+        gtk_widget_set_tooltip_text(state->filter,
+                                    "$query searches Git history. Use ./ for a literal filename.");
     gtk_entry_set_max_length(GTK_ENTRY(state->filter), 256);
     connect(state->filter, "activate", [state] {
         if (state->mode)

@@ -2,6 +2,7 @@
 """Exercise Quick open and project search in a real Vim 9.1 session.
 
 xvfb-run -a -s '-screen 0 1420x850x24' python3 tests/live/project_search.py build/temper
+With python3-tk, also inspect Git history's filter and selected patch on this private display.
 """
 import os
 from pathlib import Path
@@ -16,6 +17,9 @@ SPECIAL = "odd file #%'[x]|v.rs"
 VIMRC = r"""
 set nocompatible noswapfile viminfo= noshowmode hidden
 func! Trace(timer)
+    if mode() ==# 'n' && filereadable($HOME . '/await-normal')
+        call delete($HOME . '/await-normal')
+    endif
     let pos = [expand('%:p'), string(line('.')), string(col('.')), string(&modified)]
     if pos !=# get(g:, 'last_position', [])
         call writefile(pos, $HOME . '/next')
@@ -28,7 +32,8 @@ func! Trace(timer)
         for hit in hits
             call add(rows, fnamemodify(bufname(hit.bufnr), ':p') . ':' . hit.lnum . ':' . hit.col)
         endfor
-        call writefile(rows, $HOME . '/matches')
+        call writefile(rows, $HOME . '/next')
+        call rename($HOME . '/next', $HOME . '/matches')
         let g:recorded_hits = 1
     endif
 endfunc
@@ -45,7 +50,38 @@ ai_enabled = false
 sidebar_visible = false
 theme = "tokyo-night"
 font = "Monospace 12"
+[keybindings]
+toggle_tab_privacy = "F4"
 """
+
+
+def check_history_text(history, key, click):
+    try:
+        import tkinter as tk
+    except ImportError:
+        print("SKIP reading Git history text (requires python3-tk)", flush=True)
+        return
+    reader = tk.Tk()
+    reader.withdraw()
+
+    def selection():
+        reader.clipboard_clear()
+        reader.clipboard_append("not copied")
+        reader.update()
+        key("ctrl+c")
+        reader.update()  # Process the X11 clipboard ownership change before reading.
+        return reader.clipboard_get(type="UTF8_STRING")
+
+    try:
+        key("ctrl+f")
+        assert selection() == "fix", "The Quick open query did not reach Git history"
+        click(history, 680, 380)  # Read-only patch viewer.
+        key("ctrl+a")
+        patch = selection()
+        assert "b/start.txt" in patch and "+first line" in patch, "Expected the older matching commit"
+        print("PASS prefilled Git query and patch of the matching non-HEAD commit", flush=True)
+    finally:
+        reader.destroy()
 
 
 def check(proc, home, work):
@@ -61,6 +97,11 @@ def check(proc, home, work):
                   "--name", title).splitlines()[0]
         focus(win)
         return win
+
+    def hidden(title):
+        result = sp.run(["xdotool", "search", "--onlyvisible", "--all", "--pid", str(proc.pid),
+                         "--name", title], stdout=sp.PIPE, timeout=5)
+        assert proc.poll() is None and result.returncode == 1 and not result.stdout, f"Still open: {title}"
 
     def key(*chords):
         for chord in chords:
@@ -90,13 +131,34 @@ def check(proc, home, work):
             time.sleep(.05)
         raise AssertionError(f"Expected {expected!r}, got {actual!r}, exit={proc.poll()}")
 
-    def quick(query, *moves):
+    def editor():
+        # A matching position can be left over from before a modal was shown.
+        # Wait for a fresh Normal-mode tick after returning X focus to Vim.
         focus(main)
+        pending = home / "await-normal"
+        pending.touch()
+        deadline = time.monotonic() + 5
+        while pending.exists() and proc.poll() is None and time.monotonic() < deadline:
+            time.sleep(.05)
+        assert not pending.exists() and xdo("getwindowfocus") == main, "Vim did not regain focus"
+
+    def quick(query, *moves):
+        editor()
         key("ctrl+shift+p")
         window("^Quick open$")
         text(query)
         key(*moves, "Return")
         time.sleep(.65)  # Let GTK unmap the modal before refocusing the parent.
+
+    def privacy(enabled):
+        editor()
+        key("F4")
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            if xdo("getwindowname", main).startswith("Private ") == enabled:
+                return
+            time.sleep(.05)
+        raise AssertionError(f"Failed to set tab privacy to {enabled}")
 
     main = window("Temper")
     xdo("windowsize", "--sync", main, 1390, 835)
@@ -115,6 +177,7 @@ def check(proc, home, work):
     expect("pick-2.txt", 1, 2)
     print("PASS Page Down, Up and Enter opened the third matching file", flush=True)
 
+    editor()
     key("ctrl+shift+f")
     dialog = window("^Search project$")
     text("(needle|test)(34|42)")
@@ -134,7 +197,8 @@ def check(proc, home, work):
         time.sleep(.05)
     target = work / "src/candidate.rs"
     assert matches.exists(), "Vim did not receive a quickfix list"
-    assert matches.read_text().splitlines() == [f"{target}:4:5", f"{target}:5:3"]
+    actual = matches.read_text().splitlines()
+    assert actual == [f"{target}:4:5", f"{target}:5:3"], f"Unexpected quickfix list: {actual}"
     time.sleep(.35)
     click(dialog, 148, 156)  # Select the second result and its quickfix index.
     time.sleep(.65)
@@ -169,6 +233,32 @@ def check(proc, home, work):
         focus(main)
         expect("src/candidate.rs", 5, 3)
         print(f"PASS {query} opened {title} and preserved the Vim location", flush=True)
+
+    quick("$fix")
+    history = window("^Git history$")
+    check_history_text(history, key, click)
+    key("Escape")
+    hidden("^Git history$")
+    editor()
+    expect("src/candidate.rs", 5, 3)
+    key("h")  # Confirm the real editor receives input again.
+    expect("src/candidate.rs", 5, 2)
+    print("PASS $fix opened Git history and Escape returned to the unmodified Vim buffer", flush=True)
+
+    privacy(True)
+    for query in ("$fix", ">Git history"):
+        quick(query)
+        hidden("^Quick open$")
+        hidden("^Git history$")
+        assert xdo("getwindowname", main).startswith("Private ")
+    privacy(False)
+    quick(">Git history")
+    window("^Git history$")
+    key("Escape")
+    editor()
+    key("l")
+    expect("src/candidate.rs", 5, 3)
+    print("PASS private tabs blocked both Git history shortcuts and public access resumed", flush=True)
     text(":qa!")
     key("Return")
     assert proc.wait(timeout=8) == 0
@@ -179,6 +269,8 @@ def run(binary, home):
     (work / "src").mkdir(parents=True)
     (home / "runtime").mkdir(mode=0o700)
     (home / "config/temper").mkdir(parents=True)
+    (home / "config/gtk-4.0").mkdir()
+    (home / "config/gtk-4.0/settings.ini").write_text("[Settings]\ngtk-enable-animations=false\n")
     (home / "config/temper/config.toml").write_text(CONFIG)
     (home / ".vimrc").write_text(VIMRC)
     (work / "Makefile").write_text("all:\n\t@echo ran >> build-marker\n")
@@ -197,7 +289,16 @@ def run(binary, home):
                XDG_CONFIG_HOME=str(home / "config"), XDG_CACHE_HOME=str(home / "cache"),
                XDG_DATA_HOME=str(home / "data"), XDG_STATE_HOME=str(home / "state"),
                GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0")
-    sp.run(["git", "init", "-q", "-b", "main"], env=env, cwd=work, check=True, timeout=10)
+
+    def git(*args):
+        sp.run(["git", "-c", "user.name=Tester", "-c", "user.email=test@example.invalid", *args],
+               env=env, cwd=work, check=True, timeout=10)
+
+    git("init", "-q", "-b", "main")
+    git("add", "--", "start.txt")
+    git("commit", "-qm", "Fix the first line")
+    git("add", "--", "src/candidate.rs")
+    git("commit", "-qm", "Add search examples")
     proc = sp.Popen([binary, "--no-restore", "--ide", work / "start.txt"], cwd=work, env=env)
     try:
         check(proc, home, work)

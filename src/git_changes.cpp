@@ -1,6 +1,8 @@
 #include "git_changes.hpp"
+#include "diff_view.hpp"
 #include "file_access.hpp"
 #include "git_edit.hpp"
+#include "git_history.hpp"
 #include "ui.hpp"
 
 #include <algorithm>
@@ -333,40 +335,6 @@ const char *area_name(Area area) {
 void caption(GtkWidget *w, const string &text) {
     gtk_label_set_text(GTK_LABEL(w), text.c_str());
     gtk_widget_set_tooltip_text(w, text.empty() ? nullptr : text.c_str());
-}
-
-GtkTextView *diff_view(GtkWidget *box) {
-    auto *view = GTK_TEXT_VIEW(gtk_text_view_new());
-    gtk_text_view_set_editable(view, false);
-    gtk_text_view_set_cursor_visible(view, false);
-    gtk_text_view_set_monospace(view, true);
-    gtk_text_view_set_left_margin(view, 10);
-    gtk_text_view_set_top_margin(view, 8);
-    gtk_text_view_set_bottom_margin(view, 8);
-    auto *buffer = gtk_text_view_get_buffer(view);
-    gtk_text_buffer_create_tag(buffer, "add", "foreground", "#90d9ad", nullptr);
-    gtk_text_buffer_create_tag(buffer, "remove", "foreground", "#ff978c", nullptr);
-    gtk_text_buffer_create_tag(buffer, "hunk", "foreground", "#8cc4ff", "weight", PANGO_WEIGHT_BOLD, nullptr);
-    gtk_text_buffer_create_tag(buffer, "current", "paragraph-background", "#274461", nullptr);
-    auto *scroller = add(box, scroll(GTK_WIDGET(view)));
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
-    return view;
-}
-
-void display_diff(GtkTextBuffer *buffer, const string &text) {
-    gtk_text_buffer_set_text(buffer, text.data(), text.size());
-    // Apply tags in runs, so a large addition stays a single GTK range.
-    GtkTextIter line;
-    gtk_text_buffer_get_start_iter(buffer, &line);
-    while (!gtk_text_iter_is_end(&line)) {
-        auto first = gtk_text_iter_get_char(&line);
-        auto begin = line;
-        while (gtk_text_iter_forward_line(&line) && gtk_text_iter_get_char(&line) == first) {
-        }
-        const char *tag = first == '+' ? "add" : first == '-' ? "remove" : first == '@' ? "hunk" : nullptr;
-        if (tag)
-            gtk_text_buffer_apply_tag_by_name(buffer, tag, &begin, &line);
-    }
 }
 
 string changes_count(size_t added, size_t removed) {
@@ -703,6 +671,16 @@ void git_changes(GtkWindow *parent, const string &cwd) {
     auto *header = add(panel, row(12));
     add(header, label("Git", "caption"));
     state->repo = add(header, expand(label("")));
+    add(header, button(
+                    "History…",
+                    [state] {
+                        if (state->writing)
+                            return;
+                        const auto &file = state->selected;
+                        git_history::show(state->window, state->cwd, {},
+                                          file && file->area != Area::untracked ? file->path : "");
+                    },
+                    "Search commits or trace lines in the selected tracked file"));
     state->refresh = add(header, button("Refresh", [state] { state->reload(); }, "Refresh Git status (F5)"));
     auto *split = GTK_PANED(add(panel, expand(gtk_paned_new(GTK_ORIENTATION_HORIZONTAL), true)));
     auto *left = pad(column(), 4);

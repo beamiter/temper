@@ -4,6 +4,7 @@
 #include "diagnostics.hpp"
 #include "eva_ui.hpp"
 #include "git_changes.hpp"
+#include "git_history.hpp"
 #include "gitbar.hpp"
 #include "ide.hpp"
 #include "key_aliases.hpp"
@@ -361,9 +362,14 @@ void Window::setup_commands() {
                 });
             });
         }
-        bind("toggle_tasks_panel", "Agent Workspace · 本地任务队列", "Ctrl+Alt+Shift+G", [this] {
+        bind("toggle_tasks_panel", "Agent Workspace · 本地任务队列", "Ctrl+Alt+Shift+G", [this, local_shell] {
             if (!active()->external && !current->privacy)
-                tasks(win, cwd());
+                tasks(win, cwd(), [this, local_shell](const string &dir, int fd) {
+                    if (local_shell())
+                        new_tab("shell", dir, {}, fd);
+                    else
+                        notify("Choose a non-private local shell");
+                });
             else
                 notify("Choose a non-private local pane");
         });
@@ -391,12 +397,18 @@ void Window::setup_commands() {
                           return !launch.safe && !closing && has(active()) ? active() : nullptr;
                       }));
         });
-        bind("open_git_changes", "Git changes · 查看 Git 差异", "", [this] {
+        auto git_panel = [this](bool history) {
             auto *p = active();
             if (!has(p) || current->privacy || (p->external && !p->vim_ide))
                 return notify("Choose a non-private local shell or Vim editor");
-            git_changes(win, cwd());
-        });
+            if (history)
+                git_history::show(win, cwd());
+            else
+                git_changes(win, cwd());
+        };
+        bind("open_git_changes", "Git changes · 查看 Git 差异", "", [git_panel] { git_panel(false); });
+        bind("open_git_history", "Git history and blame · Git 历史与逐行溯源", "",
+             [git_panel] { git_panel(true); });
         bind("open_vim9_ide", "Open Vim · 编辑器", "Ctrl+Alt+I",
              [this] { new_tab("shell", cwd(), {"vim"}); });
         bind("open_agent", "Shell Agent · 审阅终端命令", "Ctrl+Alt+G", [this] { ai({}, true); });

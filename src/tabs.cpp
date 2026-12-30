@@ -1,5 +1,6 @@
 #include "files.hpp"
 #include "git_changes.hpp"
+#include "git_history.hpp"
 #include "ide.hpp"
 #include "links.hpp"
 #include "media.hpp"
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <filesystem>
 #include <limits>
+#include <optional>
 
 namespace temper {
 using namespace ui;
@@ -48,17 +50,17 @@ Tab *Window::make_tab() {
     gtk_stack_add_child(GTK_STACK(stack), tab->page);
     return tab;
 }
-void Window::new_tab(string mode, string directory, Strings args) {
+void Window::new_tab(string mode, string directory, Strings args, int directory_fd) {
     if (directory.empty())
         directory = cwd();
     if (mode.empty())
         mode = launch.mode.empty() ? cfg.terminal_mode : launch.mode;
     auto *tab = make_tab();
-    auto *p = make_pane(tab, mode, directory, std::move(args));
+    auto *p = make_pane(tab, mode, directory, std::move(args), directory_fd);
     add(tab->page, p->root);
     focus(p);
 }
-Pane *Window::make_pane(Tab *tab, string mode, string dir, Strings args) {
+Pane *Window::make_pane(Tab *tab, string mode, string dir, Strings args, int directory_fd) {
     auto *p = tab->panes.emplace_back(make_unique<Pane>()).get();
     p->tab = tab;
     if (!tab->current)
@@ -108,14 +110,19 @@ Pane *Window::make_pane(Tab *tab, string mode, string dir, Strings args) {
     p->term = make_shared<Terminal>();
     p->vim_ide = !launch.safe && !args.empty() && args.front() == "vim";
     if (p->vim_ide) {
-        auto *toolbar = ide_toolbar(p->term, win, [this, p, weak = weak_ptr(p->term)] {
+        auto git = [this, p, weak = weak_ptr(p->term)](const optional<string> &query) {
             auto owner = weak.lock();
-            if (!owner || !has(p) || p->term != owner)
+            if (!owner || closing || !has(p) || p->term != owner)
                 return;
             if (p->tab->privacy)
-                return notify("Git changes are hidden in private tabs");
-            git_changes(win, owner->cwd());
-        });
+                return notify("Git details are hidden in private tabs");
+            if (query)
+                git_history::show(win, owner->cwd(), *query);
+            else
+                git_changes(win, owner->cwd());
+        };
+        auto *toolbar =
+            ide_toolbar(p->term, win, [git] { git(nullopt); }, [git](const string &query) { git(query); });
         gtk_box_insert_child_after(GTK_BOX(p->root), toolbar, p->nav);
     }
     auto *v = expand(p->term->widget(), true);
@@ -218,7 +225,7 @@ Pane *Window::make_pane(Tab *tab, string mode, string dir, Strings args) {
             [](gpointer data, GClosure *) { delete static_cast<Action *>(data); }, G_CONNECT_DEFAULT);
     if (args.empty())
         args = {cfg.shell};
-    p->term->spawn(dir, args, !p->external && !launch.safe);
+    p->term->spawn(dir, args, !p->external && !launch.safe, directory_fd);
     layout(p);
     return p;
 }

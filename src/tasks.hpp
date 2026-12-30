@@ -5,7 +5,9 @@
 #include <string>
 
 namespace temper {
-void tasks(GtkWindow *parent, std::string cwd);
+// The directory descriptor is borrowed for the duration of the callback.
+using OpenTaskShell = std::function<void(const std::string &, int)>;
+void tasks(GtkWindow *parent, std::string cwd, OpenTaskShell open = {});
 enum class TaskPhase { Draft, Ready, Running, Checking, Passed, Failed, Skipped, Stopped };
 enum class TaskCheck { NotRun, Running, Passed, Failed, Cancelled, Inconclusive };
 using TaskObserver = std::function<void(TaskPhase, TaskCheck)>;

@@ -5,6 +5,7 @@
 namespace temper {
 struct TaskDraft {
     std::string name, command, check;
+    bool isolated = false;
     bool operator==(const TaskDraft &) const = default;
 };
 using TaskPlan = std::vector<TaskDraft>;

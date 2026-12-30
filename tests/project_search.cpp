@@ -86,6 +86,7 @@ void locations(const string &root) {
     ofstream(root + "/src/notes:12") << "literal";
     ofstream(root + "/:12") << "literal";
     ofstream(root + "/>readme") << "literal";
+    ofstream(root + "/$fix") << "literal";
     auto index = scan(root, nullopt, nullptr);
     auto q = quick_query(root, {}, ":8");
     assert(q && q->current() && q->line == 8 && q->column == 1);
@@ -99,7 +100,7 @@ void locations(const string &root) {
     assert(q && q->exact && !q->line && q->filter == "src/notes:12");
     q = quick_query(root, index, "src/notes:12:9:3");
     assert(q && q->exact && q->line == 9 && q->column == 3 && q->filter == "src/notes:12");
-    for (string path : {":12", ">readme"}) {
+    for (string path : {":12", ">readme", "$fix"}) {
         q = quick_query(root, index, "./" + path);
         assert(q && q->exact && q->filter == path && !q->line);
     }
@@ -181,8 +182,8 @@ void controls(const string &root) {
     g_signal_emit_by_name(run, "clicked");
     gtk_window_destroy(GTK_WINDOW(window));
 
-    auto quick = [&] {
-        window = GTK_WIDGET(picker(nullptr, root, false, jump));
+    auto quick = [&](vector<Command> commands = {}) {
+        window = GTK_WIDGET(picker(nullptr, root, false, jump, std::move(commands)));
         stop = find(window, GTK_TYPE_BUTTON, "Stop");
         text = find(window, GTK_TYPE_ENTRY, "Filter project");
         assert(stop && text);
@@ -218,19 +219,29 @@ void controls(const string &root) {
     gtk_editable_set_text(GTK_EDITABLE(text), "./>readme");
     g_signal_emit_by_name(text, "activate");
     assert(opened && opened->path == root + "/>readme" && !opened->line);
+    // An unregistered shortcut remains a literal filename.
+    quick();
+    wait();
+    gtk_editable_set_text(GTK_EDITABLE(text), "$fix");
+    g_signal_emit_by_name(text, "activate");
+    assert(opened && opened->path == root + "/$fix");
 
     // The catalog is independent of the scanner. Changing Vim state while
     // reviewing an item must also make an already rendered command inert.
     int ran = 0;
     bool available = true;
-    window =
-        GTK_WIDGET(picker(nullptr, root, false, jump,
-                          {{"Git changes", "simplegit status", [&] { return available; }, [&] { ++ran; }}}));
-    text = find(window, GTK_TYPE_ENTRY, "Filter project");
-    stop = find(window, GTK_TYPE_BUTTON, "Stop");
+    vector<string> queries;
+    auto ready = [&] { return available; };
+    vector<Command> commands{{"Git changes", "simplegit status", ready,
+                              [&](const string &arg) {
+                                  assert(arg.empty());
+                                  ++ran;
+                              }},
+                             history_command(ready, [&](const string &query) { queries.push_back(query); })};
+    quick(commands);
     gtk_editable_set_text(GTK_EDITABLE(text), ">simplegit");
     auto *previous = find(window, GTK_TYPE_BUTTON, "Git changes");
-    assert(previous && gtk_widget_get_sensitive(stop));
+    assert(previous && gtk_widget_get_sensitive(stop) && find(window, GTK_TYPE_BUTTON, "Git history"));
     g_object_ref(previous);
     gtk_editable_set_text(GTK_EDITABLE(text), ">notacommand");
     g_signal_emit_by_name(previous, "clicked");
@@ -243,8 +254,52 @@ void controls(const string &root) {
     assert(!ran && find(window, GTK_TYPE_LABEL, "Normal mode"));
     available = true;
     gtk_editable_set_text(GTK_EDITABLE(text), ">simplegit status");
+    assert(find(window, GTK_TYPE_BUTTON, "Git changes") && !find(window, GTK_TYPE_BUTTON, "Git history"));
+    gtk_editable_set_text(GTK_EDITABLE(text), ">simplegit");
     g_signal_emit_by_name(text, "activate");
-    assert(ran == 1);
+    assert(ran == 1 && queries.empty());
+
+    quick(commands);
+    for (auto *query : {">log", ">blame", ">commits", ">Git history"}) {
+        gtk_editable_set_text(GTK_EDITABLE(text), query);
+        assert(find(window, GTK_TYPE_BUTTON, "Git history"));
+    }
+    g_signal_emit_by_name(text, "activate");
+    assert(queries.size() == 1 && queries.back().empty() && !opened);
+
+    quick(commands);
+    gtk_editable_set_text(GTK_EDITABLE(text), "$");
+    g_signal_emit_by_name(text, "activate");
+    assert(queries.size() == 2 && queries.back().empty() && !opened);
+    quick(commands);
+    gtk_editable_set_text(GTK_EDITABLE(text), "$fix");
+    auto *list = GTK_LIST_BOX(find(window, GTK_TYPE_LIST_BOX));
+    auto *history = find(window, GTK_TYPE_BUTTON, "Git history");
+    assert(history && find(history, GTK_TYPE_LABEL, "fix") && !gtk_list_box_get_row_at_index(list, 1));
+    wait();
+    assert(find(window, GTK_TYPE_BUTTON, "Git history") == history);
+    available = false;
+    g_signal_emit_by_name(text, "activate");
+    assert(queries.size() == 2 && !opened && find(window, GTK_TYPE_LABEL, "Normal mode"));
+    available = true;
+    g_object_ref(history);
+    const string literal = "FiX: 中文 $HOME | :q";
+    gtk_editable_set_text(GTK_EDITABLE(text), ("$" + literal).c_str());
+    g_signal_emit_by_name(history, "clicked");
+    g_object_unref(history);
+    assert(queries.size() == 2 && !opened);
+    g_signal_emit_by_name(text, "activate");
+    assert(queries.size() == 3 && queries.back() == literal && !opened);
+    quick(commands);
+    gtk_editable_set_text(GTK_EDITABLE(text), "$fix");
+    assert(queries.size() == 3 && !opened);
+    g_signal_emit_by_name(text, "activate");
+    assert(queries.size() == 4 && queries.back() == "fix" && !opened);
+    quick(commands);
+    wait();
+    gtk_editable_set_text(GTK_EDITABLE(text), "./$fix");
+    g_signal_emit_by_name(text, "activate");
+    assert(opened && opened->path == root + "/$fix" && queries.size() == 4 && ran == 1);
 }
 } // namespace
 

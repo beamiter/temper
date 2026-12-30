@@ -62,8 +62,8 @@ class Window {
     Pane *active() const { return current ? current->current : nullptr; }
     std::string cwd() const;
     void build();
-    void new_tab(std::string mode = {}, std::string dir = {}, Strings command = {});
-    Pane *make_pane(Tab *, std::string mode, std::string dir, Strings args);
+    void new_tab(std::string mode = {}, std::string dir = {}, Strings command = {}, int directory_fd = -1);
+    Pane *make_pane(Tab *, std::string mode, std::string dir, Strings args, int directory_fd = -1);
     Tab *make_tab();
     void split(GtkOrientation);
     void insert(GtkWidget *original, GtkWidget *extra, GtkOrientation orientation);

@@ -63,6 +63,7 @@ void choose_file(const shared_ptr<Terminal> &term, GtkWindow *parent, vim::Posit
 void goto_line(const shared_ptr<Terminal> &term, GtkWindow *parent, vim::Position origin);
 void project(shared_ptr<Terminal> term, GtkWindow *parent, bool text);
 using Commands = vector<project_search::Command>;
+using OpenGitHistory = function<void(const string &)>;
 
 Commands catalog(const shared_ptr<Terminal> &term, GtkWindow *parent, vim::Position origin) {
     Commands commands;
@@ -73,7 +74,7 @@ Commands catalog(const shared_ptr<Terminal> &term, GtkWindow *parent, vim::Posit
                vim::navigation_state(t->vte).ticket == origin.ticket;
     };
     auto add_command = [&](const char *name, const char *aliases, auto action) {
-        commands.push_back({name, aliases, ready, [weak = weak_ptr(term), action, ready] {
+        commands.push_back({name, aliases, ready, [weak = weak_ptr(term), action, ready](const string &) {
                                 if (auto t = weak.lock(); t && ready()) {
                                     gtk_widget_grab_focus(t->widget());
                                     action(t);
@@ -88,6 +89,13 @@ Commands catalog(const shared_ptr<Terminal> &term, GtkWindow *parent, vim::Posit
             static_cast<function<void()> *>(g_object_get_data(G_OBJECT(term->vte), "vim-changes")))
         add_command("Git changes", "simplegit status diff stage unstage",
                     [open = *changes](auto) { open(); });
+    if (auto *history = static_cast<OpenGitHistory *>(g_object_get_data(G_OBJECT(term->vte), "vim-history"));
+        history && *history)
+        commands.push_back(
+            project_search::history_command(ready, [open = *history, ready](const string &query) {
+                if (ready())
+                    open(query);
+            }));
     auto nav = [&](const char *name, const char *aliases, IdeAction action) {
         add_command(name, aliases, [action, origin](auto t) { jump(t, action, origin); });
     };
@@ -130,7 +138,8 @@ static void open_build(const shared_ptr<Terminal> &term, GtkWindow *parent) {
     });
 }
 
-GtkWidget *ide_toolbar(shared_ptr<Terminal> term, GtkWindow *parent, function<void()> changes) {
+GtkWidget *ide_toolbar(shared_ptr<Terminal> term, GtkWindow *parent, function<void()> changes,
+                       OpenGitHistory history) {
     auto *bar = row(2);
     auto *status = add(bar, expand(label("Vim 9", "dim-label")));
     auto *ref = new GWeakRef{};
@@ -159,6 +168,8 @@ GtkWidget *ide_toolbar(shared_ptr<Terminal> term, GtkWindow *parent, function<vo
     navigation("go-jump-symbolic", "Go to line or line:byte-column", IdeAction::GoTo);
     g_object_set_data_full(G_OBJECT(term->vte), "vim-changes", new function<void()>(changes),
                            [](gpointer p) { delete static_cast<function<void()> *>(p); });
+    g_object_set_data_full(G_OBJECT(term->vte), "vim-history", new OpenGitHistory(std::move(history)),
+                           [](gpointer p) { delete static_cast<OpenGitHistory *>(p); });
     add(controls, button("Git", std::move(changes), "Review working tree and staged changes"));
     navigation("folder-open-symbolic", "Quick open in Vim", IdeAction::QuickOpen);
     navigation("system-search-symbolic", "Search project", IdeAction::Search);
