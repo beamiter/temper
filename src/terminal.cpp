@@ -1,0 +1,216 @@
+#include "terminal.hpp"
+#include "ui.hpp"
+#include <algorithm>
+#include <array>
+#include <fcntl.h>
+#include <filesystem>
+#include <glib-unix.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+namespace temper {
+using namespace std;
+
+// A separate pipe carries metadata. Output printed by a command, including
+// OSC title changes, never supplies a history entry or a command to execute.
+string bash_integration() {
+    return R"SH(
+if [[ $- == *i* && -z ${__temper_loaded-} ]]; then
+    __temper_loaded=1
+    __temper_start() {
+        local cmd
+        cmd=$(HISTTIMEFORMAT='' builtin history 1)
+        if [[ $cmd =~ ^[[:space:]]*[0-9]+[\ *][[:space:]](.*)$ ]]; then
+            cmd=${BASH_REMATCH[1]}
+        else
+            cmd=''
+        fi
+        if [[ ${TEMPER_HOOK_FD-} == 9 ]]; then
+            printf 'B\0%s\0%s\0' "$PWD" "$cmd" >&9
+        fi
+        printf '\033]133;C\007'
+    }
+    __temper_end() {
+        local code=$?
+        if [[ ${TEMPER_HOOK_FD-} == 9 ]]; then
+            printf 'E\0%s\0%s\0' "$PWD" "$code" >&9
+        fi
+        printf '\033]133;D;%s\007\033]133;A\007' "$code"
+        return "$code"
+    }
+    PS0='$( __temper_start )'"${PS0-}"
+    PROMPT_COMMAND=(__temper_end "${PROMPT_COMMAND[@]}")
+fi
+)SH";
+}
+
+Terminal::Terminal(): vte(VTE_TERMINAL(g_object_ref_sink(vte_terminal_new()))) {
+    vte_terminal_set_allow_hyperlink(vte,true);
+    vte_terminal_set_scroll_on_keystroke(vte,true);
+    vte_terminal_set_scroll_on_output(vte,false);
+    vte_terminal_set_mouse_autohide(vte,true);
+    vte_terminal_set_word_char_exceptions(vte,"-#%&+,./=?@_~:");
+    vte_terminal_set_size(vte,80,24);
+    gtk_widget_set_focusable(widget(),true);
+    g_signal_connect(vte,"child-exited",G_CALLBACK(+[](VteTerminal*,int status,Terminal* t){
+        t->pid_=0;
+        // The GUI may remove the last reference as part of closing a pane.
+        auto owner=t->shared_from_this();
+        if (t->exited) t->exited(status);
+    }),this);
+}
+
+Terminal::~Terminal() {
+    g_signal_handlers_disconnect_by_data(vte,this);
+    g_cancellable_cancel(cancel_);
+    g_object_unref(cancel_);
+    if(source_) g_source_remove(source_);
+    if(pipe_>=0) close(pipe_);
+    g_object_unref(vte);
+}
+
+void Terminal::spawn(string cwd, vector<string> argv, bool integrate) {
+    cwd_ = std::move(cwd);
+    explicit_command_ = argv.size()>1 || !integrate;
+    vector<int> fds, mapped;
+    vector<const char*> env = {"COLORTERM=truecolor","TERM=xterm-256color","TERM_PROGRAM=Temper"};
+    if (integrate && argv.size()==1 && filesystem::path(argv.front()).filename()=="bash") {
+        const string script="[[ ! -f ~/.bashrc ]] || source ~/.bashrc\n" + bash_integration();
+        int fd=memfd_create("temper-bashrc",MFD_CLOEXEC), p[2];
+        if (fd>=0 && write(fd,script.data(),script.size())==ssize_t(script.size()) &&
+            lseek(fd,0,SEEK_SET)==0 && pipe2(p,O_CLOEXEC)==0) {
+            pipe_=p[0];
+            fcntl(pipe_,F_SETFL,O_NONBLOCK);
+            fds={fd,p[1]}; mapped={8,9};
+            argv.insert(argv.end(),{"--rcfile","/proc/self/fd/8","-i"});
+            env.push_back("TEMPER_HOOK_FD=9");
+            source_=g_unix_fd_add(pipe_,GIOCondition(G_IO_IN|G_IO_HUP|G_IO_ERR),
+                [](int,GIOCondition flags,gpointer data)->gboolean {
+                    auto* self=static_cast<Terminal*>(data);
+                    self->consume();
+                    if((flags & (G_IO_HUP|G_IO_ERR))==0) return G_SOURCE_CONTINUE;
+                    self->source_=0;
+                    return G_SOURCE_REMOVE;
+                },this);
+        } else if(fd>=0) close(fd);
+    }
+    env.push_back(nullptr);
+    vector<const char*> args;
+    for(auto& arg:argv) args.push_back(arg.c_str());
+    args.push_back(nullptr);
+    using Weak = weak_ptr<Terminal>;
+    vte_terminal_spawn_with_fds_async(vte,VTE_PTY_DEFAULT,cwd_.c_str(),
+        args.data(),env.data(),fds.data(),int(fds.size()),mapped.data(),int(mapped.size()),
+        G_SPAWN_SEARCH_PATH,nullptr,nullptr,nullptr,10000,cancel_,
+        [](VteTerminal* v,GPid pid,GError* error,void* data) {
+            unique_ptr<Weak> weak(static_cast<Weak*>(data));
+            auto t=weak->lock();
+            if (!t || !v) return;
+            if(error) {
+                string message=string("Could not start terminal: ")+error->message+"\r\n";
+                vte_terminal_feed(v,message.c_str(),-1);
+            } else t->pid_=pid;
+        },new Weak(weak_from_this()));
+}
+
+void Terminal::note_input() {
+    long row;
+    vte_terminal_get_cursor_position(vte,nullptr,&row);
+    first_=row+1;
+}
+
+void Terminal::consume() {
+    char data[8192];
+    for(int count=0;count<16;++count) {
+        auto size=read(pipe_,data,sizeof data);
+        if(size<=0) break;
+        buffer_.append(data,size);
+    }
+    while(true) {
+        vector<string> fields;
+        size_t pos=0;
+        for(int i=0;i<3;++i) {
+            auto end=buffer_.find('\0',pos);
+            if(end==string::npos) {
+                if(buffer_.size()>1024*1024) buffer_.clear();
+                return;
+            }
+            fields.emplace_back(ui::take(g_utf8_make_valid(buffer_.data()+pos,end-pos)));
+            pos=end+1;
+        }
+        buffer_.erase(0,pos);
+        event(fields);
+    }
+}
+
+void Terminal::event(const vector<string>& fields) {
+    if(fields[0]=="B") {
+        ++sequence_;
+        before_=fields[1];
+        command_=fields[2];
+        begin_=g_get_monotonic_time();
+        if(started) started();
+        return;
+    }
+    if(fields[0]!="E") return;
+    cwd_=fields[1];
+    if(!begin_) return;
+    Block b{command_,{},before_,int(g_ascii_strtoll(fields[2].c_str(),nullptr,10)),
+            g_get_real_time()/1000,(g_get_monotonic_time()-begin_)/1000};
+    // Drain pending VTE updates before taking a snapshot. Never associate a
+    // newer command's output with an older command during rapid input.
+    ui::later([weak=weak_from_this(),first=first_,seq=sequence_,block=std::move(b)]() mutable {
+        if(auto t=weak.lock()) t->finish(std::move(block),first,seq);
+    },55);
+    begin_=0;
+    first_=-1;
+}
+
+void Terminal::finish(Block block,long first,unsigned sequence) {
+    long row;
+    vte_terminal_get_cursor_position(vte,nullptr,&row);
+    block.id=sequence;
+    block.output_available=first>=0 && sequence==sequence_ && row>=first;
+    if(first>=0 && row>first && sequence==sequence_) {
+        auto text=ui::take(vte_terminal_get_text_range_format(vte,VTE_FORMAT_TEXT,
+                            max(first,row-3000),0,row-1,vte_terminal_get_column_count(vte),nullptr));
+        if(text.size()>256*1024 || row-first>3000) {
+            block.output_truncated=true;
+            text=ui::take(g_utf8_make_valid(text.c_str()+max<ssize_t>(0,ssize_t(text.size())-256*1024),-1));
+            text="[... truncated ...]\n"+text;
+        }
+        block.output=std::move(text);
+    }
+    if(completed) completed(std::move(block),first);
+}
+
+bool Terminal::busy() const {
+    if(!alive()) return false;
+    if(explicit_command_ || begin_) return true;
+    auto* pty=vte_terminal_get_pty(vte);
+    auto fg=pty?tcgetpgrp(vte_pty_get_fd(pty)):-1;
+    return fg>0 && fg!=pid_;
+}
+
+string Terminal::cwd() const {
+    if(alive()) {
+        error_code ec;
+        auto current=filesystem::read_symlink("/proc/"+to_string(pid_)+"/cwd",ec);
+        if(!ec && current.is_absolute()) return current.string();
+    }
+    return cwd_;
+}
+string Terminal::title() const {
+    auto* t=vte_terminal_get_termprop_string(vte,VTE_TERMPROP_XTERM_TITLE,nullptr);
+    return t && *t ? t : "";
+}
+string Terminal::text() const {
+    long row;
+    vte_terminal_get_cursor_position(vte,nullptr,&row);
+    return ui::take(vte_terminal_get_text_range_format(vte,VTE_FORMAT_TEXT,
+                    max(0L,row-5000),0,row+vte_terminal_get_row_count(vte),vte_terminal_get_column_count(vte),nullptr));
+}
+void Terminal::paste(const string& text) const {
+    vte_terminal_paste_text(vte,text.c_str());
+}
+} // namespace temper

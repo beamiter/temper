@@ -1,0 +1,43 @@
+#pragma once
+#include "config.hpp"
+#include "history.hpp"
+#include <functional>
+#include <memory>
+#include <vte/vte.h>
+
+namespace temper {
+std::string bash_integration();
+
+class Terminal : public std::enable_shared_from_this<Terminal> {
+public:
+    Terminal();
+    ~Terminal();
+    Terminal(const Terminal&) = delete;
+    Terminal& operator=(const Terminal&) = delete;
+    VteTerminal* const vte;
+    GtkWidget* widget() const { return GTK_WIDGET(vte); }
+    void spawn(std::string cwd, std::vector<std::string> argv, bool integrate);
+    void apply(const Config&);
+    bool busy() const;
+    bool alive() const { return pid_ > 0; }
+    std::string cwd() const;
+    std::string title() const;
+    std::string text() const;
+    void note_input();
+    void paste(const std::string&) const;
+    std::function<void(Block,long)> completed;
+    std::function<void(int)> exited;
+    std::function<void()> started;
+private:
+    void consume();
+    void event(const std::vector<std::string>& fields);
+    void finish(Block block, long first, unsigned sequence);
+    std::string buffer_, cwd_, command_, before_;
+    int pipe_ = -1, pid_ = 0;
+    bool explicit_command_ = false;
+    long first_ = -1;
+    gint64 begin_ = 0;
+    guint source_ = 0, sequence_ = 0;
+    GCancellable* cancel_ = g_cancellable_new();
+};
+}
