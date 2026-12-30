@@ -1,4 +1,5 @@
 #include "eva_channel.hpp"
+#include "eva_link.hpp"
 #include <algorithm>
 #include <utility>
 
@@ -53,8 +54,10 @@ struct EvaChannel::Slot {
     std::function<void(JsonObject *)> callback;
 };
 
-EvaChannel::EvaChannel(EvaContext context, std::function<bool(JsonObject *)> transmit, bool extended)
-    : context_(std::move(context)), extended_(extended), transmit_(std::move(transmit)) {
+EvaChannel::EvaChannel(EvaContext context, std::function<bool(JsonObject *)> transmit, bool extended,
+                       bool reports)
+    : context_(std::move(context)), extended_(extended), reports_(extended && reports),
+      transmit_(std::move(transmit)) {
 }
 EvaChannel::~EvaChannel() {
     invalidate();
@@ -62,7 +65,8 @@ EvaChannel::~EvaChannel() {
 
 bool EvaChannel::send(JsonObject *body) {
     g_autoptr(JsonObject) owned = body;
-    if (!active() || !owned || (json_object_has_member(body, "context") && !context_.matches(body)))
+    if (!active() || !owned || !eva_protocol::allowed(body, reports(), true) ||
+        (json_object_has_member(body, "context") && !context_.matches(body)))
         return false;
     auto transmit = transmit_;
     return transmit(body);
@@ -88,8 +92,14 @@ void EvaChannel::listen(GtkWindow *dialog, std::function<void(JsonObject *)> on_
                      nullptr);
 }
 
+void EvaChannel::drain_report(std::function<bool(JsonObject *)> consume) {
+    if (reports() && !report_draining())
+        report_drain_ = std::move(consume);
+}
+
 void EvaChannel::receive(JsonObject *message) {
-    if (!message || !active() || (json_object_has_member(message, "context") && !context_.matches(message)))
+    if (!message || !active() || !eva_protocol::allowed(message, reports(), false) ||
+        (json_object_has_member(message, "context") && !context_.matches(message)))
         return;
     // A desktop withdrawal also revokes pending reviews and local snapshots.
     // Retire all work dialogs together, including any transient confirmations.
@@ -97,6 +107,18 @@ void EvaChannel::receive(JsonObject *message) {
     if (equal_string(message, "type", "dialogue_history_withdrawn")) {
         invalidate();
         return;
+    }
+    // Never swallow asynchronous retained_plan_report_released revocations.
+    if (report_draining()) {
+        auto *type = json_object_get_member(message, "type");
+        if (type && json_node_get_value_type(type) == G_TYPE_STRING &&
+            g_str_has_prefix(json_node_get_string(type), "plan_report_")) {
+            auto consume = report_drain_;
+            if (consume(message)) {
+                report_drain_ = {};
+                return;
+            }
+        }
     }
     auto listeners = listeners_;
     for (auto &weak : listeners)
@@ -106,6 +128,7 @@ void EvaChannel::receive(JsonObject *message) {
 
 void EvaChannel::invalidate() {
     transmit_ = {};
+    report_drain_ = {};
     auto listeners = std::exchange(listeners_, {});
     for (auto &weak : listeners)
         if (auto slot = weak.lock(); slot && slot->window)

@@ -253,6 +253,155 @@ void recovery() {
     assert(receive(bad) && plans.recovery_code().empty() && !plans.loaded());
 }
 
+const string retirement(64, 'b'), report(64, 'c'), retention(64, 'd');
+
+JsonObject *finished(JsonObject *o, bool verified = true) {
+    auto *nodes = json_object_get_array_member(o, "nodes");
+    auto count = json_array_get_length(nodes);
+    bool proof = text(o, "type") == "plan_proof_page";
+    if (!proof)
+        json_object_set_string_member(o, "retirement_digest", retirement.c_str());
+    for (unsigned i = 0; i < count; ++i) {
+        auto *node = json_array_get_object_element(nodes, i);
+        auto id = text(node, "node_id");
+        json_object_set_string_member(node, "state", "completed");
+        json_object_set_string_member(node, "operation_id", ("op-" + id).c_str());
+        if (!proof)
+            continue;
+        auto *evidence = json_object_new();
+        json_object_set_object_member(node, "proof", evidence);
+        json_object_set_object_member(evidence, "origin", source.encode());
+        json_object_set_string_member(evidence, "task_id", id.c_str());
+        json_object_set_string_member(evidence, "owner_state", "succeeded");
+        json_object_set_int_member(evidence, "report_revision", 2);
+        auto *receipt = json_object_new();
+        json_object_set_object_member(evidence, "receipt", receipt);
+        json_object_set_string_member(receipt, "executor", source.host_id.c_str());
+        json_object_set_string_member(receipt, "reference", id.c_str());
+        json_object_set_boolean_member(receipt, "verified", verified);
+    }
+    return o;
+}
+JsonObject *preview(const string &expected = retirement) {
+    auto *o = packet("plan_report_retention_review", R"({"plan_id":"p"})");
+    json_object_set_string_member(o, "retirement_digest", expected.c_str());
+    json_object_set_string_member(o, "report_digest", report.c_str());
+    json_object_set_string_member(o, "retention_digest", retention.c_str());
+    return o;
+}
+JsonObject *result(const char *action, const char *status) {
+    auto *o = packet("plan_report_change_result", R"({"plan_id":"p"})");
+    json_object_set_string_member(o, "action", action);
+    json_object_set_string_member(o, "status", status);
+    return o;
+}
+
+void retirement_protocol() {
+    vector<shared_ptr<JsonObject>> sent;
+    auto send = [&](JsonObject *o) {
+        assert(source.matches(o));
+        sent.emplace_back(o, json_object_unref);
+        return true;
+    };
+    auto request = [&](const string &type) {
+        auto *o = sent.back().get();
+        assert(text(o, "type") == type);
+        if (type != "plan_catalog")
+            assert(text(o, "plan_id") == "p");
+        return o;
+    };
+    Session plans(source, send, true, true);
+    auto receive = [&](JsonObject *packet) {
+        g_autoptr(JsonObject) owned = packet;
+        return plans.observe(packet);
+    };
+    auto review = [&](bool verified = true) {
+        plans.refresh();
+        assert(receive(catalog()));
+        plans.review("p");
+        assert(receive(finished(view())) && receive(finished(page(0))));
+        assert(!plans.can_retire() && !plans.can_seal());
+        rejects([&] { plans.retire(); });
+        rejects([&] { plans.seal(); });
+        assert(receive(finished(page(1), verified)));
+        assert(plans.can_retire() == verified && plans.can_seal() == verified);
+    };
+
+    review(false);
+    assert(!plans.loaded() && plans.reviewed().empty());
+    review();
+    plans.seal();
+    assert(text(request("plan_report_seal"), "evidence_digest") == digest);
+    rejects([&] { plans.seal(); });
+    assert(!receive(result("retire_retaining", "plan_retired_report_retained")) && plans.busy());
+    assert(receive(result("seal", "plan_report_sealed")) && !plans.busy());
+    assert(plans.can_retire() && plans.retention_digest().empty());
+    rejects([&] { plans.retire_retaining(retention); });
+    plans.preview_retention();
+    request("plan_report_retention_preview");
+    assert(receive(result("preview_retention", "plan_report_not_found")) && plans.can_seal());
+    plans.preview_retention();
+    assert(receive(preview(digest)) && !plans.loaded());
+    rejects([&] { plans.retire_retaining(retention); });
+
+    review();
+    plans.preview_retention();
+    auto *other = preview();
+    json_object_set_object_member(other, "context", receiver.encode());
+    assert(!receive(other) && plans.busy());
+    assert(receive(preview()) && plans.retention_digest() == retention && plans.report_digest() == report);
+    rejects([&] { plans.retire_retaining(digest); });
+    // A different request invalidates the exact approval, even for this plan.
+    plans.seal();
+    assert(receive(result("seal", "plan_report_sealed")));
+    assert(plans.retention_digest().empty() && plans.report_digest().empty());
+    rejects([&] { plans.retire_retaining(retention); });
+    plans.preview_retention();
+    assert(receive(preview()));
+    plans.retire_retaining(retention);
+    assert(text(request("plan_retire_retaining_report"), "retention_digest") == retention);
+    assert(plans.retention_digest().empty() && !plans.can_retire());
+    auto count = sent.size();
+    assert(!receive(packet("plan_result", R"({"plan_id":"p","status":"plan_retired"})")));
+    assert(receive(result("retire_retaining", "plan_report_retention_not_prepared")));
+    assert(sent.size() == count && !plans.loaded()); // no ordinary retirement fallback
+
+    review();
+    plans.preview_retention();
+    assert(receive(preview()));
+    plans.retire_retaining(retention);
+    assert(receive(result("retire_retaining", "plan_retired_report_retained")));
+    request("plan_catalog");
+    assert(receive(packet("plan_catalog", R"({"plans":[]})")));
+    assert(plans.loaded() && plans.catalog().empty() &&
+           plans.status().find("report retained") != string::npos);
+
+    // Ordinary retirement remains available without report support, even
+    // for a never-started plan, but only with the current retirement digest.
+    Session legacy(source, send);
+    auto deliver = [&](JsonObject *packet) {
+        g_autoptr(JsonObject) owned = packet;
+        assert(legacy.observe(packet));
+    };
+    legacy.refresh();
+    deliver(catalog());
+    legacy.review("p");
+    auto *draft = view();
+    json_object_set_string_member(draft, "retirement_digest", retirement.c_str());
+    deliver(draft);
+    deliver(page(0));
+    deliver(page(1));
+    assert(legacy.can_retire() && !legacy.can_seal());
+    rejects([&] { legacy.seal(); });
+    rejects([&] { legacy.preview_retention(); });
+    legacy.retire();
+    assert(text(request("plan_retire"), "digest") == retirement);
+    deliver(packet("plan_result", R"({"plan_id":"p","status":"plan_retired"})"));
+    request("plan_catalog");
+    deliver(packet("plan_catalog", R"({"plans":[]})"));
+    assert(legacy.loaded() && legacy.reviewed().empty());
+}
+
 GtkWidget *find(GtkWidget *root, const char *name) {
     if ((GTK_IS_BUTTON(root) && g_strcmp0(gtk_button_get_label(GTK_BUTTON(root)), name) == 0) ||
         (GTK_IS_ENTRY(root) && g_strcmp0(gtk_entry_get_placeholder_text(GTK_ENTRY(root)), name) == 0))
@@ -313,6 +462,7 @@ void gui() {
     auto legacy = make_shared<EvaChannel>(source, transmit, false);
     eva_plans(parent, legacy);
     assert(!find(GTK_WIDGET(child(parent)), "Recover plan"));
+    assert(!find(GTK_WIDGET(child(parent)), "Saved reports"));
     legacy->invalidate();
     auto modern = make_shared<EvaChannel>(source, transmit, true);
     eva_plans(parent, modern);
@@ -385,6 +535,52 @@ void gui() {
     g_signal_emit_by_name(held, "clicked");
     g_object_unref(held);
     assert(sent.size() == total);
+
+    auto reports = make_shared<EvaChannel>(source, transmit, true, true);
+    eva_plans(parent, reports);
+    panel = child(parent);
+    w = GTK_WIDGET(panel);
+    auto accept = [&](JsonObject *o) {
+        g_autoptr(JsonObject) owned = o;
+        reports->receive(o);
+    };
+    accept(catalog());
+    assert(find(w, "Saved reports") && !gtk_widget_get_visible(find(w, "Retire plan…")));
+    click(w, "Review");
+    accept(finished(view()));
+    accept(finished(page(0)));
+    assert(!gtk_widget_get_visible(find(w, "Seal report…")));
+    accept(finished(page(1)));
+    assert(gtk_widget_get_visible(find(w, "Retire plan…")));
+    click(w, "Retire plan…");
+    auto *retire_prompt = GTK_WIDGET(child(panel));
+    assert(gtk_window_get_focus(GTK_WINDOW(retire_prompt)) == find(retire_prompt, "Cancel"));
+    auto sent_before = sent.size();
+    click(retire_prompt, "Cancel");
+    assert(sent.size() == sent_before);
+    click(w, "Seal report…");
+    assert(sent.size() == sent_before);
+    click(GTK_WIDGET(child(panel)), "Seal report");
+    assert(sent.back() == "plan_report_seal");
+    accept(result("seal", "plan_report_sealed"));
+    click(w, "Preview retention");
+    assert(sent.back() == "plan_report_retention_preview");
+    accept(preview());
+    assert(gtk_widget_get_visible(find(w, "Retire and keep report…")));
+    assert(!gtk_widget_get_visible(find(w, "Retire plan…")));
+    click(w, "Retire and keep report…");
+    sent_before = sent.size();
+    // A transfer while confirmation is open cancels the reviewed operation.
+    auto *moved = packet("plan_control_transferred", R"({"plan_id":"p"})");
+    json_object_set_object_member(moved, "receiver", receiver.encode());
+    accept(moved);
+    click(GTK_WIDGET(child(panel)), "Retire and keep report");
+    assert(sent.size() == sent_before);
+    assert(!gtk_widget_get_visible(find(w, "Retire and keep report…")));
+    click(w, "Saved reports");
+    assert(child(panel));
+    reports->invalidate();
+    assert(!child(parent));
     gtk_window_destroy(parent);
 }
 } // namespace
@@ -433,5 +629,6 @@ int main() {
     });
     protocol();
     recovery();
+    retirement_protocol();
     gui();
 }

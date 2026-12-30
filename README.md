@@ -4,7 +4,7 @@ Temper 是用 C++20、GTK 4 和 VTE 写的 Linux 桌面终端，参考 [Anvil](h
 
 ![Temper 中的命令卡片、Git 状态与 Winter 壁纸](docs/temper.png)
 
-当前版本为 0.15.1。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Eva 的跨应用材料同步和计划修复、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
+当前版本为 0.16.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Eva 的跨应用材料同步和计划修复、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
 
 ## 构建与安装
 
@@ -155,7 +155,7 @@ make -j4
 
 共享模式需要图形会话的 `XDG_SESSION_ID`，只连接本机同一用户的私有套接字。交互通过 **Follow me**、**Stay here**、**Hide** 和 **Recall** 控制。**Follow mouse in this window** 让角色在当前窗口跟随鼠标。输入、选择文本或阅读历史期间会让出终端区域。窗口关闭时会等协调器确认撤回，有过授权时还需窗口系统提供已显示清空帧的时间戳。协调器离线或桌面不提供时间戳时，关闭可能一直等待。
 
-启用共享工作区后，在 **Eva → Project** 中手动设置项目 ID。在 **Ask Eva** 中发送问题。默认不带入之前的问答，在 **Conversation** 页可启用连续问答、查看本轮引用的对话或将会话移交给同项目的另一窗口。要附带文件片段，在 **Materials** 页核对快照，点 **Prepare locally** 后再点 **Send once**。可在 **Memory** 管理项目、任务或全局记忆，在 **Plans** 创建依赖计划、移交控制权或签发恢复码。运行命令时可单独授权共享该条命令的结果。**Needs you** 可查看通知和审阅任务提案。详见[共享工作区与隐私说明](docs/shared-eva.zh-CN.md)。
+启用共享工作区后，在 **Eva → Project** 中手动设置项目 ID。在 **Ask Eva** 中发送问题。默认不带入之前的问答，在 **Conversation** 页可启用连续问答、查看本轮引用的对话或将会话移交给同项目的另一窗口。要附带文件片段，在 **Materials** 页核对快照，点 **Prepare locally** 后再点 **Send once**。可在 **Memory** 管理项目、任务或全局记忆，在 **Plans** 创建依赖计划、移交控制权或签发恢复码。审阅计划后可以将它退役。要保留已完成计划的报告，依次点 **Seal report…**、**Preview retention** 和 **Retire and keep report…**，再从 **Saved reports** 查阅。运行命令时可单独授权共享该条命令的结果。**Needs you** 可查看通知和审阅任务提案。详见[共享工作区与隐私说明](docs/shared-eva.zh-CN.md)。
 
 在空闲的本地 Block 窗格中按 Ctrl+Alt+G 打开 **Shell Agent**。发送前可审阅整段提示。服务返回的命令可编辑、拒绝、复制或只回填。执行时先点 **Approve & Run**，再核对命令与目录，点 **Run once**。每条命令使用当前目录中的独立 `/bin/sh`，有当前用户的文件与网络权限。它不会继承交互 Shell 的临时变量或修改当前输入行。输出上限 64 KiB，运行时限 60 秒，每项任务最多 16 轮。不会自动把结果交给模型。
 

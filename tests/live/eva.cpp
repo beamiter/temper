@@ -22,8 +22,8 @@ struct Host {
     EvaLink link;
     EvaContext context{link.host_id(), "test-pane", "test-project", 1};
     shared_ptr<EvaChannel> channel =
-        make_shared<EvaChannel>(context, [this](auto *o) { return link.send_workspace(o); });
-    plans::Session plans{context, [this](auto *o) { return channel->send(o); }, true};
+        make_shared<EvaChannel>(context, [this](auto *o) { return link.send_workspace(o); }, true, true);
+    plans::Session plans{context, [this](auto *o) { return channel->send(o); }, true, true};
     eva_dialogue_detail::Dialogue dialogue{context, [this](auto *o) { return channel->send(o); }};
     eva_dialogue_detail::Conversation conversation{channel};
     materials::Upload upload{channel};
@@ -289,6 +289,23 @@ void exercise() {
     recover(recovery_code, "plan_recovered");
     assert(a.plans.loaded() && a.plans.catalog().size() == 1 && a.plans.catalog().front().id == id);
     recover(recovery_code, "plan_recovery_unavailable");
+    // Retire a never-started plan in this isolated profile. Retirement
+    // must not execute a task or grant access to an archived report.
+    a.plans.review(id);
+    wait("review before retirement", [&] { return !a.plans.busy(); });
+    assert(a.plans.can_retire() && !a.plans.can_seal());
+    a.plans.retire();
+    wait("retired plan removed from catalog", [&] { return !a.plans.busy(); });
+    assert(a.plans.loaded() && a.plans.catalog().empty());
+    assert(field(a.replies.at("plan_result").get(), "status") == "plan_retired");
+    if (a.link.reports_supported()) {
+        a.send("plan_report_catalog", R"({"offset":0,"catalog_digest":null})");
+        wait("empty saved reports", [&] { return a.replies.contains("plan_report_catalog_page"); });
+        auto *page = a.replies.at("plan_report_catalog_page").get();
+        assert(a.context.matches(page));
+        assert(json_array_get_length(json_object_get_array_member(page, "reports")) == 0);
+        puts("Reviewed retirement and empty retained report catalog passed");
+    }
     // A watch binds only an opaque ID and two explicit status observations.
     // Neither a command string nor any output appears on this path.
     a.context.task_id = "shell-test";

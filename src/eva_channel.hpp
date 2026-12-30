@@ -21,7 +21,8 @@ struct EvaContext {
 class EvaChannel {
   public:
     // transmit and receive borrow the JSON object for the duration of the call.
-    EvaChannel(EvaContext context, std::function<bool(JsonObject *)> transmit, bool extended = true);
+    EvaChannel(EvaContext context, std::function<bool(JsonObject *)> transmit, bool extended = true,
+               bool reports = false);
     ~EvaChannel();
     EvaChannel(const EvaChannel &) = delete;
     EvaChannel &operator=(const EvaChannel &) = delete;
@@ -29,15 +30,21 @@ class EvaChannel {
     bool send(JsonObject *body); // takes ownership even when disconnected
     void listen(GtkWindow *dialog, std::function<void(JsonObject *)> on_message);
     void receive(JsonObject *message);
+    // Some report replies have no request ID. Keep at most one pending
+    // matcher after its originating window closes, scoped to this channel.
+    void drain_report(std::function<bool(JsonObject *)> consume);
+    bool report_draining() const { return bool(report_drain_); }
     void invalidate();
     bool extended() const { return extended_; }
+    bool reports() const { return active() && reports_; }
     bool active() const { return bool(transmit_); }
 
   private:
     struct Slot;
     const EvaContext context_;
-    const bool extended_;
+    const bool extended_, reports_;
     std::function<bool(JsonObject *)> transmit_;
     std::vector<std::weak_ptr<Slot>> listeners_;
+    std::function<bool(JsonObject *)> report_drain_;
 };
 } // namespace temper

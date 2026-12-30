@@ -482,7 +482,7 @@ struct SharedResident {
             channel = std::make_shared<EvaChannel>(
                 std::move(context),
                 [this](JsonObject *o) { return !closing && matches_pane() && link.send_workspace(o); },
-                link.extended_workspace());
+                link.extended_workspace(), link.reports_supported());
         }
     }
     bool observe(const WorkspacePane &pane, const char *status, uint64_t revision) {

@@ -1,4 +1,5 @@
 #include "eva_plans.hpp"
+#include "eva_reports.hpp"
 #include "ui.hpp"
 #include <algorithm>
 #include <map>
@@ -221,7 +222,9 @@ vector<Session::Entry> catalog_entries(JsonObject *reply, const EvaContext &ctx)
             require(total == count);
         } else
             require(state == "unknown" && !flag(o, "retirable"));
-        entries.push_back({id, label + " · " + state + " · " + to_string(count) + " tasks", size_t(count)});
+        entries.push_back(
+            {id, label + " · " + state + " · " + to_string(count) + (count == 1 ? " task" : " tasks"),
+             size_t(count)});
     }
     return entries;
 }
@@ -269,9 +272,11 @@ string task_text(const Task &task) {
 }
 } // namespace
 
-Session::Session(EvaContext source, function<bool(JsonObject *)> transmit, bool recovery_supported)
+Session::Session(EvaContext source, function<bool(JsonObject *)> transmit, bool recovery_supported,
+                 bool reports_supported)
     : context(move(source)), send(move(transmit)),
-      recovery_enabled(recovery_supported && identifier(context.project_id)) {
+      recovery_enabled(recovery_supported && identifier(context.project_id)),
+      reports_enabled(reports_supported && recovery_enabled) {
 }
 
 string Session::address() const {
@@ -284,6 +289,11 @@ void Session::discard() {
     text.clear();
     nodes.clear();
     digest.clear();
+    retirement.clear();
+    retention.clear();
+    report.clear();
+    retired.clear();
+    kept = false;
     receiver.clear();
     expected_code.clear();
     transfer.clear();
@@ -305,6 +315,9 @@ void Session::request(const char *type, JsonObject *body) {
         body = json_object_new();
     put(body, "type", type);
     json_object_set_object_member(body, "context", context.encode());
+    // Any intervening request consumes a prepared retention review.
+    retention.clear();
+    report.clear();
     pending = type;
     ++generation;
     deadline = g_get_monotonic_time() + 15 * G_USEC_PER_SEC;
@@ -335,6 +348,91 @@ void Session::review(const string &id) {
     put(body, "plan_id", target);
     message = "Reading the plan and its evidence…";
     request("plan_review", body);
+}
+bool Session::can_retire() const {
+    return !busy() && ready && !selected.empty() && !retirement.empty();
+}
+bool Session::can_seal() const {
+    return reports_enabled && ready && !busy() && !selected.empty() && !nodes.empty() &&
+           ranges::all_of(nodes, [](const Node &n) { return n.state == "completed"; });
+}
+
+void Session::change(const char *type, const char *key, const string &value) {
+    auto *body = json_object_new();
+    put(body, "plan_id", selected);
+    if (key)
+        put(body, key, value);
+    request(type, body);
+}
+void Session::seal() {
+    require(can_seal(), "Review a completed plan before sealing its report.");
+    message = "Sealing the reviewed report…";
+    change("plan_report_seal", "evidence_digest", digest);
+}
+void Session::preview_retention() {
+    require(can_seal() && can_retire(), "Review a completed, retirable plan first.");
+    message = "Checking the sealed report and retirement evidence…";
+    change("plan_report_retention_preview", nullptr, {});
+}
+void Session::retire() {
+    require(can_retire(), "Review a retirable plan first.");
+    message = "Retiring the reviewed plan without a retained report…";
+    change("plan_retire", "digest", retirement);
+}
+void Session::retire_retaining(const string &approval) {
+    require(can_seal() && can_retire() && !retention.empty() && approval == retention,
+            "Review the exact report and retirement again.");
+    message = "Retiring the plan and retaining report access…";
+    change("plan_retire_retaining_report", "retention_digest", retention);
+}
+
+bool Session::change_reply(JsonObject *reply, const string &type, const string &status) {
+    if (optional_text(reply, "plan_id") != selected)
+        return false;
+    bool plain = pending == "plan_retire";
+    bool preview = pending == "plan_report_retention_preview";
+    bool seal = pending == "plan_report_seal";
+    if (preview && type == "plan_report_retention_review") {
+        auto archive = field(reply, "report_digest");
+        auto approval = field(reply, "retention_digest");
+        require(field(reply, "retirement_digest") == retirement && hex(archive, 64) && hex(approval, 64),
+                "The retirement or report changed. Refresh and review again.");
+        pending.clear();
+        report = move(archive);
+        retention = move(approval);
+        message = "Retention reviewed. Check both digests before confirming.";
+        return true;
+    }
+    if (plain) {
+        if (type != "plan_result")
+            return false;
+    } else {
+        if (type == "plan_result" && status == "operator_plan_report_only") {
+            fail("This coordinator only permits the operator to manage reports.");
+            return true;
+        }
+        const char *expected = seal ? "seal" : preview ? "preview_retention" : "retire_retaining";
+        if (type != "plan_report_change_result" || optional_text(reply, "action") != expected)
+            return false;
+    }
+    require(!status.empty());
+    if (seal && status == "plan_report_sealed") {
+        pending.clear();
+        message = "Report sealed. Preview retention to keep access after retirement.";
+    } else if ((plain && status == "plan_retired") ||
+               (pending == "plan_retire_retaining_report" && status == "plan_retired_report_retained")) {
+        auto id = selected;
+        fail("Plan retired. Refreshing the catalog…");
+        retired = move(id);
+        kept = !plain;
+        request("plan_catalog");
+    } else if (preview && status == "plan_report_not_found") {
+        pending.clear();
+        message = "Seal this plan’s report first, then preview retention.";
+    } else {
+        fail("Plan update failed · " + status + ". Refresh and review again.");
+    }
+    return true;
 }
 void Session::offer(const string &address) {
     require(!busy() && !selected.empty(), "Review a plan before creating a code.");
@@ -445,9 +543,11 @@ void Session::view(JsonObject *reply) {
     auto graph = decode(field(reply, "plan_json"));
     auto it = ranges::find(entries, target, &Entry::id);
     digest = field(reply, "evidence_digest");
-    terminal = !missing(member(reply, "retirement_digest"));
-    require(it != entries.end() && it->count == graph.size() && hex(digest, 64) &&
-            (!terminal || hex(field(reply, "retirement_digest"), 64)));
+    if (!missing(member(reply, "retirement_digest"))) {
+        retirement = field(reply, "retirement_digest");
+        require(hex(retirement, 64));
+    }
+    require(it != entries.end() && it->count == graph.size() && hex(digest, 64));
     set<string> ids;
     for (auto *raw : elements(reply, "nodes", 32)) {
         auto *item = object(raw);
@@ -472,7 +572,7 @@ void Session::page(JsonObject *reply) {
         const auto &node = nodes[offset++];
         require(node.id == field(o, "node_id") && node.state == field(o, "state") &&
                 node.operation == optional_text(o, "operation_id"));
-        auto details = evidence(o, context, terminal);
+        auto details = evidence(o, context, !retirement.empty());
         if (!details.empty())
             text += node.id + " · " + details + "\n";
     }
@@ -521,12 +621,22 @@ bool Session::observe(JsonObject *reply) try {
             return false;
         receiver_key(object(member(reply, "receiver")), context);
         fail("Plan control moved to another pane. Refresh the catalog.");
+    } else if (pending == "plan_retire" || pending == "plan_retire_retaining_report" ||
+               pending == "plan_report_seal" || pending == "plan_report_retention_preview") {
+        if (!change_reply(reply, type, status))
+            return false;
     } else if (pending == "plan_catalog" && type == "plan_catalog") {
         entries = catalog_entries(reply, context);
         ready = true;
         pending.clear();
         message = entries.empty() ? "No plans in this pane." : "Select a plan to review its tasks.";
-        if (!recovered.empty()) {
+        if (!retired.empty()) {
+            message = ranges::find(entries, retired, &Entry::id) != entries.end()
+                          ? "Plan still listed. Refresh and review it again."
+                          : "Retired " + retired + (kept ? " · report retained in Saved reports." : ".");
+            retired.clear();
+            kept = false;
+        } else if (!recovered.empty()) {
             message = ranges::find(entries, recovered, &Entry::id) == entries.end()
                           ? "Recovered plan missing from this catalog. Refresh to check again."
                           : "Recovered plan " + recovered + ". Review it in Plans.";
@@ -607,11 +717,13 @@ GtkWidget *reader(GtkWidget *parent, const string &text = {}) {
 }
 
 struct Panel : enable_shared_from_this<Panel> {
+    shared_ptr<EvaChannel> channel;
     Session session;
     GtkWindow *window{};
     GtkWidget *list{}, *detail{}, *draft{}, *save{}, *status{}, *refresh{}, *offer{}, *receiver{}, *code{},
         *claim{}, *claim_button{}, *plan_name{};
     GtkWidget *recovery_plan{}, *issue{}, *revoke{}, *saved{}, *recovery_input{}, *recover{};
+    GtkWidget *reports{}, *seal{}, *preview{}, *retain{}, *retire{}, *review_title{};
     bool closed = false;
     struct Row {
         GtkWidget *box, *id, *role, *description, *deps;
@@ -619,9 +731,10 @@ struct Panel : enable_shared_from_this<Panel> {
     vector<Row> rows;
 
     explicit Panel(shared_ptr<EvaChannel> channel)
-        : session(
+        : channel(channel),
+          session(
               channel->context(), [channel](JsonObject *body) { return channel->send(body); },
-              channel->extended()) {}
+              channel->extended(), channel->reports()) {}
 
     void say(const string &s) { gtk_label_set_text(GTK_LABEL(status), s.c_str()); }
     void attempt(Action fn) {
@@ -657,6 +770,18 @@ struct Panel : enable_shared_from_this<Panel> {
             visible(saved, !session.recovery_code().empty());
             gtk_widget_set_sensitive(recovery_input, ready);
             gtk_widget_set_sensitive(recover, ready && hex(entry_text(recovery_input), 32));
+        }
+        string reviewed = session.reviewed().empty() ? "Select a plan to inspect its tasks and evidence."
+                                                     : "Reviewed plan  ·  " + session.reviewed();
+        gtk_label_set_text(GTK_LABEL(review_title), reviewed.c_str());
+        gtk_widget_set_tooltip_text(review_title, reviewed.c_str());
+        bool approved = !session.retention_digest().empty();
+        visible(retire, session.can_retire() && !approved);
+        if (reports) {
+            gtk_widget_set_sensitive(reports, !session.busy());
+            visible(seal, session.can_seal() && !approved);
+            visible(preview, session.can_seal() && session.can_retire() && !approved);
+            visible(retain, approved);
         }
         gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(detail)),
                                  session.reviewed().empty() ? "" : session.detail().c_str(), -1);
@@ -720,7 +845,7 @@ struct Panel : enable_shared_from_this<Panel> {
         auto open = make_shared<bool>(true);
         connect(GTK_WIDGET(prompt), "unmap", [open] { *open = false; });
         reader(box, body);
-        add(box, label("No tasks will start. This action only changes plan metadata.", "muted"));
+        add(box, label("No tasks will start.", "muted"));
         auto *buttons = add(box, row());
         auto *cancel = add(buttons, button("Cancel", [prompt, open] {
                                if (*open)
@@ -740,6 +865,63 @@ struct Panel : enable_shared_from_this<Panel> {
             }));
         gtk_window_present(prompt);
         gtk_widget_grab_focus(cancel);
+    }
+
+    string review_summary() const {
+        return "Project  " + channel->context().project_id + "\nPlan  " + session.reviewed() + "\nPane  " +
+               channel->context().pane_id + "\n\n";
+    }
+    void build_retirement(GtkWidget *catalog) {
+        auto self = shared_from_this();
+        auto *actions = add(catalog, row());
+        if (channel->reports()) {
+            seal = add(actions, button("Seal report…", [self] {
+                           if (!self->session.can_seal())
+                               return;
+                           self->confirm(
+                               "Seal completed plan report?",
+                               self->review_summary() +
+                                   "Save an immutable copy of this completed plan and its verified evidence "
+                                   "on the coordinator. The plan remains active.\n\nEvidence digest\n" +
+                                   self->session.evidence_digest() + "\n\n" + self->session.detail(),
+                               "Seal report", [self] { self->session.seal(); });
+                       }));
+            preview =
+                add(actions, button(
+                                 "Preview retention",
+                                 [self] { self->attempt([&] { self->session.preview_retention(); }); },
+                                 "Check the sealed report before retiring this plan and keeping access"));
+            retain = add(actions, button("Retire and keep report…", [self] {
+                             auto approval = self->session.retention_digest();
+                             if (approval.empty())
+                                 return;
+                             self->confirm(
+                                 "Retire plan and keep report access?",
+                                 self->review_summary() +
+                                     "Permanently retire the active plan and release its task evidence. Keep "
+                                     "read access to the sealed report for this pane in this project.\n\n"
+                                     "Report digest\n" +
+                                     self->session.report_digest() + "\n\nRetention approval\n" + approval +
+                                     "\n\nRetirement digest\n" + self->session.retirement_digest() + "\n\n" +
+                                     self->session.detail(),
+                                 "Retire and keep report",
+                                 [self, approval] { self->session.retire_retaining(approval); });
+                         }));
+        }
+        add(actions, expand(row()));
+        retire = add(actions, button("Retire plan…", [self] {
+                         if (!self->session.can_retire() || !self->session.retention_digest().empty())
+                             return;
+                         self->confirm(
+                             "Retire plan without retaining report access?",
+                             self->review_summary() +
+                                 "This permanently removes the plan from the active catalog and releases "
+                                 "its task evidence. This pane will not retain report access. "
+                                 "Pending transfers and plan recovery codes will stop working.\n\n"
+                                 "Retirement digest\n" +
+                                 self->session.retirement_digest() + "\n\n" + self->session.detail(),
+                             "Retire without report", [self] { self->session.retire(); });
+                     }));
     }
 
     void build_recovery(GtkWidget *page) {
@@ -802,6 +984,11 @@ struct Panel : enable_shared_from_this<Panel> {
         window = dialog(parent, "Shared Eva · Project plans", 700, 560, body);
         auto *bar = add(body, row());
         add(bar, expand(label("Project plans", "title")));
+        if (channel->reports())
+            reports = add(bar, button("Saved reports", [self] {
+                              if (!self->closed && !self->session.busy())
+                                  eva_reports(self->window, self->channel);
+                          }));
         refresh = add(bar, button("Refresh", [self] { self->attempt([&] { self->session.refresh(); }); }));
         add(bar, button("Close", [self] { gtk_window_destroy(self->window); }));
         // A focused GtkNotebook can consume Escape before ui::dialog receives it.
@@ -826,8 +1013,9 @@ struct Panel : enable_shared_from_this<Panel> {
         auto *catalog = page("Plans");
         list = column(8);
         add(catalog, scroll(list));
-        add(catalog, label("Reviewed tasks and evidence", "caption"));
+        review_title = add(catalog, label("", "caption"));
         detail = reader(catalog);
+        build_retirement(catalog);
         auto *author = page("Author");
         add(author, label("Use a unique task ID. Dependencies can refer to any other row.", "muted"));
         draft = column(14);

@@ -22,10 +22,23 @@ Graph decode(const std::string &json);
 // This component never constructs task approval or execution requests.
 class Session {
   public:
-    Session(EvaContext context, std::function<bool(JsonObject *)> send, bool recovery_supported = false);
+    Session(EvaContext context, std::function<bool(JsonObject *)> send, bool recovery_supported = false,
+            bool reports_supported = false);
     void refresh();
     void create(const Graph &graph);
     void review(const std::string &plan);
+    // Retiring without a retained report and retiring with one are separate
+    // coordinator operations. Neither may silently substitute for the other.
+    bool can_retire() const;
+    bool can_seal() const;
+    void seal();
+    void preview_retention();
+    void retire();
+    void retire_retaining(const std::string &approval);
+    const std::string &retention_digest() const { return retention; }
+    const std::string &report_digest() const { return report; }
+    const std::string &retirement_digest() const { return retirement; }
+    const std::string &evidence_digest() const { return digest; }
     void offer(const std::string &address);
     void claim(const std::string &code);
     void export_recovery();
@@ -59,9 +72,11 @@ class Session {
     std::vector<Node> nodes;
     std::string message, pending, selected, target, digest, text, receiver, transfer, expected_code;
     std::string ticket, request_id, recovered;
-    bool recovery_enabled;
+    std::string retirement, report, retention, retired;
+    bool kept = false;
+    bool recovery_enabled, reports_enabled;
     size_t offset = 0;
-    bool ready = false, terminal = false;
+    bool ready = false;
     int64_t deadline = 0, expires = 0;
     uint64_t generation = 0;
     void discard();
@@ -69,6 +84,8 @@ class Session {
     void recovery_request(const char *type, const std::string &code = {});
     bool recovery_reply(JsonObject *reply, const std::string &type);
     void fail(const std::string &reason);
+    void change(const char *type, const char *field, const std::string &value);
+    bool change_reply(JsonObject *reply, const std::string &type, const std::string &status);
     void proof();
     void view(JsonObject *reply);
     void page(JsonObject *reply);

@@ -9,7 +9,6 @@
 #include <cstring>
 #include <json-glib/json-glib.h>
 #include <optional>
-#include <span>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -22,28 +21,30 @@ using namespace std;
 constexpr size_t max_frame = 65536;
 constexpr size_t max_pending = 4 * max_frame;
 constexpr char surface[] = "eva-overlay";
-constexpr const char *features[] = {"withdrawal_resume_v1",
-                                    "dialogue_history_v1",
-                                    "voice_text_v1",
-                                    "cognition_notice_v1",
-                                    "cognition_proposal_v1",
-                                    "cognition_delegation_v1",
-                                    "conversation_context_v1",
-                                    "conversation_transfer_v1",
-                                    "provider_controls_v1",
-                                    "conversation_sources_v1",
-                                    "memory_management_metadata_v1",
-                                    "memory_confidence_v1",
-                                    "workspace_context_v1",
-                                    "memory_typed_v1",
-                                    "plan_recovery_v1",
-                                    "transferred_dialogue_history_v1"};
-auto negotiated(bool extended) {
-    // Only retry the original v1 feature set after an explicit schema rejection.
-    return span(features).first(extended ? size(features) : 10);
+enum class Features { original, extended, reports };
+vector<const char *> negotiated(Features level) {
+    vector<const char *> list{"withdrawal_resume_v1",    "dialogue_history_v1",
+                              "voice_text_v1",           "cognition_notice_v1",
+                              "cognition_proposal_v1",   "cognition_delegation_v1",
+                              "conversation_context_v1", "conversation_transfer_v1",
+                              "provider_controls_v1",    "conversation_sources_v1"};
+    if (level == Features::original)
+        return list;
+    list.insert(list.end(), {"memory_management_metadata_v1", "memory_confidence_v1", "workspace_context_v1",
+                             "memory_typed_v1"});
+    // The protocol requires this exact order, including the pre-existing
+    // active-plan recovery capability between release and report recovery.
+    if (level == Features::reports)
+        list.insert(list.end(),
+                    {"retained_plan_reports_v1", "plan_report_retention_v1", "plan_report_release_v1"});
+    list.push_back("plan_recovery_v1");
+    if (level == Features::reports)
+        list.push_back("plan_report_recovery_v1");
+    list.push_back("transferred_dialogue_history_v1");
+    return list;
 }
-bool exact_features(JsonObject *o, bool extended) {
-    auto expected = negotiated(extended);
+bool exact_features(JsonObject *o, Features level) {
+    auto expected = negotiated(level);
     auto *node = json_object_get_member(o, "features");
     if (!node || !JSON_NODE_HOLDS_ARRAY(node))
         return false;
@@ -207,7 +208,8 @@ struct EvaLink::State {
     // A lost socket is not proof that the old window has cleared. Retain
     // the exact old token across reconnects, including a new daemon boot.
     optional<Token> current, retirement, prepared, pending_revoke, previous;
-    bool extended = true, modern = false, activating = false, withdrawal_sent = false;
+    Features level = Features::reports;
+    bool modern = false, activating = false, withdrawal_sent = false;
     string nonce;
     uint64_t admission = 0;
     std::function<void(JsonObject *)> receiver;
@@ -304,7 +306,7 @@ struct EvaLink::State {
         auto *hello = request(modern ? "hello_with_features" : "hello");
         if (modern) {
             auto *arr = json_array_new();
-            for (auto *feature : negotiated(extended))
+            for (auto *feature : negotiated(level))
                 json_array_add_string_element(arr, feature);
             json_object_set_array_member(hello, "features", arr);
         }
@@ -387,9 +389,12 @@ struct EvaLink::State {
         if (type == "rejected") {
             // An older daemon can explicitly reject the extension. Never
             // downgrade after accepting an identity or because of a timeout.
-            if (modern && !accepted && boot.empty() && field(obj, "reason") == "invalid_schema") {
-                if (extended)
-                    extended = false;
+            if (modern && !accepted && boot.empty() && json_object_get_size(obj) == 2 &&
+                field(obj, "reason") == "invalid_schema") {
+                if (level == Features::reports)
+                    level = Features::extended;
+                else if (level == Features::extended)
+                    level = Features::original;
                 else
                     modern = false;
             }
@@ -400,7 +405,7 @@ struct EvaLink::State {
             if (modern) {
                 nonce = field(obj, "connection_nonce");
                 if (type != "host_accepted" || json_object_get_size(obj) != 6 || !identifier(nonce) ||
-                    !exact_features(obj, extended))
+                    !exact_features(obj, level))
                     return false;
             } else if (type != "accepted" || json_object_get_size(obj) != 4)
                 return false;
@@ -557,7 +562,8 @@ struct EvaLink::State {
                 }
                 notice = "Shared Eva could not complete the request";
             }
-            if (modern && admitted() && !closing && receiver)
+            if (modern && admitted() && !closing && receiver &&
+                eva_protocol::allowed(obj, level == Features::reports, false))
                 receiver(obj);
         }
         return true;
@@ -644,7 +650,10 @@ bool EvaLink::workspace_ready() const {
     return state->modern && state->admitted() && !state->closing;
 }
 bool EvaLink::extended_workspace() const {
-    return workspace_ready() && state->extended;
+    return workspace_ready() && state->level != Features::original;
+}
+bool EvaLink::reports_supported() const {
+    return workspace_ready() && state->level == Features::reports;
 }
 uint64_t EvaLink::connection_serial() const {
     return workspace_ready() ? state->generation : 0;
@@ -653,12 +662,12 @@ const string &EvaLink::host_id() const {
     return state->host;
 }
 bool EvaLink::send_workspace(JsonObject *body) {
-    if (!body || !workspace_ready())
+    if (!body || !workspace_ready() || !eva_protocol::allowed(body, reports_supported(), true))
         return false;
     auto type = field(body, "type");
     if ((type.starts_with("workspace_context_") || type == "dialogue_start_workspace" ||
          type.starts_with("plan_recovery_")) &&
-        !state->extended)
+        !extended_workspace())
         return false;
     if (type == "context_observed")
         state->metadata(json_object_ref(body));
