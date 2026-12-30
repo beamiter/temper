@@ -12,7 +12,8 @@ struct ViewerSource {
     bool operator==(const ViewerSource &) const = default;
 };
 struct ViewerUpdate {
-    std::string state, detail, session, epoch;
+    std::string state, detail, session, epoch, clipboard, input;
+    bool can_release = false, can_request = false;
     uint32_t current = 0;
     std::vector<ViewerSource> sources;
 };

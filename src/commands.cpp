@@ -231,6 +231,7 @@ void Window::setup_commands() {
         bind("toggle_ai_panel", "Ask AI · 询问 AI", "Ctrl+Shift+Alt+A", [this] { ai(); });
         bind("ask_ai_about_selected_block", "Ask AI about selected block · 询问命令", "Ctrl+Shift+Q",
              [this] { ai(); });
+        bind("import_session", "Import Anvil / Forge window · 导入窗口布局", "", [this] { import_session(); });
         bind("show_eva", "Eva · 伙伴", "", [this] { show_eva(); });
         bind("show_workspace_wallpaper", "Show wallpaper · 显示壁纸", "", [this] {
             cfg.workspace_wallpaper = true;

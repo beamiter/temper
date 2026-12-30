@@ -25,7 +25,7 @@ jobs:
             ca-certificates git build-essential pkg-config \
             libgtk-4-dev libvte-2.91-gtk4-dev libtomlplusplus-dev \
             libjson-glib-dev libyaml-dev libcurl4-openssl-dev libgit2-dev libpcre2-dev \
-            ffmpeg vim xvfb xauth xdotool dbus-x11 fonts-dejavu-core fonts-noto-cjk adwaita-icon-theme
+            ffmpeg vim python3 xvfb xauth xdotool dbus-x11 fonts-dejavu-core fonts-noto-cjk adwaita-icon-theme
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -35,6 +35,7 @@ jobs:
         run: |
           xvfb-run -a make -j2 check
           make check-gui
+          python3 tests/eva_host.py
       - name: Check staged installation
         run: |
           stage=$(mktemp -d)

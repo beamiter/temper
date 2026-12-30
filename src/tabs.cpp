@@ -334,10 +334,7 @@ void Window::close(Pane *p, bool force) {
 }
 void Window::close_tab(Tab *t) {
     if (groups.size() == 1) {
-        closing = true;
-        if (launch.session)
-            save_session();
-        gtk_window_destroy(win);
+        finish_close();
         return;
     }
     if (previous == t)

@@ -12,19 +12,19 @@
 | 工作流和笔记本 | 部分支持 | TOML 和 YAML 工作流先填参再插入。可逐段运行和停止 `.jtnb.md` 中的 Shell 单元，分别显示标准输出和错误输出。可整本顺序运行、遇错停止或继续、手动停止。 |
 | 文件与 Git | 已支持 | 目录浏览、源文件预览、查找和行列跳转、图片预览、Git 分支及工作区变更标记。 |
 | 配置和外观 | 部分支持 | TOML 热重载、配置备份、可定制快捷键、顶栏侧栏独立缩放、终端配色和 12 个壁纸场景，支持悬停和方向键预览。只应用 Temper 识别的字段，未逐项兼容上游配置。 |
-| 多窗口恢复 | 部分支持 | 用 Temper 自己的快照恢复布局、目录和焦点，重新启动 Shell。私密标签与外部命令跳过保存。无法直接导入 Anvil 或 Forge 的窗口快照。 |
+| 多窗口恢复 | 部分支持 | 用 Temper 自己的快照恢复布局、目录和焦点，重新启动 Shell。私密标签与外部命令跳过保存。可从命令面板预览和导入 Anvil 的 JSON 快照与 Forge 的 tab 记录，保留分屏、焦点、模式、私密与置顶设置。单次最多导入 32 个标签，每标签最多 16 个窗格，合并后最多 64 个窗格。不会执行原快照中的命令。 |
 | 托管命令行 | 部分支持 | 通过本地 tmux 分离、筛选和接回 Temper 创建的会话。相同名称的 `--jterm-*` 参数只查询本机 Temper 会话。 |
 | SSH | 部分支持 | 可选 OpenSSH 主机别名或填写用户、主机和端口。可用 GIO SFTP 只读浏览目录和预览最多 256 KiB 的 UTF-8 文本。可选 OpenSSH 连接复用，主连接空闲保留 120 秒。开启重连后，仅在确认主套接字消失且 SSH 返回 255 时按 2、4、8 秒间隔使用 BatchMode 重试，无法恢复远端已退出的进程。测试使用模拟客户端。 |
 | AI 和 Agent Workspace | 部分支持 | 支持 OpenAI、Anthropic 和 Ollama 对话，审阅后可插入单行命令。对话可手动保存、搜索、归档、恢复和删除。本地任务可逐项审阅、批准、排队、停止和验证，按工作目录保存列表。共享任务编排和完整 Shell Agent 尚未对齐。 |
-| Eva | 部分支持 | 本地 ASCII 角色、跟随鼠标、任务状态和十段表演。尚未接入 Shared Eva 协调器、共享记忆和项目计划移交。 |
+| Eva | 部分支持 | 本地 ASCII 角色、跟随鼠标、任务状态和十段表演。Shared Eva 支持 v1 基础协议、位置与输入状态、召回、皮肤、动效及窗口撤回。已用本机模拟协调器验证 GTK 像素与消息。未连接真实协调器，未验证实际跨窗口交接。尚不支持共享记忆和项目计划移交。 |
 | Vim9 IDE | 部分支持 | `--ide` 和 `Ctrl+Alt+I` 在 VTE 中启动 Vim。GTK 工具栏支持快速打开、项目搜索、netrw 侧栏、保存、分屏、缓冲区和 quickfix 导航，可手动启动异步构建并跳转到报错位置。Vim 9 的普通缓冲区可通过私有套接字同步给 GTK/Pango，原生绘制文本、光标和语法颜色。可视模式、弹窗、折叠、多窗口等仍由 VTE 显示。 |
-| JWM 远程桌面 | 部分支持 | 通过 `jwm-remote session` 调用独立查看器，支持 X11 和 Wayland、选择来源、帧率和分辨率、显式请求键鼠控制。未集成剪贴板和嵌入式查看器。测试使用本地模拟程序。 |
+| JWM 远程桌面 | 部分支持 | 通过 `jwm-remote session` 调用独立查看器，支持 X11 和 Wayland、选择来源、帧率和分辨率、显式请求键鼠控制。X11 可选嵌入式查看器和受控剪贴板，Wayland 可在主机允许时申请和释放控制。测试使用本地模拟程序，未连接真实桌面。 |
 | JWM 手机配对 | 待实现 | [上游手机协议 v1](https://github.com/beamiter/forge/blob/ed9ca47c0c19d3f7c9ea5288aa12f9bf5049e2df/vendor/terminal_remote/wire.rs) 只识别五个应用。使用 Temper 的独立标识需要代理程序同时支持它。 |
 | 终端多媒体 | 部分支持 | 本地 Shell 可用 SIXEL（VTE 缺少支持时由 C++ 解码）、Kitty 直接传输 PNG、RGB、RGBA 和 OSC 1337 内联图片、GIF、MP4、WebM。内联文件解码后最多 4 MiB，视频静音预览最长 120 秒。历史导出保留占位文字。尚不支持 Kitty 共享内存、完整定位协议和视频音轨。显式外部命令、SSH、IDE 和安全模式直接使用 VTE。 |
 
 ## 验收步骤
 
-1. 在仓库根目录执行 `make -j4`、`xvfb-run -a make check`、`make check-gui`。后两步需要 Xvfb 和 xauth，窗口测试另需 xdotool。测试覆盖范围见 [tests](../tests/)。
+1. 在仓库根目录执行 `make -j4`、`xvfb-run -a make check`、`make check-gui`。后两步需要 Xvfb 和 xauth，窗口测试另需 xdotool。执行 `python3 tests/eva_host.py` 运行独立的共享伙伴窗口测试。测试覆盖范围见 [tests](../tests/)。
 2. 用 `build/temper --mode block --no-restore` 启动，逐条执行 `echo before`、`echo after`、`false`。每次等提示符返回再继续。按 `Ctrl+Shift+X` 检查失败定位，再按 `Ctrl+Shift+G`，仅勾选前两条并比较。导出 JSON 后检查两条记录的顺序及内容。
 3. 按 `Ctrl+Shift+E` 和 `Ctrl+Shift+D` 创建三个窗格，用 `Ctrl+Shift+Z` 放大并恢复。关闭窗口后执行 `build/temper --list-windows --ids`，用返回的编号替换 `build/temper --inspect-window ID --json --layouts` 中的 `ID`，核对布局。
 4. 安装 tmux 后执行 `build/temper --manage --title demo bash`。在新窗口里执行 `export TEST_VALUE=42`，按 `Ctrl+]` 分离。回到原终端执行 `build/temper --jterm-reattach --pick --filter demo`，选择该会话。执行 `echo "$TEST_VALUE"` 应显示 `42`，最后执行 `exit` 结束测试会话。

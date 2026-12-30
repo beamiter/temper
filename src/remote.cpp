@@ -1,6 +1,9 @@
 #include "remote.hpp"
+#include "remote_embed.hpp"
 #include "ui.hpp"
 #include <algorithm>
+#include <charconv>
+#include <iomanip>
 #include <json-glib/json-glib.h>
 #include <memory>
 #include <sstream>
@@ -9,6 +12,18 @@ namespace temper {
 using namespace std;
 using namespace ui;
 namespace {
+constexpr const char *modes[] = {"text", "text-images", "all"};
+constexpr const char *mode_labels[] = {"Text", "Text and images", "Text, images and files", nullptr};
+constexpr const char *directions[] = {"from-host", "to-host", "both"};
+constexpr const char *direction_labels[] = {"From host", "To host", "Both ways", nullptr};
+constexpr auto file_limit = "2147483648";
+bool enabled(GtkWidget *button) {
+    return gtk_check_button_get_active(GTK_CHECK_BUTTON(button));
+}
+guint selected(GtkWidget *menu) {
+    auto index = gtk_drop_down_get_selected(GTK_DROP_DOWN(menu));
+    return index < 3 ? index : 0;
+}
 JsonNode *member(JsonObject *object, const char *key) {
     return object ? json_object_get_member(object, key) : nullptr;
 }
@@ -38,6 +53,45 @@ optional<uint32_t> unsigned_value(JsonNode *node) {
 }
 uint32_t number(JsonObject *object, const char *key) {
     return unsigned_value(member(object, key)).value_or(0);
+}
+bool flag(JsonObject *object, const char *key) {
+    auto *value = member(object, key);
+    return value && json_node_get_value_type(value) == G_TYPE_BOOLEAN && json_node_get_boolean(value);
+}
+// Counts are decimal strings in protocol v1, including values larger than INT64_MAX.
+string bytes(JsonObject *object, const char *key) {
+    auto text = field(object, key);
+    uint64_t value{};
+    auto end = text.data() + text.size();
+    auto result = from_chars(text.data(), end, value);
+    return result.ec == errc{} && result.ptr == end ? to_string(value) : "";
+}
+string clipboard_status(JsonObject *object) {
+    if (!object)
+        return {};
+    auto mode = field(object, "mode"), direction = field(object, "direction");
+    auto limit = bytes(object, "file_limit_bytes");
+    if (limit.empty())
+        return {};
+    if (mode.empty() && direction.empty())
+        return "Clipboard off";
+    auto m = find(begin(modes), end(modes), mode);
+    auto d = find(begin(directions), end(directions), direction);
+    if (m == end(modes) || d == end(directions))
+        return {};
+    string text = string("Clipboard · ") + mode_labels[m - modes] + " · " + direction_labels[d - directions];
+    if (mode == "all")
+        text += " · File limit " + (limit == file_limit ? "2 GiB" : limit + " bytes");
+    if (auto *transfer = nested(object, "transfer")) {
+        auto kind = field(transfer, "kind"), way = field(transfer, "direction");
+        auto done = bytes(transfer, "bytes_processed"), total = bytes(transfer, "total_bytes");
+        if ((kind == "image" || kind == "files") && (way == "from-host" || way == "to-host") &&
+            !done.empty() && !total.empty()) {
+            text += way == "from-host" ? "\nReceiving " : "\nSending ";
+            text += kind + " · " + done + " / " + total + " bytes processed";
+        }
+    }
+    return text;
 }
 string quote(const string &value) {
     auto *node = json_node_new(JSON_NODE_VALUE);
@@ -76,6 +130,27 @@ optional<ViewerUpdate> parse_viewer_event(const string &line) {
         return nullopt;
     if (auto *error = nested(object, "failure"))
         update.detail = field(error, "category");
+    auto wayland = field(object, "wayland_input");
+    auto managed = flag(object, "wayland_source_control");
+    if (update.state == "viewing" || update.state == "waiting_for_presentation")
+        update.clipboard = clipboard_status(nested(object, "clipboard"));
+    if (update.state == "viewing") {
+        update.can_release = flag(object, "input_grabbed") || wayland == "active";
+        update.can_request = wayland == "available" && managed;
+        if (wayland == "active")
+            update.input = managed ? "Wayland input authorized" : "Wayland input authorized · Fixed source";
+        else if (wayland == "pending")
+            update.input = "Waiting for Wayland input authorization…";
+        else if (wayland == "releasing")
+            update.input = "Releasing Wayland input…";
+        else if (update.can_release)
+            update.input = "Input captured · Move out of the image to release";
+        else if (wayland.empty() && member(object, "input_grabbed") &&
+                 json_node_get_value_type(member(object, "input_grabbed")) == G_TYPE_BOOLEAN)
+            update.input = "Click the viewer to take control";
+        else
+            update.input = "Viewing only";
+    }
     if (auto *catalog = nested(object, "catalog")) {
         update.current = number(catalog, "source_id");
         update.session = field(catalog, "session_id");
@@ -89,13 +164,19 @@ optional<ViewerUpdate> parse_viewer_event(const string &line) {
                     continue;
                 auto *entry = json_node_get_object(n);
                 auto label = field(entry, "label");
-                if (auto id = unsigned_value(member(entry, "source_id")); id && !label.empty())
+                if (auto id = unsigned_value(member(entry, "source_id"));
+                    id && !label.empty() && (wayland.empty() || managed || *id == update.current))
                     update.sources.push_back({*id, label});
             }
         }
     }
     if (auto *metrics = nested(object, "metrics"); metrics && update.detail.empty()) {
         auto *frame = nested(metrics, "last_decoded_frame");
+        auto *epoch = member(frame, "source_epoch");
+        if ((member(metrics, "session_id") && field(metrics, "session_id") != update.session) ||
+            (epoch && (json_node_get_value_type(epoch) != G_TYPE_INT64 ||
+                       to_string(json_node_get_int(epoch)) != update.epoch)))
+            return update;
         ostringstream out;
         out << field(frame, "codec") << "  ";
         if (auto *size = member(frame, "encoded_dimensions"); size && JSON_NODE_HOLDS_ARRAY(size)) {
@@ -112,6 +193,18 @@ optional<ViewerUpdate> parse_viewer_event(const string &line) {
         auto ms = (kind == G_TYPE_INT64 || kind == G_TYPE_DOUBLE) ? json_node_get_double(elapsed) : 0.;
         if (ms > 0)
             out << number(metrics, "presented_frames") * 1000. / ms << " fps";
+        auto timing = [&](const char *name, const char *caption) {
+            auto *mean = member(nested(metrics, name), "mean");
+            auto type = mean ? json_node_get_value_type(mean) : G_TYPE_INVALID;
+            if (type == G_TYPE_DOUBLE || type == G_TYPE_INT64)
+                out << " · " << caption << " " << fixed << setprecision(1) << json_node_get_double(mean)
+                    << " ms";
+        };
+        timing("decode_ms", "Decode");
+        timing("presentation_completion_ms", "Display");
+        auto path = field(metrics, "last_presentation_path");
+        if (!path.empty())
+            out << " · " << path;
         update.detail = out.str();
     }
     return update;
@@ -120,7 +213,9 @@ optional<ViewerUpdate> parse_viewer_event(const string &line) {
 namespace {
 struct Viewer {
     GtkWidget *options{}, *address{}, *key{}, *backend{}, *scale{}, *control{}, *retry{}, *start{}, *stop{},
-        *status{}, *metrics{}, *sources{}, *change{}, *release{};
+        *status{}, *metrics{}, *sources{}, *change{}, *release{}, *ask{}, *input_status{}, *gestures{},
+        *clipboard{}, *clipboard_options{}, *mode{}, *direction{}, *warning{}, *summary{}, *embed{}, *area{};
+    RemoteEmbed holder;
     GSubprocess *child = nullptr;
     guint timer = 0;
     uint32_t request = 0;
@@ -128,12 +223,48 @@ struct Viewer {
     ViewerUpdate latest;
     ~Viewer() { disconnect(); }
     void message(const string &text) { gtk_label_set_text(GTK_LABEL(status), text.c_str()); }
+    void refresh_options() {
+        bool x11 = selected(backend) == 0;
+        bool reconnect = x11 && !enabled(control) && !enabled(clipboard);
+        bool can_gesture = !x11 && enabled(control);
+        visible(gestures, can_gesture);
+        visible(retry, reconnect);
+        if (!reconnect)
+            gtk_check_button_set_active(GTK_CHECK_BUTTON(retry), false);
+        if (!can_gesture)
+            gtk_check_button_set_active(GTK_CHECK_BUTTON(gestures), false);
+        visible(embed, x11 && RemoteEmbed::available(area));
+        visible(clipboard, x11);
+        visible(clipboard_options, x11 && enabled(clipboard) && !child);
+        string text = "The host must allow clipboard sharing.";
+        if (selected(mode) == 2)
+            text += " File limit 2 GiB.";
+        if (selected(direction) != 0)
+            text += " Sending can share your current local clipboard.";
+        gtk_label_set_text(GTK_LABEL(warning), text.c_str());
+    }
     void sensitivity() {
         gtk_widget_set_sensitive(options, !child);
+        bool embedded = child && enabled(embed) && selected(backend) == 0;
+        visible(options, !embedded);
+        visible(area, embedded);
         gtk_widget_set_sensitive(start, !child);
         gtk_widget_set_sensitive(stop, child != nullptr);
-        gtk_widget_set_sensitive(change, child && !latest.sources.empty());
-        gtk_widget_set_sensitive(release, child && gtk_check_button_get_active(GTK_CHECK_BUTTON(control)));
+        bool switchable = child && latest.sources.size() > 1;
+        gtk_widget_set_sensitive(change, switchable);
+        gtk_widget_set_sensitive(sources, switchable);
+        bool requestable = child && enabled(control) && selected(backend) == 1 && latest.can_request &&
+                           any_of(latest.sources.begin(), latest.sources.end(),
+                                  [&](auto &item) { return item.id == latest.current; });
+        visible(ask, requestable);
+        gtk_widget_set_sensitive(ask, requestable);
+        visible(release, !requestable);
+        gtk_widget_set_sensitive(release, child && latest.can_release);
+        visible(summary, child && enabled(clipboard));
+        gtk_label_set_text(GTK_LABEL(summary), latest.clipboard.empty() ? "Clipboard status unavailable"
+                                                                        : latest.clipboard.c_str());
+        gtk_label_set_text(GTK_LABEL(input_status), latest.input.c_str());
+        visible(input_status, !latest.input.empty());
     }
     void disconnect() {
         if (timer) {
@@ -143,6 +274,7 @@ struct Viewer {
         if (!child)
             return;
         g_output_stream_close(g_subprocess_get_stdin_pipe(child), nullptr, nullptr);
+        holder.close();
         // EOF tells the helper to detach and release any input grab. Bound
         // teardown in case a helper stops responding.
         g_subprocess_wait_async(
@@ -166,22 +298,32 @@ struct Viewer {
     }
     void finish(const string &info) {
         disconnect();
+        for (auto *option : {control, clipboard, retry})
+            gtk_check_button_set_active(GTK_CHECK_BUTTON(option), false);
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(mode), 0);
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(direction), 0);
         message(info);
         gtk_label_set_text(GTK_LABEL(metrics), "");
         gtk_drop_down_set_model(GTK_DROP_DOWN(sources), nullptr);
+        refresh_options();
         sensitivity();
     }
-    void send(bool switch_source) {
-        if (!child)
+    void send(GtkWidget *action) {
+        if (!child || !gtk_widget_is_sensitive(action))
             return;
         auto text = string("{\"request\":") + to_string(++request);
-        if (switch_source) {
-            auto i = gtk_drop_down_get_selected(GTK_DROP_DOWN(sources));
-            if (i >= latest.sources.size())
-                return;
-            text += ",\"command\":\"select_source\",\"selection\":{\"session_id\":" + quote(latest.session) +
-                    ",\"source_epoch\":" + quote(latest.epoch) +
-                    ",\"source_id\":" + to_string(latest.sources[i].id) + "}";
+        if (action != release) {
+            // Input authorization applies only to the currently presented source.
+            auto id = latest.current;
+            if (action == change) {
+                auto i = gtk_drop_down_get_selected(GTK_DROP_DOWN(sources));
+                if (i >= latest.sources.size())
+                    return;
+                id = latest.sources[i].id;
+            }
+            text += action == ask ? ",\"command\":\"request_input\"" : ",\"command\":\"select_source\"";
+            text += ",\"selection\":{\"session_id\":" + quote(latest.session) +
+                    ",\"source_epoch\":" + quote(latest.epoch) + ",\"source_id\":" + to_string(id) + "}";
         } else
             text += ",\"command\":\"release_input\"";
         text += "}\n";
@@ -246,34 +388,55 @@ struct Viewer {
         return true;
     }
     void launch() {
+        if (child)
+            return;
         auto host = string(gtk_editable_get_text(GTK_EDITABLE(address)));
         auto path = gtk_editable_get_text(GTK_EDITABLE(key));
         if (host.empty() || host.size() > 1024 || host.find_first_of(" \n\r\t") != string::npos)
             return message("Enter a host address");
-        auto wayland = gtk_drop_down_get_selected(GTK_DROP_DOWN(backend)) == 1;
-        auto input = gtk_check_button_get_active(GTK_CHECK_BUTTON(control));
+        bool wayland = selected(backend) == 1;
+        bool input = enabled(control);
+        bool share = !wayland && enabled(clipboard);
         constexpr const char *scales[] = {"auto", "cpu", "gpu"};
-        vector<const char *> args = {
-            "jwm-remote",       "session",
-            "--viewer-backend", wayland ? "wayland" : "x11",
-            "--scaling",        scales[min(2u, gtk_drop_down_get_selected(GTK_DROP_DOWN(scale)))]};
+        vector<const char *> args = {"jwm-remote",       "session",
+                                     "--viewer-backend", wayland ? "wayland" : "x11",
+                                     "--scaling",        scales[selected(scale)]};
         if (*path)
             args.insert(args.end(), {"--key-file", path});
         if (input)
             args.push_back("--control");
-        if (!input && !wayland && gtk_check_button_get_active(GTK_CHECK_BUTTON(retry)))
+        if (!input && !wayland && !share && enabled(retry))
             args.insert(args.end(), {"--reconnect-attempts", "3"});
+        if (wayland && input && enabled(gestures))
+            args.push_back("--wayland-gestures");
+        if (share) {
+            args.insert(args.end(), {"--clipboard", "--clipboard-mode", modes[selected(mode)],
+                                     "--clipboard-direction", directions[selected(direction)],
+                                     "--clipboard-file-limit", selected(mode) == 2 ? file_limit : "0"});
+        }
+        string xid;
+        if (!wayland && enabled(embed)) {
+            if (!holder.open(area))
+                return message("Cannot create an embedded X11 viewer on this display");
+            xid = holder.xid();
+            args.insert(args.end(), {"--display", gdk_display_get_name(gtk_widget_get_display(area)),
+                                     "--x11-parent-window", xid.c_str()});
+        }
         args.insert(args.end(), {"--", host.c_str(), nullptr});
         child = g_subprocess_newv(args.data(),
                                   GSubprocessFlags(G_SUBPROCESS_FLAGS_STDIN_PIPE |
                                                    G_SUBPROCESS_FLAGS_STDOUT_PIPE |
                                                    G_SUBPROCESS_FLAGS_STDERR_SILENCE),
                                   nullptr);
-        if (!child)
+        if (!child) {
+            holder.close();
             return message("Install jwm-remote with session support");
-        gtk_widget_grab_focus(start);
+        }
         message("Connecting…");
+        gtk_widget_grab_focus(start);
+        refresh_options();
         sensitivity();
+        gtk_widget_grab_focus(stop);
         timer = g_timeout_add(
             100, [](void *data) -> gboolean { return static_cast<Viewer *>(data)->poll(); }, this);
     }
@@ -300,18 +463,55 @@ void remote_desktop(GtkWindow *parent) {
     panel->scale = add(menu, expand(gtk_drop_down_new_from_strings(scales)));
     panel->control =
         add(panel->options, gtk_check_button_new_with_label("Request keyboard and mouse access from host"));
+    panel->gestures = add(panel->options, gtk_check_button_new_with_label("Modifier clicks and dragging"));
+    panel->embed = add(panel->options, gtk_check_button_new_with_label("Embed X11 viewer in this panel"));
+    panel->clipboard = add(panel->options, gtk_check_button_new_with_label("Share clipboard"));
+    panel->clipboard_options = add(panel->options, column());
+    auto *sharing = add(panel->clipboard_options, row());
+    panel->mode = add(sharing, expand(gtk_drop_down_new_from_strings(mode_labels)));
+    panel->direction = add(sharing, expand(gtk_drop_down_new_from_strings(direction_labels)));
+    gtk_widget_set_tooltip_text(panel->mode, "Clipboard content");
+    gtk_widget_set_tooltip_text(panel->direction, "Clipboard direction");
+    panel->warning = add(panel->clipboard_options, label("", "muted"));
+    gtk_label_set_ellipsize(GTK_LABEL(panel->warning), PANGO_ELLIPSIZE_NONE);
+    gtk_label_set_wrap(GTK_LABEL(panel->warning), true);
+    gtk_label_set_max_width_chars(GTK_LABEL(panel->warning), 60);
     panel->retry = add(panel->options,
                        gtk_check_button_new_with_label("Retry view-only X11 connections up to three times"));
-    add(form, label("Clipboard sharing is off. Closing this panel disconnects the viewer.", "muted"));
+    add(form, label("Closing this panel disconnects the viewer.", "muted"));
     auto *controls = add(form, row());
     panel->start = add(controls, styled(button("Connect", [panel] { panel->launch(); }), "suggested-action"));
-    panel->release = add(controls, button("Release input", [panel] { panel->send(false); }));
+    panel->release = add(controls, button("Release input", [panel] { panel->send(panel->release); }));
+    panel->ask = add(controls, button("Request input", [panel] { panel->send(panel->ask); }));
     panel->stop = add(controls, button("Disconnect", [panel] { panel->finish("Disconnected"); }));
     auto *sources = add(form, row());
     panel->sources = add(sources, expand(gtk_drop_down_new(nullptr, nullptr)));
-    panel->change = add(sources, button("Switch source", [panel] { panel->send(true); }));
-    panel->status = add(form, label("Disconnected"));
+    panel->change = add(sources, button("Switch source", [panel] { panel->send(panel->change); }));
+    auto *status = add(form, row(12));
+    panel->status = add(status, label("Disconnected"));
+    panel->input_status = add(status, expand(label("", "muted")));
     panel->metrics = add(form, label("", "caption"));
+    panel->summary = add(form, label("", "caption"));
+    panel->area = add(form, expand(gtk_drawing_area_new(), true));
+    gtk_widget_set_size_request(panel->area, 520, 292);
+    for (auto *option : {panel->backend, panel->mode, panel->direction}) {
+        g_signal_connect(option, "notify::selected",
+                         G_CALLBACK(+[](GtkWidget *widget, GParamSpec *, gpointer p) {
+                             auto *viewer = static_cast<Viewer *>(p);
+                             if (widget == viewer->backend) {
+                                 gtk_check_button_set_active(GTK_CHECK_BUTTON(viewer->control), false);
+                                 gtk_check_button_set_active(GTK_CHECK_BUTTON(viewer->clipboard), false);
+                                 gtk_check_button_set_active(GTK_CHECK_BUTTON(viewer->embed), false);
+                             }
+                             viewer->refresh_options();
+                         }),
+                         panel);
+    }
+    for (auto *option : {panel->control, panel->clipboard})
+        connect(option, "toggled", [panel] { panel->refresh_options(); });
+    connect(panel->address, "activate", [panel] { panel->launch(); });
+    connect(GTK_WIDGET(win), "unrealize", [panel] { panel->disconnect(); });
+    panel->refresh_options();
     panel->sensitivity();
     gtk_window_present(win);
 }

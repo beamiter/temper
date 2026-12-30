@@ -102,6 +102,10 @@ class Window {
     void preview_wallpaper(std::string);
     bool welcome_key(guint keyval);
     void show_eva();
+    void install_eva();
+    void finish_close();
+    void import_session();
+    void append_layout(const RestoreRequest &request, bool imported);
     void save_session();
     bool restore();
     void apply();

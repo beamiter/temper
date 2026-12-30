@@ -77,6 +77,7 @@ Window::Window(GtkApplication *application, Launch request) : launch(std::move(r
     apply();
     gtk_window_present(win);
     gtk_widget_grab_focus(active()->term->widget());
+    install_eva();
     if (!warning.empty())
         notify(warning);
     if (!restored && cfg.show_welcome_on_startup && launch.session && !launch.safe)
@@ -240,12 +241,9 @@ void Window::build() {
                      this);
     gtk_widget_add_controller(GTK_WIDGET(win), keys);
     g_signal_connect(win, "close-request", G_CALLBACK(+[](GtkWindow *, Window *self) -> gboolean {
-                         auto finish = [self] {
-                             self->closing = true;
-                             if (self->launch.session)
-                                 self->save_session();
-                             gtk_window_destroy(self->win);
-                         };
+                         if (self->closing)
+                             return true;
+                         auto finish = [self] { self->finish_close(); };
                          for (auto &tab : self->groups)
                              for (auto &p : tab->panes)
                                  if (p->term->busy()) {

@@ -4,7 +4,7 @@ Temper 是用 C++20、GTK 4 和 VTE 写的 Linux 桌面终端，参考 [Anvil](h
 
 ![Temper 中的命令卡片、Git 状态与 Winter 壁纸](docs/temper.png)
 
-当前版本为 0.2.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Shared Eva、JWM 手机配对、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
+当前版本为 0.3.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Eva 的共享记忆与计划移交、JWM 手机配对、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
 
 ## 构建与安装
 
@@ -50,13 +50,19 @@ make -j4
 
 用 `Open notebook` 打开[示例笔记本](examples/welcome.jtnb.md)。可以逐单元运行，也可以点击 **Run All** 核对目录和脚本后按顺序执行。默认遇到错误继续运行，勾选 **Stop on first failure** 可在第一次失败时停止。
 
+要导入已有窗口，按 Ctrl+Shift+P 搜索 `Import Anvil` 或 `导入窗口布局`，选择快照后点击 **Preview**。核对标签、分屏和目录，点 **Open local tabs** 追加到当前窗口。原始快照保持不变。导入只启动新的本地 Shell，远程会话和正在运行的程序不会一同迁移。
+
+点击 **Eva** 可选择伙伴形象。窗口启动时如指定了 `EVA_COMPANION_SOCKET` 或检测到当前用户的 `jcompanion/eva.sock`，会使用 Shared Eva。也可通过 `TEMPER_EVA=shared` 等待本机协调器，或用 `TEMPER_EVA=local` 选择独立角色。默认未找到协调器时使用独立角色。设置 `eva_companion_enabled = false` 并重启窗口可关闭。
+
+共享模式需要图形会话的 `XDG_SESSION_ID`，只连接本机同一用户的私有套接字。交互通过 **Follow me**、**Stay here**、**Hide** 和 **Recall** 控制。输入、选择文本或阅读历史期间会让出终端区域。窗口关闭时会等协调器确认撤回，有过授权时还需窗口系统提供已显示清空帧的时间戳。协调器离线或桌面不提供时间戳时，关闭可能一直等待。
+
 在本地任务队列中给命令添加验证步骤，逐条审阅并批准后点击启动。**Save list** 按工作目录把命令和验证步骤以明文保存到本机。重新载入后需要再次批准，运行日志与批准状态不会保存。
 
 按 Ctrl+Shift+S 选择主机，可连接交互终端或通过 **Browse files via SFTP** 浏览目录和预览文本。可以单独勾选 OpenSSH 连接复用，再按需开启自动重连。远程主机配置中相应字段为 `multiplex` 和 `reconnect`，默认关闭。重连仅在已观察到的主连接套接字消失且 SSH 异常退出时触发，最多尝试三次，可在倒计时期间取消。重连不会重放输入。
 
 新建本地 Shell 默认显示 SIXEL、Kitty 直接传输的图片，以及 OSC 1337 内联 PNG、JPEG、GIF 和短视频。MP4 与 WebM 静音预览需要 `/usr/bin/ffmpeg`。按 F12 可查看媒体支持情况。在设置里关闭内联媒体或设置 `terminal_media = false` 后，新建窗格直接使用 VTE。
 
-打开命令面板搜索 `Remote desktop` 可启动 JWM 独立查看器。默认只读，剪贴板共享关闭。关闭控制面板会断开查看器。
+打开命令面板搜索 `Remote desktop` 可启动 JWM 独立查看器。默认只读，剪贴板共享关闭。X11 可选嵌入面板，也可单独选择剪贴板内容类型和方向。发送模式会向获准的主机共享本地剪贴板。关闭控制面板会断开查看器。
 
 ## 配置和诊断
 
@@ -98,12 +104,13 @@ temper --jterm-reattach --pick --filter demo
 ## 测试
 
 ```sh
-sudo apt install xvfb xauth xdotool dbus-x11 fonts-dejavu-core
+sudo apt install xvfb xauth xdotool dbus-x11 fonts-dejavu-core fonts-noto-cjk python3 vim ffmpeg
 xvfb-run -a make -j4 check
 make check-gui
+python3 tests/eva_host.py
 ```
 
-测试包含真实交互式 Bash、命令历史、配置与恢复、四种 Shell 补全入口、查找与提取、输出比较和导出、笔记本、工作流、壁纸、嵌套分屏、对话库和任务列表。Vim 测试检查语法着色、编辑和保存。媒体测试检查图像像素与帧更新。SSH 使用模拟客户端，SFTP 使用本地文件样例，JWM 使用模拟查看器。图形测试使用独立的用户目录。
+测试包含真实交互式 Bash、命令历史、配置与恢复、四种 Shell 补全入口、查找与提取、输出比较和导出、笔记本、工作流、壁纸、嵌套分屏、对话库和任务列表。Vim 测试检查语法着色、编辑和保存。媒体测试检查图像像素与帧更新。SSH 使用模拟客户端，SFTP 使用本地文件样例，JWM 使用模拟查看器。Shared Eva 测试通过私有模拟协调器检查输入隐私、几何区域、撤回和画面像素。图形测试使用独立的用户目录。
 
 ## 许可证
 

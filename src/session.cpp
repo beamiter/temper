@@ -1,3 +1,4 @@
+#include "session_import.hpp"
 #include "window.hpp"
 
 #include <algorithm>
@@ -76,17 +77,9 @@ Slot *writable_slot(GtkWindow *win) {
 // The INI format is flat. A preorder stream of split and leaf records encodes
 // each tree. Validate every record and bound the total shell count before
 // constructing any GTK widgets or launching even the first shell.
-struct Node {
-    string type, cwd;
-    int position = 0;
-    bool active = false;
-};
-struct Page {
-    string name;
-    bool pinned = false, marked = false, zoom = false, active = false;
-    vector<Node> nodes;
-};
-using Snapshot = vector<Page>;
+using session::Node;
+using session::Page;
+using session::Snapshot;
 using Ini = unique_ptr<GKeyFile, decltype(&g_key_file_unref)>;
 
 bool plain(const string &s, size_t limit) {
@@ -418,13 +411,37 @@ bool Window::restore() {
     if (!request)
         return false;
     attach(win, move(request->slot));
-    auto pages = move(request->pages);
+    append_layout(*request, false);
+    request->pages.clear();
+    return true;
+}
+
+void Window::import_session() {
+    if (launch.safe || closing)
+        return;
+    session::choose_layout(win, [this](session::Preview preview) {
+        if (launch.safe || closing)
+            return;
+        size_t count = preview.panes;
+        for (const auto &tab : groups)
+            count += tab->panes.size();
+        if (count > max_panes)
+            return notify("The combined window would exceed 64 panes. Close some panes and try again.");
+        RestoreRequest request;
+        request.pages = move(preview.pages);
+        append_layout(request, true);
+        dirty = true;
+    });
+}
+
+void Window::append_layout(const RestoreRequest &request, bool imported) {
     Tab *selected = nullptr;
-    for (auto &page : pages) {
+    for (const auto &page : request.pages) {
         auto *tab = make_tab();
         tab->custom = page.name;
         tab->pinned = page.pinned;
         tab->marked = page.marked;
+        tab->privacy = page.privacy;
         if (!selected || page.active)
             selected = tab;
         auto node = page.nodes.begin();
@@ -440,9 +457,10 @@ bool Window::restore() {
                 return split;
             }
             error_code ec;
-            if (!filesystem::is_directory(n.cwd, ec) || access(n.cwd.c_str(), X_OK))
-                n.cwd = launch.cwd;
-            auto *p = make_pane(tab, launch.mode.empty() ? n.type : launch.mode, n.cwd, {});
+            auto dir = n.cwd;
+            if (!imported && (!filesystem::is_directory(dir, ec) || access(dir.c_str(), X_OK)))
+                dir = launch.cwd;
+            auto *p = make_pane(tab, imported || launch.mode.empty() ? n.type : launch.mode, dir, {});
             if (n.active)
                 tab->current = p;
             return p->root;
@@ -452,7 +470,8 @@ bool Window::restore() {
         if (page.zoom && tab->panes.size() > 1)
             zoom();
     }
+    if (imported)
+        stable_partition(groups.begin(), groups.end(), [](const auto &tab) { return tab->pinned; });
     focus(selected->current);
-    return true;
 }
 } // namespace temper

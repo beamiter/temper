@@ -1,5 +1,7 @@
 // Local expressions and compact artwork adapted from the companion-host
 // expression catalogue vendored by Forge (MIT OR Apache-2.0).
+#include "eva_frames.hpp"
+#include "eva_link.hpp"
 #include "window.hpp"
 #include <algorithm>
 #include <array>
@@ -200,6 +202,249 @@ void perform(GtkWindow *parent, int id, unsigned skin) {
     gtk_window_present(window);
 }
 
+constexpr const char *shared_id = "temper-shared-eva";
+constexpr const char *skin_ids[] = {"cat", "fox", "robot", "ghost", "cursor", "beetle", "night", "stardust"};
+constexpr const char *motion_ids[] = {"full", "calm", "static"};
+
+unsigned option(const auto &values, const string &value) {
+    auto it = std::ranges::find(values, value);
+    return it == std::end(values) ? 0 : unsigned(it - std::begin(values));
+}
+
+bool shared_requested() {
+    auto *setting = g_getenv("TEMPER_EVA");
+    if (setting && string_view(setting) == "local")
+        return false;
+    if ((setting && string_view(setting) == "shared") || g_getenv("EVA_COMPANION_SOCKET"))
+        return true;
+    auto *runtime = g_getenv("XDG_RUNTIME_DIR");
+    return runtime && g_file_test((string(runtime) + "/jcompanion/eva.sock").c_str(), G_FILE_TEST_EXISTS);
+}
+
+// A single native overlay belongs to the window. Terminal contents, keystrokes
+// and selection text are never passed to the companion.
+struct SharedResident {
+    GtkWindow *win;
+    GtkWidget *area = gtk_drawing_area_new();
+    EvaLink link;
+    EvaFrames frames{area};
+    std::function<VteTerminal *()> terminal;
+    PangoLayout *layout = gtk_widget_create_pango_layout(area, nullptr);
+    guint timer{};
+    gint64 active_until{};
+    bool dragging{}, closing{};
+    string shown, clearing, art;
+    EvaRect position{};
+    explicit SharedResident(GtkWindow *parent) : win(parent) {
+        auto *font = pango_font_description_from_string("Monospace Bold 10");
+        pango_layout_set_font_description(layout, font);
+        pango_font_description_free(font);
+        gtk_widget_set_can_target(area, false);
+        gtk_widget_set_focusable(area, false);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(area), GTK_ACCESSIBLE_PROPERTY_LABEL, "Shared Eva", -1);
+        gtk_drawing_area_set_draw_func(
+            GTK_DRAWING_AREA(area),
+            +[](GtkDrawingArea *, cairo_t *cr, int w, int h, gpointer data) {
+                static_cast<SharedResident *>(data)->draw(cr, w, h);
+            },
+            this, nullptr);
+        auto *input = gtk_event_controller_legacy_new();
+        gtk_event_controller_set_propagation_phase(input, GTK_PHASE_CAPTURE);
+        g_signal_connect(
+            input, "event",
+            G_CALLBACK(+[](GtkEventControllerLegacy *, GdkEvent *event, SharedResident *s) -> gboolean {
+                switch (gdk_event_get_event_type(event)) {
+                case GDK_BUTTON_PRESS:
+                case GDK_TOUCH_BEGIN:
+                    s->dragging = true;
+                    break;
+                case GDK_BUTTON_RELEASE:
+                case GDK_TOUCH_END:
+                case GDK_TOUCH_CANCEL:
+                case GDK_GRAB_BROKEN:
+                    s->dragging = false;
+                    break;
+                case GDK_KEY_PRESS:
+                case GDK_SCROLL:
+                    s->active_until = g_get_monotonic_time() + 650000;
+                    break;
+                default:
+                    break;
+                }
+                return false;
+            }),
+            this);
+        gtk_widget_add_controller(GTK_WIDGET(win), input);
+    }
+    ~SharedResident() {
+        if (timer)
+            g_source_remove(timer);
+        g_object_unref(layout);
+    }
+    void draw(cairo_t *cr, int width, int height) {
+        if (!shown.empty()) {
+            if (shown != link.key() || closing || !terminal() || position.x + position.width > width ||
+                position.y + position.height > height)
+                return;
+            cairo_rectangle(cr, position.x, position.y, position.width, position.height);
+            cairo_clip(cr);
+            cairo_set_source_rgba(cr, .07, .11, .17, .93);
+            cairo_paint(cr);
+            cairo_set_source_rgb(cr, 1, .81, .59);
+            cairo_move_to(cr, position.x + 5, position.y + 4);
+            pango_cairo_show_layout(cr, layout);
+        }
+        if (!shown.empty() || !clearing.empty())
+            frames.painted();
+    }
+    string expression(bool compact) const {
+        auto pose = link.pose();
+        const char *eyes = "o w o";
+        if (pose == "working" || pose == "thinking")
+            eyes = "> . >";
+        else if (pose == "sleeping" || pose == "sleepy")
+            eyes = "- o -";
+        else if (pose == "happy" || pose == "celebrating")
+            eyes = "^ w ^";
+        else if (pose == "worried" || pose == "failed")
+            eyes = "x _ x";
+        else if (moving() && link.motion() != "static" &&
+                 (g_get_monotonic_time() / 1000) % (link.motion() == "calm" ? 6900 : 3600) < 160)
+            eyes = "- . -";
+        return portrait(option(skin_ids, link.skin()), eyes, compact);
+    }
+    EvaRect geometry() {
+        const int w = gtk_widget_get_width(area), h = gtk_widget_get_height(area);
+        EvaRect viewport{0, 0, double(std::max(w, 1)), double(std::max(h, 1))};
+        auto *v = closing ? nullptr : terminal();
+        const bool focused = v && gtk_window_is_active(win) && gtk_widget_has_focus(GTK_WIDGET(v));
+        const bool active = g_get_monotonic_time() < active_until;
+        const bool selecting = dragging || (v && vte_terminal_get_has_selection(v));
+        link.focus(focused);
+        link.input(active, selecting);
+        auto hide = [&] {
+            link.geometry(viewport, {}, {viewport});
+            return EvaRect{};
+        };
+        graphene_rect_t rect{};
+        if (!focused || active || selecting || !gtk_widget_get_mapped(area) ||
+            !gtk_widget_compute_bounds(GTK_WIDGET(v), area, &rect))
+            return hide();
+        auto *adj = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(v));
+        if (!adj || gtk_adjustment_get_value(adj) + gtk_adjustment_get_page_size(adj) + .5 <
+                        gtk_adjustment_get_upper(adj))
+            return hide();
+        double left = std::max(0., std::ceil(double(rect.origin.x))) + 12;
+        double top = std::max(0., std::ceil(double(rect.origin.y))) + 12;
+        double right = std::min(double(w), std::floor(double(rect.origin.x + rect.size.width))) - 24;
+        double bottom = std::min(double(h), std::floor(double(rect.origin.y + rect.size.height))) - 14;
+        if (right <= left || bottom <= top)
+            return hide();
+        // The four outer bands protect headers, other panes and scrollbars.
+        std::vector<EvaRect> exclude{{0, 0, viewport.width, top},
+                                     {0, bottom, viewport.width, h - bottom},
+                                     {0, top, left, bottom - top},
+                                     {right, top, w - right, bottom - top}};
+        long row = 0;
+        vte_terminal_get_cursor_position(v, nullptr, &row);
+        auto ch = vte_terminal_get_char_height(v);
+        if (ch <= 0)
+            return hide();
+        auto cy = rect.origin.y + (row - gtk_adjustment_get_value(adj)) * ch;
+        auto prompt_top = std::clamp(cy - 1.5 * ch, top, bottom),
+             prompt_bottom = std::clamp(cy + 2.5 * ch, top, bottom);
+        if (prompt_top < prompt_bottom)
+            exclude.push_back({left, prompt_top, right - left, prompt_bottom - prompt_top});
+        for (bool compact : {false, true}) {
+            string next = expression(compact);
+            if (next != pango_layout_get_text(layout))
+                pango_layout_set_text(layout, next.c_str(), -1);
+            int tw, th;
+            pango_layout_get_pixel_size(layout, &tw, &th);
+            double bw = tw + 12, bh = th + 10;
+            if (bw > right - left)
+                continue;
+            for (double y : {top, bottom - bh}) {
+                if (y < top || y + bh > bottom || (y < prompt_bottom && y + bh > prompt_top))
+                    continue;
+                EvaRect candidate{right - bw, y, bw, bh};
+                link.geometry(viewport, {candidate}, std::move(exclude));
+                return candidate;
+            }
+        }
+        return hide();
+    }
+    bool update() {
+        auto candidate = geometry();
+        link.tick();
+        if (closing && link.cleared_to_close()) {
+            timer = 0;
+            gtk_window_destroy(win);
+            return false;
+        }
+        auto body = candidate.width > 0 ? link.key() : string{};
+        auto clear = link.pending_key();
+        if (clear.empty() && link.retiring())
+            clear = clearing;
+        auto text = body.empty() ? string{} : string(pango_layout_get_text(layout));
+        if (body != shown || clear != clearing || text != art || (!body.empty() && candidate != position)) {
+            shown = std::move(body);
+            clearing = std::move(clear);
+            art = std::move(text);
+            position = candidate;
+            frames.expect(shown, clearing);
+            gtk_widget_queue_draw(area);
+        }
+        frames.poll([this](const string &key, bool cleared, uint64_t serial) {
+            if (cleared)
+                link.retired(key, serial);
+            else
+                link.presented(key);
+        });
+        return true;
+    }
+    void menu() {
+        auto *box = pad(column(12), 20);
+        auto *d = dialog(win, "Shared Eva", 445, -1, box);
+        add(box, label("Shared Eva", "title"));
+        auto *status = add(box, label(link.status(), "muted"));
+        gtk_label_set_ellipsize(GTK_LABEL(status), PANGO_ELLIPSIZE_NONE);
+        gtk_label_set_wrap(GTK_LABEL(status), true);
+        auto *buttons = add(box, row());
+        for (auto [name, mode] :
+             {std::pair{"Follow me", "follow_me"}, {"Stay here", "stay_here"}, {"Hide", "hidden"}})
+            add(buttons, button(name, [this, d, mode] {
+                    link.presence(mode);
+                    gtk_window_destroy(d);
+                }));
+        add(buttons, button("Recall", [this, d] {
+                gtk_window_destroy(d);
+                link.recall();
+            }));
+        const char *motions[] = {"Full", "Calm", "Static", nullptr};
+        auto *opts = add(box, row());
+        auto *skin = add(opts, expand(gtk_drop_down_new_from_strings(skins)));
+        auto *motion = add(opts, expand(gtk_drop_down_new_from_strings(motions)));
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(skin), option(skin_ids, link.skin()));
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(motion), option(motion_ids, link.motion()));
+        add(opts, button("Apply", [this, d, skin, motion] {
+                auto s = gtk_drop_down_get_selected(GTK_DROP_DOWN(skin));
+                auto m = gtk_drop_down_get_selected(GTK_DROP_DOWN(motion));
+                if (s < std::size(skin_ids) && m < std::size(motion_ids))
+                    link.appearance(skin_ids[s], motion_ids[m]);
+                gtk_window_destroy(d);
+            }));
+        gtk_widget_set_sensitive(buttons, link.ready());
+        gtk_widget_set_sensitive(opts, link.ready());
+        add(box, button("Return to terminal", [d] { gtk_window_destroy(d); }));
+        gtk_window_present(d);
+    }
+};
+
+SharedResident *shared(GtkWidget *workspace) {
+    return static_cast<SharedResident *>(g_object_get_data(G_OBJECT(workspace), shared_id));
+}
+
 struct Resident {
     GtkWidget *badge{};
     bool follow = false, show = true;
@@ -209,9 +454,47 @@ struct Resident {
 };
 } // namespace
 
+void Window::install_eva() {
+    if (launch.safe || !cfg.eva_companion_enabled || !shared_requested())
+        return;
+    auto *pet = new SharedResident(win);
+    pet->terminal = [this]() -> VteTerminal * {
+        auto *p = active();
+        if (closing || welcome || !p || current->privacy || p->external || p->index >= 0 ||
+            !cfg.eva_companion_enabled || gtk_widget_get_visible(toast) || p->term->busy())
+            return nullptr;
+        return p->term->vte;
+    };
+    g_object_set_data_full(G_OBJECT(workspace), shared_id, pet,
+                           [](void *ptr) { delete static_cast<SharedResident *>(ptr); });
+    gtk_overlay_add_overlay(GTK_OVERLAY(workspace), pet->area);
+    gtk_overlay_set_measure_overlay(GTK_OVERLAY(workspace), pet->area, false);
+    pet->timer = g_timeout_add(
+        50, [](gpointer data) -> gboolean { return static_cast<SharedResident *>(data)->update(); }, pet);
+}
+
+void Window::finish_close() {
+    if (closing)
+        return;
+    closing = true;
+    if (launch.session)
+        save_session();
+    if (auto *pet = shared(workspace)) {
+        pet->closing = true;
+        pet->link.withdraw();
+        if (!pet->link.cleared_to_close()) {
+            notify("Waiting for Shared Eva to confirm this window is clear");
+            return;
+        }
+    }
+    gtk_window_destroy(win);
+}
+
 void Window::show_eva() {
     if (launch.safe || !cfg.eva_companion_enabled)
         return notify("Eva is disabled");
+    if (auto *coordinator = shared(workspace))
+        return coordinator->menu();
     auto *pet = static_cast<Resident *>(g_object_get_data(G_OBJECT(workspace), "temper-eva"));
     if (!pet) {
         pet = new Resident;
