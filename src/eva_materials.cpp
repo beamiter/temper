@@ -114,11 +114,10 @@ string read_excerpt(const string &path) {
     return read_local(path, false);
 }
 string Item::display_kind() const {
-    if (kind == "FileExcerpt")
-        return "File excerpt";
-    if (kind == "ConversationExcerpt")
-        return "Conversation excerpt";
-    return kind;
+    auto name = kind == "FileExcerpt"           ? "File excerpt"
+                : kind == "ConversationExcerpt" ? "Conversation excerpt"
+                                                : kind;
+    return truncated ? name + " · Partial" : name;
 }
 size_t Packet::bytes() const {
     size_t result = 0;
@@ -162,7 +161,7 @@ string Packet::encode() const {
         set(o, "kind", item.kind);
         set(o, "text", item.text);
         json_object_set_null_member(o, "source");
-        json_object_set_boolean_member(o, "truncated", false);
+        json_object_set_boolean_member(o, "truncated", item.truncated);
         json_array_add_object_element(array, o);
     }
     auto wire = ui::take(json_to_string(node, false));
@@ -195,7 +194,11 @@ Packet Packet::decode(const string &data, const string &project) {
         if (!JSON_NODE_HOLDS_OBJECT(node))
             throw invalid();
         auto *m = json_node_get_object(node);
-        result.items.push_back({field(m, "kind"), field(m, "label"), field(m, "text")});
+        auto *partial = json_object_get_member(m, "truncated");
+        if (!partial || json_node_get_value_type(partial) != G_TYPE_BOOLEAN)
+            throw invalid();
+        result.items.push_back(
+            {field(m, "kind"), field(m, "label"), field(m, "text"), bool(json_node_get_boolean(partial))});
     }
     // Only accept the exact format written by this editor, including no
     // hidden metadata, fabricated sources or silently truncated materials.

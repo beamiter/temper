@@ -1,5 +1,8 @@
 #include "tasks.hpp"
+#include "eva_dialogue.hpp"
 #include "file_access.hpp"
+#include "task_context.hpp"
+#include "task_evidence.hpp"
 #include "task_review.hpp"
 #include "ui.hpp"
 
@@ -29,6 +32,11 @@ struct Job : TaskDraft {
     Phase phase = Phase::Draft;
     TaskCheck validation = TaskCheck::NotRun;
     TaskObserver observer;
+    task_evidence::Log validation_log;
+    const string run = take(g_uuid_string_random());
+    std::shared_ptr<materials::Packet> context = std::make_shared<materials::Packet>();
+    task_evidence::Origin origin() const { return {name, run, attempts}; }
+    GtkWidget *materials{}, *add_log{};
     task_review::Workspace workspace;
     string fingerprint, accepted;
     bool changed = false, succeeded = false, hidden = false;
@@ -73,6 +81,8 @@ struct Job : TaskDraft {
         gtk_widget_set_tooltip_text(status, message.c_str());
     }
     void set(Phase value, const string &message) {
+        if (phase == Phase::Checking && value != Phase::Checking)
+            validation_log.finish();
         phase = value;
         describe(message);
         gtk_widget_remove_css_class(status, "good");
@@ -120,6 +130,7 @@ struct Queue {
     std::shared_ptr<int> lifetime = std::make_shared<int>(0);
     string cwd;
     OpenTaskShell open_shell;
+    std::weak_ptr<EvaChannel> channel;
     // Stop and a subsequent Start must not allow an old worker to launch a command.
     unsigned revision = 0;
     std::vector<std::unique_ptr<Job>> jobs;
@@ -150,6 +161,10 @@ struct Queue {
             visible(job.card, job.hidden == hidden);
             visible(job.validate, job.can_verify());
             visible(job.actions, job.terminal());
+            bool show_context = job.terminal() && !job.hidden && job.phase != Phase::Skipped;
+            visible(job.materials, show_context);
+            visible(job.add_log, show_context && !job.validation_log.bytes.empty() &&
+                                     !job.validation_log.captured.empty());
             gtk_widget_set_sensitive(job.actions, !current);
             gtk_button_set_label(GTK_BUTTON(job.archive), job.hidden ? "Restore" : "Hide");
             if (job.shell)
@@ -187,6 +202,10 @@ struct Queue {
             if (count <= 0)
                 break;
             auto keep = std::min(limit - current->bytes, size_t(count));
+            if (current->phase == Phase::Checking) {
+                current->validation_log.bytes.append(bytes, keep);
+                current->validation_log.clipped |= keep < size_t(count);
+            }
             if (keep)
                 current->append(take(g_utf8_make_valid(bytes, keep)));
             current->bytes += keep;
@@ -387,6 +406,7 @@ struct Queue {
 
     void begin_check() {
         ++current->attempts;
+        current->validation_log = {};
         gtk_label_set_text(GTK_LABEL(current->number),
                            ("Check " + to_string(current->attempts) + " · ").c_str());
         visible(current->number, true);
@@ -506,6 +526,30 @@ struct Queue {
         gtk_widget_grab_focus(cancel);
     }
 
+    bool context(Job &job, materials::Item item = {}) {
+        if (current || job.hidden || !job.terminal() || job.phase == Phase::Skipped)
+            return false;
+        if (!item.kind.empty() && !task_evidence::append(*job.context, std::move(item))) {
+            say("Open Context and remove a material first. The limit is 16.");
+            return false;
+        }
+        task_context::Transfer transfer;
+        if (auto active = channel.lock(); active && active->active() && !job.context->project.empty()) {
+            transfer = [this, weak = std::weak_ptr(lifetime), id = job.identity,
+                        version = revision](GtkWindow *parent, const materials::Packet &draft) {
+                if (weak.expired() || current || version != revision)
+                    return false;
+                auto *item = find(id);
+                auto original = channel.lock();
+                return item && !item->hidden && item->context.get() == &draft && original &&
+                       original->active() && original->context().project_id == draft.project &&
+                       eva_dialogue_materials(parent, original, draft);
+            };
+        }
+        task_context::show(window, job.name, job.context, std::move(transfer));
+        return true;
+    }
+
     void changes(Job &job) {
         using task_review::Decision;
         auto decision = current ? Decision::None : job.decision();
@@ -526,9 +570,19 @@ struct Queue {
             say(summary + " · " + item->name);
             update();
         };
+        std::function<bool(const task_diff::Snapshot &)> capture;
+        if (!current && !job.hidden && job.terminal()) {
+            capture = [this, weak = std::weak_ptr(lifetime), id = job.identity,
+                       version = revision](const task_diff::Snapshot &snapshot) {
+                if (weak.expired() || current || version != revision || snapshot.patch.empty())
+                    return false;
+                auto *item = find(id);
+                return item && context(*item, task_evidence::diff(item->origin(), snapshot));
+            };
+        }
         task_review::changes(window, job.name, job.workspace,
                              {job.validation, job.fingerprint, job.changed, decision, job.accepted},
-                             std::move(accept));
+                             std::move(accept), std::move(capture));
     }
 
     void review(Job *job) {
@@ -574,6 +628,9 @@ struct Queue {
         static_cast<TaskDraft &>(*job) = std::move(task);
         hidden = false;
         job->identity = ++last_id;
+        job->context->conversation = "temper-" + job->run;
+        if (auto original = channel.lock(); original && original->active() && original->extended())
+            job->context->project = original->context().project_id;
         auto *card = job->card = add(list, styled(column(8), "card"));
         auto *bar = add(card, row(6));
         add(bar, expand(label(to_string(jobs.size()) + "   " + job->name)));
@@ -600,6 +657,13 @@ struct Queue {
                                               "Validate", [this, job] { verify(*job); },
                                               "Review and run only the verification command"));
         job->archive = add(job->actions, button("Hide", [this, job] { archive_job(*job); }));
+        job->materials = add(job->actions, button("Context", [this, job] { context(*job); }));
+        job->add_log = add(job->actions, button("Add captured validation log to context", [this, job] {
+                               const auto &log = job->validation_log;
+                               if (!log.bytes.empty() && !log.captured.empty())
+                                   context(*job, task_evidence::validation(
+                                                     job->origin(), log, job->validation, job->fingerprint));
+                           }));
         job->location = add(card, label("", "monospace"));
         gtk_label_set_selectable(GTK_LABEL(job->location), true);
         gtk_label_set_ellipsize(GTK_LABEL(job->location), PANGO_ELLIPSIZE_MIDDLE);
@@ -764,14 +828,16 @@ Queue *open_queue(GtkWindow *parent, string cwd, OpenTaskShell open = {}) {
 }
 } // namespace
 
-void tasks(GtkWindow *parent, string cwd, OpenTaskShell open) {
-    open_queue(parent, std::move(cwd), std::move(open));
+void tasks(GtkWindow *parent, string cwd, OpenTaskShell open, std::shared_ptr<EvaChannel> channel) {
+    open_queue(parent, std::move(cwd), std::move(open))->channel = channel;
 }
 
-bool queue_task_draft(GtkWindow *parent, string cwd, TaskDraft draft, TaskObserver observer) {
+bool queue_task_draft(GtkWindow *parent, string cwd, TaskDraft draft, TaskObserver observer,
+                      std::shared_ptr<EvaChannel> channel) {
     if (!valid_draft(draft) || !cwd.starts_with('/') || !g_file_test(cwd.c_str(), G_FILE_TEST_IS_DIR))
         return false;
     auto *queue = open_queue(parent, std::move(cwd));
+    queue->channel = channel;
     queue->draft(std::move(draft));
     if (queue->jobs.empty())
         return false;

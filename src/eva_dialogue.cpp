@@ -585,18 +585,29 @@ struct View : enable_shared_from_this<View> {
         }
     }
 };
-} // namespace
 
-void eva_dialogue(GtkWindow *parent, shared_ptr<EvaChannel> channel, string draft) {
+bool open_dialogue(GtkWindow *parent, shared_ptr<EvaChannel> channel, const string &draft,
+                   const materials::Packet *imported) {
     if (!parent || !channel || !channel->active())
-        return;
+        return false;
     auto *windows = gtk_window_get_toplevels();
     for (guint i = 0; i < g_list_model_get_n_items(windows); ++i) {
         g_autoptr(GtkWindow) existing = GTK_WINDOW(g_list_model_get_item(windows, i));
         if (gtk_window_get_transient_for(existing) == parent &&
             g_object_get_data(G_OBJECT(existing), dialog_key)) {
-            gtk_window_present(existing);
-            return;
+            if (!imported)
+                gtk_window_present(existing);
+            return false;
+        }
+    }
+    if (imported) {
+        if (!channel->extended() || imported->project.empty() ||
+            imported->project != channel->context().project_id)
+            return false;
+        try {
+            imported->encode();
+        } catch (const std::exception &) {
+            return false;
         }
     }
     auto v = make_shared<View>(channel);
@@ -725,9 +736,12 @@ void eva_dialogue(GtkWindow *parent, shared_ptr<EvaChannel> channel, string draf
             [weak = weak_ptr(v)](const string &question, materials::Upload &upload) {
                 auto view = weak.lock();
                 return view && view->ask_materials(question, upload);
-            });
-        gtk_notebook_append_page(GTK_NOTEBOOK(book), v->materials_editor->widget(),
-                                 gtk_label_new("Materials"));
+            },
+            imported);
+        int page =
+            gtk_notebook_append_page(v->pages, v->materials_editor->widget(), gtk_label_new("Materials"));
+        if (imported)
+            gtk_notebook_set_current_page(v->pages, page);
     }
     connect(GTK_WIDGET(d), "unrealize", [v] {
         v->closed = true;
@@ -738,6 +752,18 @@ void eva_dialogue(GtkWindow *parent, shared_ptr<EvaChannel> channel, string draf
     v->session.open();
     v->update_turn();
     gtk_window_present(d);
-    gtk_widget_grab_focus(v->draft);
+    if (!imported)
+        gtk_widget_grab_focus(v->draft);
+    return true;
+}
+} // namespace
+
+void eva_dialogue(GtkWindow *parent, shared_ptr<EvaChannel> channel, string draft) {
+    open_dialogue(parent, std::move(channel), draft, nullptr);
+}
+
+bool eva_dialogue_materials(GtkWindow *parent, shared_ptr<EvaChannel> channel,
+                            const materials::Packet &draft) {
+    return open_dialogue(parent, std::move(channel), {}, &draft);
 }
 } // namespace temper

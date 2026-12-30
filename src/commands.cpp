@@ -411,12 +411,15 @@ void Window::setup_commands() {
         }
         bind("toggle_tasks_panel", "Agent Workspace · 本地任务队列", "Ctrl+Alt+Shift+G", [this, local_shell] {
             if (!active()->external && !current->privacy)
-                tasks(win, cwd(), [this, local_shell](const string &dir, int fd) {
-                    if (local_shell())
-                        new_tab("shell", dir, {}, fd);
-                    else
-                        notify("Choose a non-private local shell");
-                });
+                tasks(
+                    win, cwd(),
+                    [this, local_shell](const string &dir, int fd) {
+                        if (local_shell())
+                            new_tab("shell", dir, {}, fd);
+                        else
+                            notify("Choose a non-private local shell");
+                    },
+                    eva_materials_channel(workspace));
             else
                 notify("Choose a non-private local pane");
         });

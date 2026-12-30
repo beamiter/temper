@@ -112,6 +112,9 @@ struct Review : enable_shared_from_this<Review> {
     GtkWidget *refresh{}, *status{}, *notice{}, *counts{}, *ack{}, *submit{}, *hint{};
     GtkTextView *view{};
     function<void(string)> accept;
+    function<bool(const task_diff::Snapshot &)> capture;
+    task_diff::Snapshot shown;
+    GtkWidget *add_diff{}, *capture_error{};
     bool loading = false, closed = false, seen_end = false;
     struct Proof {
         string root, base, head, fingerprint;
@@ -171,6 +174,26 @@ struct Review : enable_shared_from_this<Review> {
                            "Confirm only after reviewing all changes. Files will be checked again.");
     }
 
+    void add_to_context() {
+        if (closed || loading || !capture || shown.patch.empty())
+            return;
+        // The callback can close either window. Keep both the callable and
+        // the displayed bytes alive and block reentrant refresh or approval.
+        loading = true;
+        gtk_widget_set_sensitive(add_diff, false);
+        auto send = exchange(capture, {});
+        bool added = send(shown);
+        if (closed)
+            return;
+        if (added)
+            return gtk_window_destroy(window);
+        capture = std::move(send);
+        loading = false;
+        gtk_widget_set_sensitive(add_diff, true);
+        visible(capture_error, true);
+        schedule();
+    }
+
     void render(task_diff::Snapshot snapshot, bool stale) {
         auto result = conclusion(evidence, snapshot);
         if (!evidence.accepted.empty()) {
@@ -200,9 +223,14 @@ struct Review : enable_shared_from_this<Review> {
         if (!evidence.accepted.empty())
             prefix += "Reviewed     " + evidence.accepted + "\n";
         displayed = proof(snapshot);
+        prefix += "\n";
         if (snapshot.complete && snapshot.patch.empty())
-            snapshot.patch = "No changes since the task started.";
-        display_diff(gtk_text_view_get_buffer(view), prefix + "\n" + snapshot.patch);
+            prefix += "No changes since the task started.";
+        display_diff(gtk_text_view_get_buffer(view), prefix + snapshot.patch);
+        if (capture && !snapshot.patch.empty()) {
+            shown = std::move(snapshot);
+            gtk_widget_set_sensitive(add_diff, true);
+        }
         reset_diff_position(view);
         gtk_widget_set_sensitive(refresh, true);
         loading = false;
@@ -220,6 +248,11 @@ struct Review : enable_shared_from_this<Review> {
         loading = true;
         auto expected = confirm ? displayed : nullopt;
         displayed.reset();
+        if (add_diff) {
+            shown = {};
+            gtk_widget_set_sensitive(add_diff, false);
+            visible(capture_error, false);
+        }
         seen_end = false;
         if (ack) {
             gtk_widget_set_sensitive(ack, false);
@@ -314,7 +347,7 @@ task_diff::Snapshot inspect(const Workspace &workspace) {
 }
 
 void changes(GtkWindow *parent, const string &name, Workspace workspace, Evidence evidence,
-             function<void(string)> accept) {
+             function<void(string)> accept, function<bool(const task_diff::Snapshot &)> capture) {
     auto review = make_shared<Review>();
     review->workspace = std::move(workspace);
     review->evidence = std::move(evidence);
@@ -322,16 +355,30 @@ void changes(GtkWindow *parent, const string &name, Workspace workspace, Evidenc
     auto *window = review->window = dialog(parent, "Task changes", 900, 620, panel);
     auto *bar = add(panel, row());
     add(bar, expand(label(name, "title")));
+    if (capture) {
+        review->capture = std::move(capture);
+        review->add_diff =
+            add(bar, button(
+                         "Add captured diff to context", [review] { review->add_to_context(); },
+                         "Use the displayed patch without refreshing or approving it"));
+        gtk_widget_set_sensitive(review->add_diff, false);
+    }
     review->counts = add(bar, label("", "caption"));
     review->refresh = add(bar, button("Refresh", [review] { review->reload(); }));
     review->status = add(panel, label("", "heading"));
     review->notice = paragraph(panel, "", "bad");
+    if (review->capture) {
+        review->capture_error =
+            paragraph(panel, "Could not add the diff. Check the target task or draft capacity.", "bad");
+        visible(review->capture_error, false);
+    }
     if (!review->workspace.tree)
         paragraph(panel, "This directory can include edits made before or outside the task.");
     review->view = diff_view(panel);
     connect(GTK_WIDGET(window), "unmap", [review] {
         review->closed = true;
         review->accept = {};
+        review->capture = {};
     });
     if (accept && review->evidence.decision != Decision::None && review->evidence.accepted.empty()) {
         review->accept = std::move(accept);

@@ -761,6 +761,16 @@ struct Resident {
 };
 } // namespace
 
+std::shared_ptr<EvaChannel> eva_materials_channel(GtkWidget *workspace) {
+    auto *resident = shared(workspace);
+    if (!resident || resident->closing || !resident->link.workspace_ready() || !resident->matches_pane())
+        return {};
+    auto channel = resident->channel;
+    if (!channel->extended() || channel->context().project_id.empty())
+        return {};
+    return channel;
+}
+
 std::string open_eva_panel(GtkWidget *workspace, EvaPanel panel, std::string draft) {
     if (auto *resident = shared(workspace))
         return resident->open(panel, std::move(draft));

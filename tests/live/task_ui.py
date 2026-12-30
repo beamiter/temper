@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check local verification, recorded review, and restoring a completed task.
+"""Check local verification, task context, recorded review and restoring a task.
 
 xvfb-run -a -s '-screen 0 1420x850x24' python3 tests/live/task_ui.py build/temper
 
@@ -61,8 +61,8 @@ def exercise(proc, home, repo, env, shots, reader):
             time.sleep(.2)
             sp.run(["import", "-window", win, shots / (name + ".png")], check=True, timeout=10)
 
-    def copied(win, required):
-        click(win, 280, 182)
+    def copied(win, required, x=280, y=182):
+        click(win, x, y)
 
         def read():
             reader.clipboard_clear()
@@ -74,8 +74,8 @@ def exercise(proc, home, repo, env, shots, reader):
             text = reader.clipboard_get(type="UTF8_STRING")
             return text if required in text else None
 
-        data = wait(read, f"Missing {required!r} in the review")
-        click(win, 280, 182)  # Clear the temporary selection.
+        data = wait(read, f"Missing {required!r} in the text view")
+        click(win, x, y)  # Clear the temporary selection.
         return data
 
     def count(name):
@@ -96,6 +96,18 @@ def exercise(proc, home, repo, env, shots, reader):
                  if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))]
         assert edits == ["-restock_threshold=3", "+restock_threshold=8"], edits
         return review, patch
+
+    def context():
+        win = window("^Task context$")
+        xdo("windowsize", "--sync", win, 810, 825)
+        time.sleep(.2)
+        return win
+
+    def close_context():
+        assert not find("Eva"), "Capturing local evidence opened Eva"
+        key("Escape")
+        wait(lambda: not find("^Task context$"), "Context did not close")
+        assert not any((home / "data/temper/materials").glob("*")), "Local draft was saved"
 
     main = window("Temper")
     xdo("windowsize", "--sync", main, 1250, 800)
@@ -138,8 +150,41 @@ def exercise(proc, home, repo, env, shots, reader):
     shot(queue, "03-verified-again")
     print("PASS Validate and Run verification reran only the verification command", flush=True)
 
+    click(queue, 360, 438)
+    draft = context()
+    goal = "Keep the reserve unchanged."
+    click(draft, 100, 135)
+    xdo("type", "--clearmodifiers", "--delay", 18, "--", goal)
+    log = copied(draft, "Validation log · Check 2", 300, 455)
+    assert "Passed" in log and log.split("\n\n", 1)[1] == "restock_threshold=8\nVerification number 2\n"
+    assert log.startswith("Local task   Update restock threshold\nRun   ")
+    key("ctrl+End")
+    shot(draft, "03a-validation-log")
+    close_context()
+
     review, patch = changes()
     assert "Reviewed     " not in patch
+    # Change the file after rendering. Capture must keep the displayed bytes.
+    (repo / "inventory.cfg").write_text(NEW.replace("threshold=8", "threshold=9"))
+    click(review, -270, 32)
+    draft = context()
+    assert not find("^Task changes$")
+    assert copied(draft, goal, 100, 135) == goal
+    if shots:
+        click(draft, 300, 455)
+        key("ctrl+End")
+    diff = copied(draft, "+restock_threshold=8", 300, 635)
+    assert diff.split("\n\n", 1)[1] == patch.split("\n\n", 1)[1]
+    assert diff.splitlines()[:3] == log.splitlines()[:3]
+    key("ctrl+End")
+    shot(draft, "03b-context")
+    close_context()
+    (repo / "inventory.cfg").write_text(NEW)
+    counts(2)
+    print("PASS local context contains only the latest check and the exact displayed patch", flush=True)
+
+    review, reopened = changes()
+    assert reopened == patch, "Capturing the patch changed the review"
     click(review, 26, -32)
     shot(review, "04-review")
     click(review, -58, -32)
@@ -157,11 +202,22 @@ def exercise(proc, home, repo, env, shots, reader):
     review, restored = changes()
     match = re.search(r"^Reviewed +([a-f0-9]{64})$", restored, re.M)
     assert match and restored.replace(match.group() + "\n", "") == patch, "Recorded snapshot not preserved"
+    assert "Snapshot   " + match.group(1) in diff
     counts(2)
     shot(review, "09-recorded-review")
     key("Escape")
     wait(lambda: not find("^Task changes$"), "Recorded review did not close")
     print("PASS Complete, Hide, Hidden tasks, Restore and the exact reviewed patch", flush=True)
+
+    click(queue, 130, 438)
+    draft = context()
+    assert copied(draft, goal, 100, 135) == goal
+    assert copied(draft, "Validation log", 300, 455) == log
+    assert copied(draft, "Snapshot", 300, 635) == diff
+    shot(draft, "10-restored-context")
+    close_context()
+    counts(2)
+    print("PASS restored task retains its local goal, check output and patch", flush=True)
 
 
 OLD = "[inventory]\nrestock_threshold=3\nreserve=2\n"
@@ -200,6 +256,7 @@ def run(binary, home, shots):
         "\t@sed -i 's/^restock_threshold=3$$/restock_threshold=8/' inventory.cfg\n"
         "check:\n"
         "\t@grep -Fx 'restock_threshold=8' inventory.cfg && echo check >> \"$$HOME/checks\"\n"
+        "\t@printf 'Verification number ' && grep -c '^check$$' \"$$HOME/checks\"\n"
     )
     git("init", "-q", "-b", "main")
     git("add", "--", "inventory.cfg", "Makefile")

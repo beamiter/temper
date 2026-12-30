@@ -58,10 +58,12 @@ void click(GtkWidget *w) {
 
 struct Dialog {
     GtkWindow *window{};
-    GtkWidget *refresh{}, *button{}, *ack{};
+    GtkWidget *refresh{}, *button{}, *ack{}, *add_diff{};
     GtkTextView *view{};
-    Dialog(GtkWindow *parent, Workspace workspace, Evidence evidence, function<void(string)> accept = {}) {
-        changes(parent, "Fixture", std::move(workspace), evidence, std::move(accept));
+    Dialog(GtkWindow *parent, Workspace workspace, Evidence evidence, function<void(string)> accept = {},
+           function<bool(const task_diff::Snapshot &)> capture = {}) {
+        bool has_capture = bool(capture);
+        changes(parent, "Fixture", std::move(workspace), evidence, std::move(accept), std::move(capture));
         auto *all = gtk_window_list_toplevels();
         for (auto *item = all; item; item = item->next) {
             auto *candidate = GTK_WINDOW(item->data);
@@ -72,6 +74,8 @@ struct Dialog {
         assert(window);
         auto *root = GTK_WIDGET(window);
         refresh = find(root, GTK_TYPE_BUTTON, "Refresh");
+        add_diff = find(root, GTK_TYPE_BUTTON, "Add captured diff to context");
+        assert(bool(add_diff) == has_capture);
         button = find(root, GTK_TYPE_BUTTON,
                       evidence.decision == Decision::Complete ? "Complete" : "Accept reviewed work");
         ack = find(root, GTK_TYPE_CHECK_BUTTON);
@@ -125,15 +129,50 @@ void exercise(const fs::path &root, git_repository *repo) {
         click(disabled.button);
         disabled.close();
     }
-    Dialog verified(parent, workspace, passed, record);
+    // Context uses exactly the displayed raw snapshot, even after a disk edit.
+    // A rejected capture is retryable. Neither action approves the task.
+    auto original = inspect(workspace);
+    unsigned attempts = 0;
+    GtkWidget *capture_button = nullptr;
+    Dialog context(parent, workspace, passed, record, [&](const task_diff::Snapshot &s) {
+        assert(s.complete && s.fingerprint == original.fingerprint && s.patch == original.patch);
+        assert(s.base == original.base && s.head == original.head && s.root == original.root);
+        ++attempts;
+        assert(!gtk_widget_get_sensitive(capture_button));
+        click(capture_button); // Reentrant clicks cannot submit twice.
+        return attempts == 2;
+    });
+    capture_button = context.add_diff;
+    assert(gtk_widget_get_sensitive(capture_button));
+    ofstream(file) << "later edit\n";
+    click(capture_button);
+    auto *error = find(GTK_WIDGET(context.window), GTK_TYPE_LABEL, "draft capacity");
+    assert(attempts == 1 && error && gtk_widget_get_visible(error));
+    assert(!gtk_check_button_get_active(GTK_CHECK_BUTTON(context.ack)));
+    assert(gtk_widget_get_sensitive(capture_button));
+    g_object_ref(context.window);
+    click(capture_button);
+    assert(attempts == 2 && records.empty() && !gtk_widget_get_visible(GTK_WIDGET(context.window)));
+    g_object_unref(context.window);
+    ofstream(file) << "draft\n";
+
+    auto unexpected = [](const task_diff::Snapshot &) {
+        assert(false);
+        return false;
+    };
+    Dialog verified(parent, workspace, passed, record, unexpected);
     click(verified.button);
     assert(records.empty() && gtk_widget_get_sensitive(verified.refresh));
     verified.mark();
     click(verified.refresh);
+    assert(!gtk_widget_get_sensitive(verified.add_diff));
+    click(verified.add_diff);
     assert(!gtk_check_button_get_active(GTK_CHECK_BUTTON(verified.ack)));
     verified.loaded();
     verified.mark();
     verified.submit();
+    assert(!gtk_widget_get_sensitive(verified.add_diff));
+    click(verified.add_diff);
     assert(records.empty());
     wait([&] { return !records.empty(); });
     assert(records.size() == 1 && records.front() == expected);
@@ -150,9 +189,19 @@ void exercise(const fs::path &root, git_repository *repo) {
     recorded.loaded();
     assert(recorded.says("Cannot confirm recorded review"));
     recorded.close();
-    Dialog binary(parent, workspace, manual, record);
+    auto partial = inspect(workspace);
+    assert(!partial.complete && !partial.patch.empty() && !partial.notice.empty());
+    bool captured = false;
+    Dialog binary(parent, workspace, manual, record, [&](const task_diff::Snapshot &s) {
+        assert(!s.complete && s.fingerprint.empty() && s.patch == partial.patch &&
+               s.notice == partial.notice);
+        captured = true;
+        return true;
+    });
     assert(binary.says("omitted") && !gtk_widget_get_sensitive(binary.ack));
-    binary.close();
+    assert(gtk_widget_get_sensitive(binary.add_diff));
+    click(binary.add_diff);
+    assert(captured && records.size() == 1);
 
     ofstream(file) << "ready\n";
     Dialog stale(parent, workspace, manual, record);
@@ -192,7 +241,9 @@ void exercise(const fs::path &root, git_repository *repo) {
     head.close();
 
     fs::remove(file);
-    Dialog empty(parent, workspace, manual, record);
+    Dialog empty(parent, workspace, manual, record, unexpected);
+    assert(!gtk_widget_get_sensitive(empty.add_diff));
+    click(empty.add_diff);
     empty.mark();
     empty.submit();
     wait([&] { return records.size() > 2; });

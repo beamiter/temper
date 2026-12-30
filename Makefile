@@ -15,7 +15,12 @@ build/%.o: src/%.cpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 build/test-%.o: tests/%.cpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
-build/test-%: build/test-%.o $(filter-out build/main.o,$(OBJ))
+# Link only the application modules each test uses. Recreate the archive
+# after source additions/removals to avoid retaining stale members.
+build/test-modules.a: $(filter-out build/main.o,$(OBJ)) src Makefile | build
+	$(RM) $@
+	$(AR) rcs $@ $(filter %.o,$^)
+build/test-%: build/test-%.o build/test-modules.a
 	$(CXX) $(LDFLAGS) $^ $(LDLIBS) -o $@
 build:
 	mkdir -p $@

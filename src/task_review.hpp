@@ -23,6 +23,7 @@ void approve(GtkWindow *parent, const std::string &cwd, const TaskDraft &draft,
 // Capture on a worker. An unavailable or replaced workspace cannot supply evidence.
 task_diff::Snapshot inspect(const Workspace &workspace);
 void changes(GtkWindow *parent, const std::string &name, Workspace workspace, Evidence evidence,
-             std::function<void(std::string)> accept = {});
+             std::function<void(std::string)> accept = {},
+             std::function<bool(const task_diff::Snapshot &)> capture = {});
 void retained(GtkWindow *parent, const std::string &cwd, OpenTaskShell open);
 } // namespace temper::task_review

@@ -201,8 +201,10 @@ struct Panel final : Editor, enable_shared_from_this<Panel> {
             auto next = packet;
             if (edit_index == packet.items.size())
                 next.items.push_back(std::move(item));
-            else
+            else {
+                item.truncated = next.items[edit_index].truncated;
                 next.items[edit_index] = std::move(item);
+            }
             next.encode();
             packet = std::move(next);
             back();
@@ -488,8 +490,10 @@ struct Panel final : Editor, enable_shared_from_this<Panel> {
 };
 } // namespace
 shared_ptr<Editor> materials_page(GtkTextBuffer *question, shared_ptr<EvaChannel> channel,
-                                  Editor::Submit submit) {
+                                  Editor::Submit submit, const Packet *draft) {
     auto page = make_shared<Panel>(question, std::move(channel), std::move(submit));
+    if (draft)
+        page->packet = *draft;
     page->build();
     g_object_set_data_full(G_OBJECT(page->root), "temper-materials", new shared_ptr<Panel>(page),
                            [](gpointer data) { delete static_cast<shared_ptr<Panel> *>(data); });

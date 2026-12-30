@@ -12,5 +12,5 @@ struct Editor {
     virtual void reset() = 0;
 };
 std::shared_ptr<Editor> materials_page(GtkTextBuffer *question, std::shared_ptr<EvaChannel> channel,
-                                       Editor::Submit submit);
+                                       Editor::Submit submit, const Packet *draft = nullptr);
 } // namespace temper::materials

@@ -171,6 +171,8 @@ void exercise() {
     for (int i = 0; i < 3200; ++i)
         excerpt += "中文\n";
     packet.items.push_back({"FileExcerpt", "sample.cpp", excerpt});
+    packet.items.push_back({"Diff", "Captured task diff", "-before\n+after\n"});
+    packet.items.push_back({"Log", "Validation log", "Test started\nPartial capture.\n", true});
     assert(a.upload.begin(packet));
     wait("workspace review", [&] { return a.upload.ready() || !a.upload.busy(); });
     assert(a.upload.ready());

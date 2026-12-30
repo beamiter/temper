@@ -9,6 +9,7 @@ inline constexpr std::array kinds{"Note", "FileExcerpt", "Diff", "Log", "Convers
 inline constexpr std::array fields{"goal", "completed", "remaining", "constraints"};
 struct Item {
     std::string kind, label, text;
+    bool truncated = false;
     std::string display_kind() const;
     bool operator==(const Item &) const = default;
 };

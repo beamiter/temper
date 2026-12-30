@@ -214,7 +214,8 @@ void eva_handoff(GtkWindow *parent, const shared_ptr<EvaChannel> &channel, JsonO
             }
             if (!queue_task_draft(
                     parent, cwd, std::move(draft),
-                    [link](TaskPhase phase, TaskCheck validation) { link->update(phase, validation); })) {
+                    [link](TaskPhase phase, TaskCheck validation) { link->update(phase, validation); },
+                    channel)) {
                 gtk_label_set_text(GTK_LABEL(status), "Could not create a local draft. Check the directory.");
                 return;
             }

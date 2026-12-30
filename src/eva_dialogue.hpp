@@ -9,8 +9,12 @@
 namespace temper {
 namespace materials {
 class Upload;
-}
+struct Packet;
+} // namespace materials
 void eva_dialogue(GtkWindow *parent, std::shared_ptr<EvaChannel> channel, std::string draft = {});
+// Import only into a new editor. Nothing is saved or attached to a question.
+bool eva_dialogue_materials(GtkWindow *parent, std::shared_ptr<EvaChannel> channel,
+                            const materials::Packet &draft);
 
 namespace eva_dialogue_detail {
 std::optional<std::string> history_entry_text(JsonObject *entry, const EvaContext &ctx,
