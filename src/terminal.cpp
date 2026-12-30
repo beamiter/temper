@@ -257,9 +257,10 @@ void Terminal::finish(Block block, long first, unsigned sequence, unsigned attem
     block.id = sequence;
     block.output_available = first >= 0 && sequence == sequence_ && row >= first;
     if (first >= 0 && row > first && sequence == sequence_) {
+        // The end column is exclusive. Stop at the start of the prompt
+        // row to keep the last line break without copying any prompt text.
         auto text = ui::take(vte_terminal_get_text_range_format(vte, VTE_FORMAT_TEXT, max(first, row - 3000),
-                                                                0, row - 1,
-                                                                vte_terminal_get_column_count(vte), nullptr));
+                                                                0, row, 0, nullptr));
         if (text.size() > 256 * 1024 || row - first > 3000) {
             block.output_truncated = true;
             text = ui::take(
@@ -282,8 +283,6 @@ void Terminal::finish(Block block, long first, unsigned sequence, unsigned attem
         if (before.ends_with(block.command)) {
             auto prompt = before.substr(0, before.size() - block.command.size());
             if (!prompt.empty() && last.ends_with(prompt) && last.size() > prompt.size()) {
-                if (!block.output.empty())
-                    block.output += '\n';
                 block.output += last.substr(0, last.size() - prompt.size());
             }
         }

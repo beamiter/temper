@@ -9,6 +9,7 @@ using namespace std;
 int main() {
     const string lines = "Straße\nOK\nstrasse\n错误：磁盘\nOK";
     assert(block_preview(lines) == lines);
+    assert(block_preview("one\n\n") == "one\n");
     assert(block_preview(lines, "STRASSE") == "Straße\nstrasse\n");
     assert(block_preview(lines, "strasse", true) == "strasse\n");
     assert(block_preview(lines, "ok", false, true) == "Straße\nstrasse\n错误：磁盘\n");

@@ -45,7 +45,7 @@ int main() {
     }
     send("printf 'hello 世界\\n'\r");
     if (!until([&] { return blocks.size() == 1; }) || blocks[0].command != "printf 'hello 世界\\n'" ||
-        blocks[0].output.find("hello 世界") == std::string::npos || blocks[0].status != 0) {
+        blocks[0].output != "hello 世界\n" || blocks[0].status != 0) {
         std::cerr << "Bad capture: " << t->text() << "\n";
         return 2;
     }
@@ -63,6 +63,19 @@ int main() {
     send(" echo private\r");
     if (!until([&] { return blocks.size() == 5; }) || !blocks[4].command.empty())
         return 7;
+    // Check line endings at a fixed PTY size. Changing the size while
+    // readline is repainting can overwrite part of an unfinished row.
+    for (const auto &[cmd, expected] :
+         std::vector<std::pair<std::string, std::string>>{{"printf 'one\\ntwo'", "one\ntwo"},
+                                                          {"printf 'one\\ntwo\\n'", "one\ntwo\n"},
+                                                          {"printf 'one\\n\\n'", "one\n\n"},
+                                                          {"printf '\\n'", "\n"},
+                                                          {"true", ""}}) {
+        const auto count = blocks.size();
+        send((cmd + "\r").c_str());
+        if (!until([&] { return blocks.size() == count + 1; }) || blocks.back().output != expected)
+            return 9;
+    }
     // Block view grows while a command runs and shrinks after it completes.
     // Exercise short commands under the same repeated PTY size changes.
     t->started = [&] { vte_terminal_set_size(t->vte, 80, 28); };
@@ -71,7 +84,7 @@ int main() {
         const auto count = blocks.size();
         const auto value = "record-" + std::to_string(i);
         send(("echo " + value + "\r").c_str());
-        if (!until([&] { return blocks.size() == count + 1; }) || blocks.back().output != value)
+        if (!until([&] { return blocks.size() == count + 1; }) || blocks.back().output != value + "\n")
             return 8;
     }
     send("exit\r");

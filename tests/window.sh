@@ -30,6 +30,7 @@ expand_all_blocks = "F9"
 undo_clear_blocks = "F10"
 previous_command = "F3"
 reinput_selected_commands = "F4"
+export_session_json = "F2"
 TOML
 start() {
     "$bin" "$@" >>"$log" 2>&1 &
@@ -64,6 +65,25 @@ key F4
 xdotool type --delay 18 -- ' && echo undo > restored-record'
 key Return
 wait_for 'undo' restored-record
+# Preserve the line break after a full row without adding one after a
+# partial row or capturing the shell prompt in a real Block-mode pane.
+command_line "printf 'one\\ntwo'"
+wait_for 'printf' "$history"
+key F2
+python3 - "$XDG_DATA_HOME/temper/exports" <<'PYTHON'
+import json
+import sys
+import time
+from pathlib import Path
+
+for _ in range(40):
+    files = list(Path(sys.argv[1]).glob("session-*.json"))
+    if files and files[0].stat().st_size:
+        break
+    time.sleep(.05)
+records = json.loads(files[0].read_text())
+assert records[-1]["output"] == "one\ntwo", records[-1]
+PYTHON
 key ctrl+shift+e
 command_line 'export SECOND_PANE=second'
 wait_for 'export SECOND_PANE' "$history"

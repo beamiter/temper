@@ -402,7 +402,7 @@ struct Review {
                 return status("Output unavailable. Clipboard unchanged.");
             if (!output && !safe_history_text(item->command))
                 return status("Unsafe or multiline command. Clipboard unchanged.");
-            if (item != items.front())
+            if (item != items.front() && (!output || !result.ends_with('\n')))
                 result += '\n';
             result += (output ? item->output : item->command);
             if (result.size() > (output ? 8 * 1024 * 1024 : 256 * 1024))
@@ -565,6 +565,12 @@ GtkWindow *review(GtkWindow *parent, ReviewContext context, ReviewIds checked, i
     gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(query),
                                           "Filter by command, output, directory or ID");
     connect(query, "search-changed", [r, query] { r->filter(gtk_editable_get_text(GTK_EDITABLE(query))); });
+    connect(query, "stop-search", [window, query] {
+        if (*gtk_editable_get_text(GTK_EDITABLE(query)))
+            gtk_editable_set_text(GTK_EDITABLE(query), "");
+        else
+            gtk_window_destroy(window);
+    });
     r->baseline_button = add(bar, button(
                                       "Set baseline", [r] { r->toggle_baseline(); },
                                       r->context.baseline_key_bound

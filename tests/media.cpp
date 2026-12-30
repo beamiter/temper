@@ -174,11 +174,11 @@ int main() {
     };
     t->paste("printf '你好\\n'");
     send("");
-    assert(blocks.back().output == "你好");
+    assert(blocks.back().output == "你好\n");
     send("stty size");
     auto expected = to_string(vte_terminal_get_row_count(t->vte)) + " " +
                     to_string(vte_terminal_get_column_count(t->vte));
-    assert(blocks.back().output == expected);
+    assert(blocks.back().output == expected + "\n");
     g_autoptr(GdkPixbuf) image = gdk_pixbuf_new(GDK_COLORSPACE_RGB, false, 8, 50, 42);
     gdk_pixbuf_fill(image, 0xf80affff);
     g_autofree gchar *encoded = nullptr;
@@ -190,7 +190,7 @@ int main() {
     assert(media_images(t->vte) == 1);
     assert(wait_for([&] { return magenta(GTK_WIDGET(overlay)); }));
     assert(blocks.back().output.find("before\n[png #1]") != string::npos);
-    assert(blocks.back().output.ends_with("after"));
+    assert(blocks.back().output.ends_with("after\n"));
     send("printf '\\033_Ga=d,d=a;\\033\\\\'");
     assert(media_images(t->vte) == 0);
     assert(wait_for([&] { return !magenta(GTK_WIDGET(overlay)); }));
@@ -224,7 +224,7 @@ finally:
 print("query complete")
 )PY";
     send("/usr/bin/python3 -I probe.py");
-    assert(blocks.back().status == 0 && blocks.back().output == "query complete" &&
+    assert(blocks.back().status == 0 && blocks.back().output == "query complete\n" &&
            media_images(t->vte) == count);
     send("false");
     assert(blocks.back().status == 1);

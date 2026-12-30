@@ -128,6 +128,10 @@ std::string block_preview(std::string_view output, std::string_view query, bool 
         preview.append(line);
         ++lines;
     }
+    // A label already gives its final line a full row. Keep the original
+    // terminator in the snapshot for copying, comparing and exporting.
+    if (query.empty() && preview.ends_with('\n'))
+        preview.pop_back();
     return preview.empty() && !query.empty() ? "No matching lines" : preview;
 }
 

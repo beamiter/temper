@@ -165,7 +165,13 @@ void test_comparison_controls(GtkWindow *parent) {
     assert(!bound.press(GDK_KEY_b, GdkModifierType(GDK_ALT_MASK | GDK_CONTROL_MASK)));
     g_signal_emit_by_name(bound.compare, "clicked");
     assert(bound.preview().find("- first\n+ current") != string::npos);
-    gtk_window_destroy(w);
+    bound.filter("current");
+    g_signal_emit_by_name(bound.query, "stop-search");
+    assert(!*gtk_editable_get_text(GTK_EDITABLE(bound.query)));
+    g_object_ref(w);
+    g_signal_emit_by_name(bound.query, "stop-search");
+    assert(!gtk_widget_get_visible(GTK_WIDGET(w)));
+    g_object_unref(w);
 }
 
 void test_review() {

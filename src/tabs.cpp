@@ -142,7 +142,21 @@ Pane *Window::make_pane(Tab *tab, string mode, string dir, Strings args) {
         if (!has(p))
             return;
         p->running = true;
-        layout(p);
+        if ((p->mode != "block" && p->mode != "chat") || p->blocks.empty())
+            return layout(p);
+        // A PTY resize just as a short command finishes can cause readline
+        // to repaint the prompt over an unterminated final line. Expand
+        // only if the very same command is still running after one tick.
+        later(
+            [this, p, weak = weak_ptr(p->term), sequence = p->term->running_sequence()] {
+                auto owner = weak.lock();
+                if (!owner || !sequence || owner->running_sequence() != sequence ||
+                    !gtk_widget_get_root(owner->widget()))
+                    return;
+                if (!closing && has(p) && p->term == owner && p->running)
+                    layout(p);
+            },
+            100);
     };
     p->term->completed = [this, p](Block b, long row) {
         if (has(p))
