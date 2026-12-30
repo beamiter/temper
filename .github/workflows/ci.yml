@@ -26,7 +26,7 @@ jobs:
             libgtk-4-dev libvte-2.91-gtk4-dev libtomlplusplus-dev \
             libjson-glib-dev libyaml-dev libcurl4-openssl-dev libgit2-dev libpcre2-dev \
             vim xvfb xauth xdotool dbus-x11 fonts-dejavu-core fonts-noto-cjk adwaita-icon-theme
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Build Temper
@@ -50,7 +50,7 @@ jobs:
           apt-get install -y --no-install-recommends ./build/temper_*.deb
           /usr/bin/temper --version
           /usr/bin/temper --doctor --json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: temper-debian-13-amd64
           path: build/temper_*.deb

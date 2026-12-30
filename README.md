@@ -40,6 +40,10 @@ make -j4
 | SSH、工作流、本地任务队列 | Ctrl+Shift+S、Ctrl+Shift+M、Ctrl+Alt+G |
 | 设置、重新加载、诊断 | Ctrl+Shift+O、Ctrl+Shift+R、F12 |
 
+在 Block 或 Chat 视图中，从一条命令的标题拖到另一条命令的标题，可按显示顺序复制或审阅多条记录。查找窗口的 **Preview** 可以逐处高亮打开查找时已完成的命令和输出，保留终端选区。按住 Ctrl 滚动鼠标滚轮可以独立调整顶部栏与侧栏、终端内容的字号。
+
+在 Vim 工具栏里可快速打开文件、搜索整个项目、切换缓冲区和分屏。点击 **Build** 后核对项目目录与命令，再点 **Run build** 启动本地构建。构建时可取消，结束后可从编译消息跳到项目内的文件位置。
+
 在命令面板中试试 `@within:24h exit:1`、`壁纸：极光`、`Open notebook` 和 `Review and compare command output`。历史与工作流会回填命令，按回车后才执行。标签筛选支持 `panes:2+ -is:active`、`状态：标记` 等条件。按住 Ctrl 点击终端输出中的本地路径，确认后可按行列预览文件。
 
 用 `Open notebook` 打开[示例笔记本](examples/welcome.jtnb.md)。可以逐单元运行，也可以点击 **Run All** 核对目录和脚本后按顺序执行。默认遇到错误继续运行，勾选 **Stop on first failure** 可在第一次失败时停止。

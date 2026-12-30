@@ -63,6 +63,17 @@ int main() {
     send(" echo private\r");
     if (!until([&] { return blocks.size() == 5; }) || !blocks[4].command.empty())
         return 7;
+    // Block view grows while a command runs and shrinks after it completes.
+    // Exercise short commands under the same repeated PTY size changes.
+    t->started = [&] { vte_terminal_set_size(t->vte, 80, 28); };
+    for (int i = 0; i < 8; ++i) {
+        vte_terminal_set_size(t->vte, 80, 3);
+        const auto count = blocks.size();
+        const auto value = "record-" + std::to_string(i);
+        send(("echo " + value + "\r").c_str());
+        if (!until([&] { return blocks.size() == count + 1; }) || blocks.back().output != value)
+            return 8;
+    }
     send("exit\r");
     if (!until([&] { return !t->alive(); }))
         return 5;

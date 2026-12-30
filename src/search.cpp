@@ -1,3 +1,4 @@
+#include "search_preview.hpp"
 #include "window.hpp"
 
 #define PCRE2_CODE_UNIT_WIDTH 8
@@ -12,12 +13,58 @@ struct Find {
     GtkWidget *entry{}, *sensitive{}, *wrap{}, *message{}, *badge{};
     guint timeout = 0;
     std::string count;
+    SearchPreview snapshot;
+    GtkWidget *preview{}, *preview_box{}, *location{};
+    GtkTextView *view{};
+    GtkTextTag *highlight{};
+    GtkTextMark *mark{};
+    std::size_t current = 0;
+    std::size_t shown = std::string::npos;
+    bool native_search = false;
+
+    explicit Find(const std::vector<Block> &blocks) : snapshot(blocks) {}
+
+    bool previewing() const { return gtk_check_button_get_active(GTK_CHECK_BUTTON(preview)); }
+    void clear_preview() {
+        shown = std::string::npos;
+        current = 0;
+        gtk_text_buffer_set_text(gtk_text_view_get_buffer(view), "", 0);
+        gtk_label_set_text(GTK_LABEL(location), "");
+    }
+    void paint() {
+        const auto &hits = snapshot.hits();
+        const auto &hit = hits[current];
+        const auto &document = snapshot.documents()[hit.document];
+        auto *buffer = gtk_text_view_get_buffer(view);
+        if (shown != hit.document) {
+            gtk_text_buffer_set_text(buffer, document.text.data(), document.text.size());
+            shown = hit.document;
+        }
+        GtkTextIter first, last;
+        gtk_text_buffer_get_bounds(buffer, &first, &last);
+        gtk_text_buffer_remove_tag(buffer, highlight, &first, &last);
+        gtk_text_buffer_get_iter_at_offset(buffer, &first, hit.begin);
+        gtk_text_buffer_get_iter_at_offset(buffer, &last, hit.end);
+        gtk_text_buffer_apply_tag(buffer, highlight, &first, &last);
+        gtk_text_buffer_move_mark(buffer, mark, &first);
+        gtk_text_view_scroll_to_mark(view, mark, 0.1, false, 0, 0);
+        auto description = "Record #" + std::to_string(document.id) +
+                           (document.output ? "   ·   Output" : "   ·   Command") +
+                           (document.truncated ? " (truncated)" : "") + "   ·   Line " +
+                           std::to_string(gtk_text_iter_get_line(&first) + 1) + "   ·   Frozen snapshot";
+        if (snapshot.missing())
+            description += "   ·   " + std::to_string(snapshot.missing()) + " outputs unavailable";
+        gtk_label_set_text(GTK_LABEL(location), description.c_str());
+        report("Preview: " + std::to_string(current + 1) + " of " + std::to_string(hits.size()));
+    }
 
     ~Find() {
         if (timeout)
             g_source_remove(timeout);
-        if (auto terminal = source.lock())
-            vte_terminal_search_set_regex(terminal->vte, nullptr, 0);
+        if (native_search) {
+            if (auto terminal = source.lock())
+                vte_terminal_search_set_regex(terminal->vte, nullptr, 0);
+        }
     }
 
     void report(const std::string &text) {
@@ -26,6 +73,10 @@ struct Find {
     }
 
     void changed() {
+        if (previewing()) {
+            clear_preview();
+            report("Searching…");
+        }
         if (timeout)
             g_source_remove(timeout);
         timeout = g_timeout_add(
@@ -47,18 +98,26 @@ struct Find {
         auto terminal = source.lock();
         if (!terminal)
             return report("The source pane closed");
-        auto *vte = terminal->vte;
-        vte_terminal_search_set_regex(vte, nullptr, 0);
-        if (vte_terminal_get_has_selection(vte))
-            vte_terminal_unselect_all(vte);
         std::string input = gtk_editable_get_text(GTK_EDITABLE(entry));
         bool regex = input.size() >= 2 && input.front() == '/' && input.back() == '/';
         visible(badge, regex);
+        bool exact = gtk_check_button_get_active(GTK_CHECK_BUTTON(sensitive));
+        if (previewing()) {
+            clear_preview();
+            auto reason = snapshot.find(regex ? input.substr(1, input.size() - 2) : input, regex, exact);
+            if (!reason.empty())
+                return report(reason);
+            return paint();
+        }
+        auto *vte = terminal->vte;
+        native_search = true;
+        vte_terminal_search_set_regex(vte, nullptr, 0);
+        if (vte_terminal_get_has_selection(vte) && !input.empty())
+            vte_terminal_unselect_all(vte);
         if (input.empty())
             return report("Enter text or /pattern/");
         if (input == "//")
             return report("Empty regular expression");
-        bool exact = gtk_check_button_get_active(GTK_CHECK_BUTTON(sensitive));
         auto pattern =
             regex ? input.substr(1, input.size() - 2) : take(g_regex_escape_string(input.c_str(), -1));
         if (regex)
@@ -114,10 +173,19 @@ struct Find {
         auto terminal = source.lock();
         if (!terminal)
             return report("The source pane closed");
+        bool loop = gtk_check_button_get_active(GTK_CHECK_BUTTON(wrap));
+        if (previewing()) {
+            auto n = snapshot.hits().size();
+            if (n == 0)
+                return;
+            if (!loop && (previous ? current == 0 : current + 1 == n))
+                return report("No further matches");
+            current = (current + (previous ? n - 1 : 1)) % n;
+            return paint();
+        }
         auto *vte = terminal->vte;
         if (!vte_terminal_search_get_regex(vte))
             return;
-        bool loop = gtk_check_button_get_active(GTK_CHECK_BUTTON(wrap));
         vte_terminal_search_set_wrap_around(vte, loop);
         bool found = previous ? vte_terminal_search_find_previous(vte) : vte_terminal_search_find_next(vte);
         report(found ? count : loop ? "No matches" : "No further matches");
@@ -129,7 +197,7 @@ void Window::search() {
     using namespace ui;
     auto *body = pad(column(10), 14);
     auto *d = dialog(win, "Find in terminal", 520, -1, body);
-    auto *state = new Find;
+    auto *state = new Find(active()->blocks);
     state->source = active()->term;
     g_object_set_data_full(G_OBJECT(d), "temper-find", state,
                            [](gpointer data) { delete static_cast<Find *>(data); });
@@ -145,9 +213,36 @@ void Window::search() {
     gtk_widget_set_tooltip_text(state->sensitive, "Match case");
     state->wrap = add(controls, gtk_check_button_new_with_label("Wrap"));
     gtk_check_button_set_active(GTK_CHECK_BUTTON(state->wrap), true);
+    state->preview = add(controls, gtk_check_button_new_with_label("Preview"));
+    gtk_widget_set_tooltip_text(state->preview, "Navigate a frozen copy of completed commands and output");
     state->badge = add(controls, label("Regex", "accent"));
     visible(state->badge, false);
     state->message = add(controls, expand(label("Enter text or /pattern/", "caption")));
+    state->preview_box = add(body, column());
+    state->location = add(state->preview_box, label("", "caption"));
+    state->view = GTK_TEXT_VIEW(gtk_text_view_new());
+    gtk_text_view_set_editable(state->view, false);
+    gtk_text_view_set_cursor_visible(state->view, false);
+    gtk_text_view_set_monospace(state->view, true);
+    gtk_text_view_set_wrap_mode(state->view, GTK_WRAP_CHAR);
+    gtk_widget_set_can_target(GTK_WIDGET(state->view), false);
+    gtk_widget_set_focusable(GTK_WIDGET(state->view), false);
+    auto *buffer = gtk_text_view_get_buffer(state->view);
+    state->highlight = gtk_text_buffer_create_tag(buffer, "current", "background", "#fbb568", "foreground",
+                                                  "#131a24", nullptr);
+    GtkTextIter start;
+    gtk_text_buffer_get_start_iter(buffer, &start);
+    state->mark = gtk_text_buffer_create_mark(buffer, nullptr, &start, true);
+    auto *area = add(state->preview_box, scroll(GTK_WIDGET(state->view)));
+    gtk_widget_set_size_request(area, -1, 220);
+    visible(state->preview_box, false);
+    connect(state->preview, "toggled", [state, d] {
+        visible(state->preview_box, state->previewing());
+        gtk_window_set_default_size(d, 520, state->previewing() ? 380 : -1);
+        state->prepare();
+        gtk_widget_grab_focus(state->entry);
+        gtk_editable_set_position(GTK_EDITABLE(state->entry), -1);
+    });
     connect(e, "changed", [state] { state->changed(); });
     connect(e, "activate", [state] { state->step(false); });
     connect(state->sensitive, "toggled", [state] { state->prepare(); });

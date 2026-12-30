@@ -125,6 +125,8 @@ void Window::settings() {
     f.select("Tab position", &Config::tab_placement, {"sidebar", "top"});
     f.toggle("Show sidebar", &Config::sidebar_visible);
     f.select("Startup panel", &Config::sidebar_view, {"tabs", "files"});
+    f.text("Sidebar and top bar font size", &Config::chrome_font_size, "14px");
+    f.number("Sidebar and top bar scale", &Config::chrome_font_scale, .1, 10, .05);
     f.number("Sidebar width", &Config::sidebar_width, 120, 800, 1);
     f.toggle("Bottom status bar", &Config::bottom_bar);
     f.group("Wallpaper");
@@ -163,6 +165,12 @@ void Window::settings() {
         Config next = cfg;
         for (auto &edit : edits)
             edit(next);
+        try {
+            next.chrome_pixels();
+        } catch (const std::exception &e) {
+            gtk_label_set_text(GTK_LABEL(error), e.what());
+            return;
+        }
         auto *shell = g_find_program_in_path(next.shell.c_str());
         if (!shell || next.font.find_first_not_of(" \t") == string::npos) {
             gtk_label_set_text(GTK_LABEL(error), shell ? "Enter a font" : "Shell not found");

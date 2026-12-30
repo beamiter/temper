@@ -20,6 +20,8 @@ int main() {
     std::ofstream(path) << R"(
 terminal_mode="vte"
 font_scale=2
+chrome_font_size="12pt"
+chrome_font_scale=1.25
 sidebar_width=136
 tab_placement="top"
 command_history_path="~/logs/h.jsonl"
@@ -31,6 +33,7 @@ unchanged=1234
 )";
     auto c = load_config(path);
     assert(c.terminal_mode == "shell" && c.font_scale == 2 && c.sidebar_width == 136);
+    assert(c.chrome_pixels() == 20);
     assert(!c.sidebar_visible && c.keybindings.at("open_settings").empty());
     assert(fs::path(c.command_history_path).is_absolute());
     c.terminal_mode = "chat";
@@ -54,8 +57,9 @@ unchanged=1234
     assert(cli({"--check-config", "--json", path}) == 0);
     assert(cli({"--config", path, "--init-config"}) != 0);
     assert(load_config(path).terminal_mode == "chat");
-    for (auto raw : {"opacity = nan", "scrollback = true", "scrollback = 1.0", "font = false",
-                     "font = \"SECRET", "terminal_mode = \"SECRET\"", "[keybindings]\nx = true"}) {
+    for (auto raw : {"chrome_font_size = \"17pxt\"", "chrome_font_scale=0", "opacity = nan",
+                     "scrollback = true", "scrollback = 1.0", "font = false", "font = \"SECRET",
+                     "terminal_mode = \"SECRET\"", "[keybindings]\nx = true"}) {
         std::ofstream(path) << raw;
         assert(cli({"--check-config=" + path, "--json"}) != 0);
     }

@@ -2,6 +2,7 @@
 #include "gitbar.hpp"
 #include "wallpaper.hpp"
 #include <algorithm>
+#include <cmath>
 #include <iostream>
 #include <sstream>
 
@@ -61,6 +62,9 @@ Window::Window(GtkApplication *application, Launch request) : launch(std::move(r
                                                GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(provider);
     g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", true, nullptr);
+    zoom_style = gtk_css_provider_new();
+    gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(zoom_style),
+                                               GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
     win = GTK_WINDOW(gtk_application_window_new(app));
     gtk_window_set_icon_name(win, "io.github.beamiter.Temper");
     gtk_window_set_default_size(win, 1160, 740);
@@ -98,6 +102,16 @@ Window::Window(GtkApplication *application, Launch request) : launch(std::move(r
 }
 Window::~Window() {
     closing = true;
+    if (zoom_save) {
+        g_source_remove(zoom_save);
+        try {
+            save_config(launch.config, cfg);
+        } catch (const exception &e) {
+            g_warning("Could not persist zoom: %s", e.what());
+        }
+    }
+    gtk_style_context_remove_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(zoom_style));
+    g_object_unref(zoom_style);
     if (timer)
         g_source_remove(timer);
     if (motion)
@@ -198,6 +212,26 @@ void Window::build() {
     add(footer, label("TEMPER", "accent"));
     status = add(footer, expand(label("")));
     add(footer, label("", "good"));
+    for (auto *zone : {bar, sidebar, topscroll, workspace}) {
+        if (zone != workspace)
+            styled(zone, "temper-controls");
+        auto *wheel = gtk_event_controller_scroll_new(GtkEventControllerScrollFlags(
+            GTK_EVENT_CONTROLLER_SCROLL_VERTICAL | GTK_EVENT_CONTROLLER_SCROLL_DISCRETE));
+        gtk_event_controller_set_propagation_phase(wheel, GTK_PHASE_CAPTURE);
+        g_signal_connect(
+            wheel, "scroll",
+            G_CALLBACK(+[](GtkEventControllerScroll *event, double, double dy, Window *self) -> gboolean {
+                auto *controller = GTK_EVENT_CONTROLLER(event);
+                auto mods = gtk_event_controller_get_current_event_state(controller) &
+                            gtk_accelerator_get_default_mod_mask();
+                if (self->closing || mods != GDK_CONTROL_MASK)
+                    return false;
+                self->scroll_zoom(gtk_event_controller_get_widget(controller) != self->workspace, dy);
+                return true;
+            }),
+            this);
+        gtk_widget_add_controller(zone, wheel);
+    }
     auto *keys = gtk_event_controller_key_new();
     gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
     g_signal_connect(keys, "key-pressed",
@@ -223,7 +257,52 @@ void Window::build() {
                      }),
                      this);
 }
+void Window::apply_zoom() {
+    const auto controls = cfg.chrome_pixels();
+    auto px = [](double n) {
+        char buf[G_ASCII_DTOSTR_BUF_SIZE];
+        return string(g_ascii_formatd(buf, sizeof buf, "%.2f", n)) + "px";
+    };
+    string css = ".temper-controls { font-size:" + px(controls) + "; }" +
+                 ".temper-controls .sidehead { font-size:" + px(controls * .8) + "; }" +
+                 ".temper-controls .caption, .temper-controls .muted { font-size:" + px(controls * .86) +
+                 "; }" + ".pane .card, .pane .navigation { font-size:" + px(14 * cfg.font_scale) + "; }" +
+                 ".pane .card .caption, .pane .navigation .caption { font-size:" + px(12 * cfg.font_scale) +
+                 "; }";
+    gtk_css_provider_load_from_string(zoom_style, css.c_str());
+    for (auto &tab : groups)
+        for (auto &pane : tab->panes)
+            vte_terminal_set_font_scale(pane->term->vte, cfg.font_scale);
+}
+
+void Window::scroll_zoom(bool controls, double dy) {
+    auto &scale = controls ? cfg.chrome_font_scale : cfg.font_scale;
+    auto next = clamp(round((scale - dy * .1) * 100) / 100, .1, 10.);
+    if (next == scale)
+        return;
+    scale = next;
+    apply_zoom();
+    notify(string(controls ? "Toolbar and sidebar   " : "Terminal   ") + to_string(lround(scale * 100)) +
+           "%");
+    if (launch.safe)
+        return;
+    // Coalesce wheel ticks so one gesture takes a single backup.
+    if (zoom_save)
+        g_source_remove(zoom_save);
+    zoom_save = g_timeout_add(
+        400,
+        [](void *data) -> gboolean {
+            auto *self = static_cast<Window *>(data);
+            self->zoom_save = 0;
+            if (!self->closing)
+                self->save();
+            return G_SOURCE_REMOVE;
+        },
+        this);
+}
+
 void Window::apply() {
+    apply_zoom();
     setup_commands();
     visible(sidebar, cfg.sidebar_visible);
     visible(footer, cfg.bottom_bar);
@@ -246,7 +325,12 @@ void Window::reload() {
     if (launch.safe)
         return;
     try {
-        cfg = load_config(launch.config);
+        auto replacement = load_config(launch.config);
+        if (zoom_save) {
+            g_source_remove(zoom_save);
+            zoom_save = 0;
+        }
+        cfg = std::move(replacement);
         apply();
         notify("Settings reloaded");
     } catch (const exception &e) {
@@ -254,6 +338,10 @@ void Window::reload() {
     }
 }
 void Window::save() {
+    if (zoom_save) {
+        g_source_remove(zoom_save);
+        zoom_save = 0;
+    }
     if (!launch.safe) {
         try {
             save_config(launch.config, cfg);

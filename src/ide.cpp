@@ -1,4 +1,5 @@
 #include "ide.hpp"
+#include "ide_build.hpp"
 #include "ui.hpp"
 #include <algorithm>
 #include <fcntl.h>
@@ -305,6 +306,16 @@ GtkWidget *ide_toolbar(shared_ptr<Terminal> term, GtkWindow *parent) {
     action("sidebar-show-symbolic", "Toggle project explorer (Vim netrw)", "Lexplore");
     action("document-save-symbolic", "Save current buffer", "write");
     action("document-save-as-symbolic", "Save all buffers", "wall");
+    add(controls, button("Build…", [term, parent] {
+            build_dialog(parent, term->cwd(), [weak = weak_ptr<Terminal>(term)](const BuildLocation &point) {
+                auto t = weak.lock();
+                auto command = edit_command({point.path, point.line, {}});
+                if (point.column)
+                    command +=
+                        " | call cursor(" + to_string(point.line) + "," + to_string(point.column) + ")";
+                return t && run_ex(*t, command);
+            });
+        }));
     action("view-dual-symbolic", "Vertical split", "vsplit");
     action("view-more-horizontal-symbolic", "Horizontal split", "split");
     action("go-previous-symbolic", "Previous buffer", "hide bprevious");

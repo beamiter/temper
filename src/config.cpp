@@ -21,6 +21,18 @@ std::string state_dir() {
     return (fs::path(g_get_user_state_dir()) / "temper").string();
 }
 
+double Config::chrome_pixels() const {
+    std::string_view size = chrome_font_size;
+    bool pixels = size.ends_with("px");
+    if (pixels || size.ends_with("pt"))
+        size.remove_suffix(2);
+    double n = 0;
+    auto [end, ec] = std::from_chars(size.data(), size.data() + size.size(), n, std::chars_format::fixed);
+    if (ec != std::errc{} || end != size.data() + size.size() || !(n >= 4 && n <= 96))
+        throw std::runtime_error("chrome_font_size must be a size between 4 and 96 in px or pt");
+    return n * (pixels ? 1. : 96. / 72.) * chrome_font_scale;
+}
+
 namespace {
 using Error = std::runtime_error;
 
@@ -58,6 +70,8 @@ template <class C, class Visitor> void fields(C &c, Visitor visit) {
     visit("notify_long_block_threshold_ms", c.notify_long_block_threshold_ms);
     visit("ai_max_tokens", c.ai_max_tokens);
     visit("font_scale", c.font_scale);
+    visit("chrome_font_scale", c.chrome_font_scale);
+    visit("chrome_font_size", c.chrome_font_size);
     visit("opacity", c.opacity);
     visit("command_history_enabled", c.command_history_enabled);
     visit("notify_long_blocks", c.notify_long_blocks);
@@ -82,6 +96,8 @@ void validate(const Config &c) {
     };
     range(c.opacity, .01, 1, "opacity");
     range(c.font_scale, .1, 10, "font_scale");
+    range(c.chrome_font_scale, .1, 10, "chrome_font_scale");
+    c.chrome_pixels();
     range(c.scrollback, 0, 1000000, "scrollback");
     range(c.max_visible_blocks, 1, 100000, "max_visible_blocks");
     range(c.sidebar_width, 120, 800, "sidebar_width");

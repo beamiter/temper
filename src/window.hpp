@@ -50,7 +50,10 @@ class Window {
     std::string tab_query, preview_theme;
     GtkWidget *preview_title{};
     bool closing = false, dirty = false;
-    guint timer{}, motion{};
+    guint timer{}, motion{}, zoom_save{};
+    GtkCssProvider *zoom_style{};
+    void apply_zoom();
+    void scroll_zoom(bool controls, double dy);
     gint64 notice_until{}, last_tick{};
     double seconds = 0, mouse_x = -1, mouse_y = -1;
     std::filesystem::file_time_type mtime{};

@@ -135,6 +135,116 @@ void mark_selection(Pane *p) {
     }
 }
 
+// Track the exact retained records, not just their positions. Trimming can
+// remove a card from the middle of a range while both endpoints survive.
+struct CardRange {
+    Pane *pane;
+    GtkWidget *bar, *count;
+    std::vector<std::uint64_t> ids;
+    int anchor = -1, cursor = -1;
+    double start_y = 0;
+    std::weak_ptr<Terminal> owner;
+
+    explicit CardRange(Pane *p)
+        : pane(p), bar(styled(row(), "navigation")), count(add(bar, expand(label("", "caption")))),
+          owner(p->term) {
+        gtk_box_insert_child_after(GTK_BOX(p->root), bar, p->nav);
+        visible(bar, false);
+    }
+
+    int start() const {
+        if (ids.empty())
+            return -1;
+        const auto &v = pane->blocks;
+        auto it = std::find_if(v.begin(), v.end(), [&](const Block &b) { return b.id == ids.front(); });
+        if (std::size_t(v.end() - it) < ids.size() ||
+            !std::equal(ids.begin(), ids.end(), it, [](auto id, const Block &b) { return b.id == id; }))
+            return -1;
+        return int(it - v.begin());
+    }
+
+    void reset() {
+        ids.clear();
+        anchor = cursor = -1;
+        visible(bar, false);
+        mark_selection(pane);
+    }
+
+    int hit(double y) const {
+        int i = 0;
+        for (auto *card = gtk_widget_get_first_child(pane->list); card;
+             card = gtk_widget_get_next_sibling(card), ++i) {
+            graphene_rect_t rect;
+            if (gtk_widget_compute_bounds(card, pane->feed, &rect) &&
+                y <= rect.origin.y + rect.size.height + gtk_box_get_spacing(GTK_BOX(pane->list)) / 2.)
+                return i;
+        }
+        return i - 1;
+    }
+
+    static void begin(GtkGestureDrag *gesture, double x, double y, CardRange *r) {
+        if (r->owner.expired())
+            return;
+        auto *p = r->pane;
+        // Leave native label selection, scrolling and action buttons alone.
+        auto *target = gtk_widget_pick(p->feed, x, y, GTK_PICK_DEFAULT);
+        for (auto *w = target; w && w != p->feed; w = gtk_widget_get_parent(w)) {
+            if ((GTK_IS_LABEL(w) && gtk_label_get_selectable(GTK_LABEL(w))) || GTK_IS_SCROLLBAR(w) ||
+                (GTK_IS_BUTTON(w) && !gtk_widget_has_css_class(w, "command-header"))) {
+                gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_DENIED);
+                return;
+            }
+        }
+        r->start_y = y;
+        r->anchor = r->cursor = r->hit(y);
+    }
+
+    static void update(GtkGestureDrag *gesture, double, double dy, CardRange *r) {
+        if (r->owner.expired() || r->anchor < 0)
+            return;
+        int end = r->hit(r->start_y + dy);
+        auto *p = r->pane;
+        if (end < 0 || end == r->cursor || std::max(end, r->anchor) >= int(p->blocks.size()))
+            return;
+        gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+        r->cursor = end;
+        auto [first, last] = std::minmax(r->anchor, end);
+        r->ids.clear();
+        int i = 0;
+        for (auto *card = gtk_widget_get_first_child(p->list); card;
+             card = gtk_widget_get_next_sibling(card), ++i) {
+            if (i >= first && i <= last) {
+                gtk_widget_add_css_class(card, "selected");
+                r->ids.push_back(p->blocks[i].id);
+            } else
+                gtk_widget_remove_css_class(card, "selected");
+        }
+    }
+
+    static void end(GtkGestureDrag *, double, double, CardRange *r) {
+        if (r->owner.expired() || r->anchor < 0)
+            return;
+        r->anchor = r->cursor = -1;
+        if (r->ids.size() < 2 || r->start() < 0)
+            return r->reset();
+        gtk_label_set_text(GTK_LABEL(r->count), (to_string(r->ids.size()) + " selected").c_str());
+        visible(r->bar, true);
+    }
+
+    void attach() {
+        auto *drag = gtk_gesture_drag_new();
+        gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(drag), GTK_PHASE_CAPTURE);
+        g_signal_connect(drag, "drag-begin", G_CALLBACK(begin), this);
+        g_signal_connect(drag, "drag-update", G_CALLBACK(update), this);
+        g_signal_connect(drag, "drag-end", G_CALLBACK(end), this);
+        gtk_widget_add_controller(pane->feed, GTK_EVENT_CONTROLLER(drag));
+    }
+};
+
+CardRange *range(Pane *p) {
+    return static_cast<CardRange *>(g_object_get_data(G_OBJECT(p->root), "temper-card-range"));
+}
+
 void jump(Pane *p) {
     auto *a = scroll_offset(p);
     if (!a)
@@ -180,7 +290,7 @@ void Window::complete(Pane *p, Block b, long first) {
         layout(p);
         return;
     }
-    const bool follow = !reading(p);
+    const bool follow = !reading(p) && (!range(p) || range(p)->ids.empty());
     if (!follow)
         ++p->unread;
     else
@@ -253,7 +363,10 @@ void Window::navigate(Pane *p, int index) {
             (p->rows[index] < 1 || p->rows[index] - 1 < gtk_adjustment_get_lower(scroll_offset(p))))
             notify("Position no longer available. Open Review for the snapshot.");
     }
-    mark_selection(p);
+    if (auto *r = range(p))
+        r->reset();
+    else
+        mark_selection(p);
     jump(p);
     update_info(p);
 }
@@ -265,7 +378,18 @@ void Window::browse(Pane *p, int selected) {
         notify("No finished commands in this pane");
         return;
     }
-    review(win, p->blocks, selected, [this, p, weak = std::weak_ptr(p->term)](string command) {
+    std::vector<Block> records;
+    if (selected == -3) {
+        auto *r = range(p);
+        int i = r ? r->start() : -1;
+        if (i < 0)
+            return notify("Selection no longer available");
+        auto first = p->blocks.begin() + i;
+        records.assign(first, first + r->ids.size());
+        selected = -2;
+    } else
+        records = p->blocks;
+    review(win, std::move(records), selected, [this, p, weak = std::weak_ptr(p->term)](string command) {
         auto owner = weak.lock();
         if (!owner || !has(p) || p->term != owner || active() != p || p->term->busy() ||
             !safe_history_text(command)) {
@@ -307,6 +431,8 @@ void Window::place_card(Pane *p) {
                                               },
                                               "Select command"),
                                           chat ? "bubble" : "flat")));
+    styled(title, "command-header");
+    gtk_widget_set_tooltip_text(title, "Select command or drag across cards");
     auto *text = label(b.command, "monospace");
     gtk_label_set_single_line_mode(GTK_LABEL(text), true);
     gtk_label_set_xalign(GTK_LABEL(text), chat ? 1.f : 0.f);
@@ -357,6 +483,47 @@ void Window::place_card(Pane *p) {
 }
 
 void Window::layout(Pane *p) {
+    if (cards(p) && !range(p)) {
+        auto *r = new CardRange(p);
+        g_object_set_data_full(G_OBJECT(p->root), "temper-card-range", r,
+                               [](gpointer data) { delete static_cast<CardRange *>(data); });
+        add(r->bar, button("Copy selection", [this, p, r] {
+                if (r->owner.expired() || !has(p))
+                    return;
+                int first = r->start();
+                if (first < 0)
+                    return notify("Selection no longer available");
+                string text;
+                for (size_t i = 0; i < r->ids.size(); ++i) {
+                    const auto &b = p->blocks[first + i];
+                    if (!b.output_available)
+                        return notify("A snapshot is missing. Clipboard unchanged.");
+                    if (i)
+                        text += "\n";
+                    text += b.command;
+                    if (!b.output.empty()) {
+                        text += "\n";
+                        text += b.output;
+                    }
+                }
+                copy(p->root, text);
+                notify("Copied " + to_string(r->ids.size()) + " commands and retained output");
+            }));
+        add(r->bar, button("Review selection", [this, p, r] {
+                if (r->owner.expired() || !has(p))
+                    return;
+                focus(p, false);
+                browse(p, -3);
+            }));
+        add(r->bar, icon("window-close-symbolic", "Clear selection", [r] { r->reset(); }));
+        r->attach();
+    }
+    if (auto *r = range(p); r && !r->ids.empty()) {
+        if (r->start() < 0)
+            r->reset();
+        else if (r->anchor < 0)
+            visible(r->bar, !p->running);
+    }
     // Follow native wheel and scrollbar movement as well as commands.
     if (auto *a = scroll_offset(p); a && !g_object_get_data(G_OBJECT(a), "temper-reading")) {
         g_object_set_data(G_OBJECT(a), "temper-reading", GINT_TO_POINTER(1));

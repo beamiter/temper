@@ -210,11 +210,13 @@ void Terminal::event(const vector<string> &fields) {
 }
 
 void Terminal::finish(Block block, long first, unsigned sequence, unsigned attempts) {
-    long row;
-    vte_terminal_get_cursor_position(vte, nullptr, &row);
-    // VTE may still be parsing the PTY when the separate metadata pipe
-    // becomes readable. Wait for the input row to reach the display.
-    if (sequence == sequence_ && first >= 0 && row < first && attempts < 8) {
+    long row, column;
+    vte_terminal_get_cursor_position(vte, &column, &row);
+    // The metadata pipe can become readable before VTE has rendered the
+    // output. In particular, a resize can leave the cursor on the empty
+    // row just after Enter. Let the next prompt arrive before snapshotting.
+    // A shell with an empty prompt still completes after the bounded wait.
+    if (sequence == sequence_ && first >= 0 && (row < first || column == 0) && attempts < 8) {
         ui::later(
             [weak = weak_from_this(), first, sequence, attempts, b = std::move(block)]() mutable {
                 if (auto t = weak.lock())

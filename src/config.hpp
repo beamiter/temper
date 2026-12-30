@@ -12,7 +12,9 @@ struct Config {
     std::string ai_provider = "openai", ai_base_url, ai_model;
     int scrollback = 5000, max_visible_blocks = 200, sidebar_width = 237;
     int notify_long_block_threshold_ms = 10000, ai_max_tokens = 1024;
-    double font_scale = 1, opacity = 1;
+    double font_scale = 1, chrome_font_scale = 1, opacity = 1;
+    std::string chrome_font_size = "14px";
+    double chrome_pixels() const;
     bool command_history_enabled = true, notify_long_blocks = true;
     bool workspace_wallpaper = true, wallpaper_animation = true;
     bool show_welcome_on_startup = true, sidebar_visible = true, bottom_bar = true;

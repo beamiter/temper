@@ -24,7 +24,7 @@ start() {
     "$bin" "$@" >>"$log" 2>&1 &
     pid=$!
     local wid
-    wid=$(timeout 20 xdotool search --onlyvisible --sync --pid "$pid" --name 'Temper' | head -1)
+    wid=$(timeout 20 xdotool search --all --onlyvisible --sync --pid "$pid" --name 'Temper' | head -1)
     xdotool windowfocus --sync "$wid"
     sleep .6
 }
@@ -85,6 +85,13 @@ wait_for 'christmas' "$settings"
 key Escape
 command_line 'echo welcome > proof'
 wait_for 'welcome' proof
+# Wheel motion over the sidebar and terminal must change separate settings.
+xdotool mousemove 95 250 keydown ctrl click 4 keyup ctrl
+wait_for 'chrome_font_scale = 1.1' "$settings"
+grep -q '^font_scale = 1.0' "$settings"
+xdotool mousemove 671 410 keydown ctrl click 5 keyup ctrl
+wait_for 'font_scale = 0.9' "$settings"
+grep -q '^chrome_font_scale = 1.1' "$settings"
 key ctrl+shift+w
 wait "$pid"
 pid=
@@ -100,4 +107,4 @@ if command -v vim >/dev/null; then
     pid=
 fi
 if grep -E 'CRITICAL|assertion.*failed' "$log"; then exit 1; fi
-echo 'GTK window, nested splits, PTY preservation and shell launch passed'
+echo 'GTK window, nested splits, PTY preservation, wallpaper and font scaling passed'
