@@ -13,6 +13,7 @@ namespace {
 using namespace std;
 // jterm_core/adapters/terminal_remote/wire.rs v1.
 constexpr size_t max_rows = 160, max_cols = 512, max_text = 128 * 1024, max_runs = 4096;
+constexpr size_t max_history = 48, max_card_text = 32 * 1024;
 constexpr unsigned bold = 1, underline = 8, cursor = 16, italic = 32;
 
 struct Paint {
@@ -152,7 +153,27 @@ struct Screen {
         }
     }
 
-    void capture(VteTerminal *vte) {
+    void put(gunichar c, string_view value, Paint paint, bool wide, bool more) {
+        if (c == '\n') {
+            finish_line();
+            if (more)
+                line();
+        } else if (c == '\t') {
+            int spaces = min(8 - x % 8, max(1, width - x));
+            for (int i = 0; i < spaces; ++i)
+                glyph(" ", 1, paint);
+        } else if (unsafe(c)) {
+            glyph(" ", 1, paint);
+        } else {
+            int cells = g_unichar_iszerowidth(c)                                 ? 0
+                        : (wide ? g_unichar_iswide_cjk(c) : g_unichar_iswide(c)) ? 2
+                                                                                 : 1;
+            glyph(value, cells, paint);
+        }
+    }
+
+    long first_row = 0, retained = 0;
+    void capture(VteTerminal *vte, bool scrollback) {
         // Bound work even for extreme geometries. VTE's visible snapshot is
         // the only reliable row source across alternate-buffer transitions.
         if (width < 1 || height < 1 || width > 4096 || height > 2048 || width * height > 512 * 1024) {
@@ -183,6 +204,32 @@ struct Screen {
         vte_terminal_get_cursor_position(vte, &cx, &cy);
         if (adj) {
             auto first = long(floor(gtk_adjustment_get_value(adj)));
+            auto upper = long(gtk_adjustment_get_upper(adj));
+            // VTE retains absolute row numbers after discarding the oldest
+            // lines. Verify the proposed range against the exact live page
+            // before reading anything preceding it. Skip ambiguous views.
+            auto origin = max(0L, cy + 1 - upper);
+            if (scrollback && first > 0 && first + height == upper &&
+                !vte_terminal_get_scroll_unit_is_pixels(vte)) {
+                long start = first + origin;
+                g_autofree char *page = vte_terminal_get_text_range_format(
+                    vte, VTE_FORMAT_TEXT, start, 0, start + height - 1, width, nullptr);
+                auto expected = value;
+                if (expected.ends_with('\n'))
+                    expected.remove_suffix(1);
+                // Moving the cursor up after eviction can produce a false
+                // match on repeated lines. The last visible row must be
+                // nonempty and no possible later last row may have text.
+                g_autofree char *later = vte_terminal_get_text_range_format(
+                    vte, VTE_FORMAT_TEXT, start + height, 0, start + 2 * height - 1, width, nullptr);
+                if (page && !expected.empty() && !expected.ends_with('\n') && expected == page && later &&
+                    string_view(later).find_first_not_of('\n') == string_view::npos) {
+                    first_row = start;
+                    retained = first;
+                    first = start;
+                } else
+                    clipped = true;
+            }
             if (cx >= 0 && cx < width && cy >= first && cy < first + height) {
                 cursor_row = int(cy - first);
                 cursor_col = int(cx);
@@ -197,22 +244,7 @@ struct Screen {
             while (span < styles.spans.size() && offset >= styles.spans[span].end)
                 ++span;
             auto paint = span < styles.spans.size() ? styles.spans[span].paint : Paint{};
-            if (c == '\n') {
-                finish_line();
-                if (*next)
-                    line();
-            } else if (c == '\t') {
-                int spaces = min(8 - x % 8, max(1, width - x));
-                for (int i = 0; i < spaces; ++i)
-                    glyph(" ", 1, paint);
-            } else if (unsafe(c)) {
-                glyph(" ", 1, paint);
-            } else {
-                int cells = g_unichar_iszerowidth(c)                                 ? 0
-                            : (wide ? g_unichar_iswide_cjk(c) : g_unichar_iswide(c)) ? 2
-                                                                                     : 1;
-                glyph(string_view(ptr, next - ptr), cells, paint);
-            }
+            put(c, string_view(ptr, next - ptr), paint, wide, *next);
             ptr = next;
         }
         finish_line();
@@ -223,6 +255,68 @@ struct Screen {
         }
         while (y < height)
             line();
+    }
+
+    void plain(string_view text, bool wide) {
+        line();
+        for (auto *p = text.data(), *end = p + text.size(); p < end;) {
+            auto *next = g_utf8_next_char(p);
+            put(g_utf8_get_char(p), string_view(p, next - p), {}, wide, next < end);
+            p = next;
+        }
+    }
+
+    size_t prepend(VteTerminal *vte, const PhoneHistory &source) {
+        auto live = rows.size();
+        if (!source.enabled || live == max_rows || width < 1 || width > 4096 || height < 1 || height > 2048 ||
+            width * height > 512 * 1024)
+            return 0;
+        auto room = min(max_history, max_rows - live);
+        const bool wide = vte_terminal_get_cjk_ambiguous_width(vte) == 2;
+        size_t budget = source.cards ? max_card_text : max_text;
+        auto push = [&](string_view text) {
+            if (text.size() > budget || !g_utf8_validate(text.data(), text.size(), nullptr)) {
+                clipped = true;
+                return false;
+            }
+            Screen part{};
+            part.width = width;
+            part.plain(text, wide);
+            clipped |= part.clipped || size_t(part.y) > room;
+            for (auto it = part.rows.rbegin(); it != part.rows.rend() && room; ++it) {
+                // Plain, unstyled history uses at most one run per row.
+                size_t bytes = it->empty() ? 0 : it->front().text.size();
+                if (bytes > budget) {
+                    clipped = true;
+                    return false;
+                }
+                rows.push_front(std::move(*it));
+                budget -= bytes;
+                --room;
+            }
+            return room && budget;
+        };
+        if (source.cards) {
+            if (!source.visible)
+                return 0;
+            const auto &lines = source.cards->lines;
+            for (auto it = lines.rbegin(); it != lines.rend(); ++it) {
+                if (!source.visible->contains(it->id))
+                    continue;
+                clipped |= it->clipped;
+                if (!push(it->text))
+                    break;
+            }
+        } else {
+            for (long back = 1; back <= retained && room; ++back) {
+                long row = first_row - back;
+                g_autofree char *line =
+                    vte_terminal_get_text_range_format(vte, VTE_FORMAT_TEXT, row, 0, row, width, nullptr);
+                if (!line || !push(string_view(line, strnlen(line, budget + 1))))
+                    break;
+            }
+        }
+        return rows.size() - live;
     }
 
     JsonArray *encode() {
@@ -268,17 +362,55 @@ struct Screen {
 };
 } // namespace
 
-JsonObject *phone_frame(VteTerminal *vte, uint32_t generation, bool writable) {
+void PhoneCardTail::append(VteTerminal *vte, const Block &block) {
+    if (block.id <= after || !block.output_available || block.output.empty() ||
+        g_object_get_data(G_OBJECT(vte), "temper-phone-alternate"))
+        return;
+    after = block.id;
+    Screen page{};
+    page.width = int(vte_terminal_get_column_count(vte));
+    if (page.width < 1 || page.width > 4096)
+        return;
+    string_view text(block.output);
+    page.clipped = block.output_truncated;
+    if (text.size() > max_card_text) {
+        page.clipped = true;
+        text.remove_prefix(text.size() - max_card_text);
+        while (!text.empty() && (static_cast<unsigned char>(text.front()) & 0xc0) == 0x80)
+            text.remove_prefix(1);
+    }
+    if (text.empty() || !g_utf8_validate(text.data(), text.size(), nullptr))
+        return;
+    page.plain(text, vte_terminal_get_cjk_ambiguous_width(vte) == 2);
+    size_t bytes = 0;
+    for (auto &line : lines)
+        bytes += line.text.size();
+    for (auto &row : page.rows) {
+        string value = row.empty() ? string{} : std::move(row.front().text);
+        bytes += value.size();
+        lines.push_back({block.id, std::move(value), page.clipped});
+        while (lines.size() > max_history || bytes > max_card_text) {
+            bytes -= lines.front().text.size();
+            lines.pop_front();
+            if (!lines.empty())
+                lines.front().clipped = true;
+        }
+    }
+}
+
+JsonObject *phone_frame(VteTerminal *vte, uint32_t generation, bool writable, PhoneHistory history) {
     Screen screen{};
     screen.width = int(vte_terminal_get_column_count(vte));
     screen.height = int(vte_terminal_get_row_count(vte));
-    screen.capture(vte);
+    bool alternate = g_object_get_data(G_OBJECT(vte), "temper-phone-alternate") != nullptr;
+    history.enabled &= !alternate;
+    screen.capture(vte, history.enabled && !history.cards);
+    auto count = screen.prepend(vte, history);
     auto *frame = json_object_new();
     json_object_set_array_member(frame, "rows", screen.encode());
     json_object_set_int_member(frame, "cols", std::clamp(screen.width, 1, int(max_cols)));
-    json_object_set_int_member(frame, "history", 0);
-    json_object_set_boolean_member(frame, "alternate",
-                                   g_object_get_data(G_OBJECT(vte), "temper-phone-alternate") != nullptr);
+    json_object_set_int_member(frame, "history", count);
+    json_object_set_boolean_member(frame, "alternate", alternate);
     json_object_set_int_member(frame, "generation", generation);
     json_object_set_boolean_member(frame, "writable", writable);
     json_object_set_boolean_member(frame, "clipped", screen.clipped);

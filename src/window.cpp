@@ -151,6 +151,12 @@ void Window::build() {
             [this](string message) {
                 if (!closing)
                     notify(message);
+            },
+            [this]() -> PhoneCards {
+                auto *p = active();
+                if (p && (p->mode == "block" || p->mode == "chat"))
+                    return {&p->blocks, p->list};
+                return {};
             }));
     right(eva_button = button("Eva", [this] { show_eva(); }));
     right(icon("edit-find-symbolic", "Find   Ctrl+Shift+F", [this] { search(); }));

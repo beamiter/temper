@@ -12,23 +12,35 @@ using namespace std;
 struct Inspector {
     vector<GtkWidget *> checks;
     GtkTextBuffer *buffer{};
-    GtkWidget *compare{}, *select_all{}, *clear{}, *json{};
+    GtkWidget *compare{}, *select_all{}, *clear{}, *json{}, *query{}, *baseline{};
+    GtkEventController *keys{};
 
     explicit Inspector(GtkWindow *w) {
         assert(w);
         scan(GTK_WIDGET(w));
-        assert(buffer && compare && select_all && clear && json);
+        g_autoptr(GListModel) controllers = gtk_widget_observe_controllers(GTK_WIDGET(w));
+        for (guint i = 0; i < g_list_model_get_n_items(controllers); ++i) {
+            g_autoptr(GtkEventController) c = GTK_EVENT_CONTROLLER(g_list_model_get_item(controllers, i));
+            if (!g_strcmp0(gtk_event_controller_get_name(c), "temper-review-shortcuts"))
+                keys = c;
+        }
+        assert(buffer && compare && select_all && clear && json && query && baseline && keys);
     }
     void scan(GtkWidget *w) {
         if (GTK_IS_CHECK_BUTTON(w))
             checks.push_back(w);
+        if (GTK_IS_SEARCH_ENTRY(w))
+            query = w;
         if (GTK_IS_TEXT_VIEW(w))
             buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(w));
         if (GTK_IS_BUTTON(w)) {
             const auto *text = gtk_button_get_label(GTK_BUTTON(w));
             string_view name = text ? text : "";
-            if (name == "Compare 2 outputs")
+            if (name == "Compare 2 outputs" || name == "Compare previous run" ||
+                name == "Compare with baseline")
                 compare = w;
+            else if (name == "Set baseline" || name == "Clear baseline")
+                baseline = w;
             else if (name == "Select all")
                 select_all = w;
             else if (name == "Clear")
@@ -46,7 +58,115 @@ struct Inspector {
         return s;
     }
     void pick(int n, bool value) { gtk_check_button_set_active(GTK_CHECK_BUTTON(checks.at(n)), value); }
+    void filter(const char *s) {
+        gtk_editable_set_text(GTK_EDITABLE(query), s);
+        g_signal_emit_by_name(query, "search-changed");
+    }
+    bool press(guint key, GdkModifierType mods = GDK_ALT_MASK, bool release = true) {
+        gboolean handled = false;
+        g_signal_emit_by_name(keys, "key-pressed", key, 0, mods, &handled);
+        if (release)
+            g_signal_emit_by_name(keys, "key-released", key, 0, mods);
+        return handled;
+    }
 };
+
+void test_pairs() {
+    vector<Block> records{
+        {"build", "oldest", "/src", 0, 0, 0, 40},     {"build", "closest", "/src", 0, 0, 0, 90},
+        {"build ", "space", "/src", 0, 0, 0, 33},     {"Build", "case", "/src", 0, 0, 0, 34},
+        {"build", "elsewhere", "/src/", 0, 0, 0, 26}, {"build", "chosen", "/src", 0, 0, 0, 3},
+        {"build", "later", "/src", 0, 0, 0, 1}};
+    auto pair = resolve_comparison(&records, {3});
+    assert(pair.size() == 2 && pair[0]->id == 90 && pair[1]->id == 3);
+    assert(resolve_comparison(&records, {40}).empty());
+    assert(resolve_comparison(nullptr, {3}).empty());
+    assert(resolve_comparison(&records, {999}).empty());
+    assert(resolve_comparison(&records, {3}, 3).empty());
+    assert(resolve_comparison(&records, {3}, 999).empty());
+    assert(resolve_comparison(&records, {3, 1, 90}).empty());
+    assert(resolve_comparison(&records, {3}, 1) == resolve_selection(&records, {3, 1}));
+    assert(resolve_comparison(&records, {26, 90}, 1) == resolve_selection(&records, {90, 26}));
+    records[1].output_available = false;
+    assert(resolve_comparison(&records, {3}) == pair); // never skip an unavailable snapshot
+    records[1].output_available = true;
+    records[1].output_truncated = true;
+    assert(resolve_comparison(&records, {3}) == pair);
+    auto duplicate = records.front();
+    duplicate.id = 90;
+    records.push_back(duplicate);
+    assert(resolve_comparison(&records, {3}).empty());
+    records.back().id = 3;
+    assert(resolve_comparison(&records, {3}).empty());
+    auto incomplete = [](string cmd, string path) {
+        vector<Block> records{{cmd, "A", path, 0, 0, 0, 14}, {cmd, "B", path, 0, 0, 0, 5}};
+        assert(resolve_comparison(&records, {5}).empty());
+        assert(resolve_comparison(&records, {5, 14}).size() == 2);
+        assert(resolve_comparison(&records, {5}, 14).size() == 2);
+    };
+    for (auto command : {"", " \t　", "[command too long to report]", "(command capture unavailable)",
+                         "build\uFFFD", "\xff"})
+        incomplete(command, "/src");
+    incomplete(string("build\0extra", 11), "/src");
+    for (auto path : {"", "/bad\uFFFD", "/bad\xff"})
+        incomplete("build", path);
+}
+
+void test_comparison_controls(GtkWindow *parent) {
+    vector<Block> records{{"make", "first\n", "/a", 0, 0, 0, 50},
+                          {"make", "previous\n", "/a", 0, 0, 0, 60},
+                          {"other", "different\n", "/b", 0, 0, 0, 41},
+                          {"make", "current\n", "/a", 0, 0, 0, 2}};
+    ReviewIds selected;
+    ReviewContext source{[&] { return &records; }, [&](ReviewIds ids) { selected = std::move(ids); },
+                         [](string) { assert(false); }, [](string) { assert(false); }};
+    auto *w = review(parent, source, {2}, review_compare);
+    Inspector r(w);
+    assert(r.preview().find("- previous\n+ current") != string::npos);
+    assert(r.press(GDK_KEY_Escape, GdkModifierType(0)) && r.preview().find("Before") == string::npos);
+    r.filter("current");
+    assert(!gtk_widget_get_visible(r.checks[2]));
+    assert(r.press(GDK_KEY_r) && r.preview().find("- previous\n+ current") != string::npos);
+    assert(r.press(GDK_KEY_b, GDK_ALT_MASK, false));
+    assert(r.press(GDK_KEY_b)); // key repeat does not clear the baseline
+    assert(selected.empty() && !gtk_widget_get_sensitive(r.compare));
+    r.filter("no matches");
+    assert(gtk_widget_get_sensitive(r.baseline));
+    r.filter("different");
+    r.pick(1, true);
+    assert(selected == ReviewIds{41} && gtk_widget_get_sensitive(r.compare));
+    assert(r.press(GDK_KEY_r) && r.preview().find("- different\n+ current") != string::npos);
+    assert(r.press(GDK_KEY_Escape, GdkModifierType(0)) && gtk_widget_get_sensitive(r.compare));
+    assert(r.press(GDK_KEY_b) && !gtk_widget_get_sensitive(r.compare));
+    g_signal_emit_by_name(r.baseline, "clicked");
+    r.filter("");
+    r.pick(0, true);
+    r.pick(2, true);
+    assert(r.press(GDK_KEY_r) && r.preview().find("- previous\n+ current") != string::npos);
+    r.pick(2, false);
+    records.erase(records.begin() + 2); // baseline disappears, no automatic fallback
+    assert(r.press(GDK_KEY_r) && !gtk_widget_get_sensitive(r.compare));
+    assert(r.preview().find("Before") == string::npos);
+    gtk_window_destroy(w);
+
+    w = review(parent, source, {2}, review_compare);
+    Inspector stale(w);
+    assert(gtk_widget_get_sensitive(stale.compare));
+    records.erase(records.begin() + 1);
+    assert(stale.press(GDK_KEY_Escape, GdkModifierType(0)));
+    g_signal_emit_by_name(stale.compare, "clicked");
+    assert(!gtk_widget_get_sensitive(stale.compare) && stale.preview().find("Before") == string::npos);
+    gtk_window_destroy(w);
+
+    source.compare_key_bound = source.baseline_key_bound = true;
+    w = review(parent, source, {2});
+    Inspector bound(w);
+    assert(!bound.press(GDK_KEY_b) && !bound.press(GDK_KEY_r));
+    assert(!bound.press(GDK_KEY_b, GdkModifierType(GDK_ALT_MASK | GDK_CONTROL_MASK)));
+    g_signal_emit_by_name(bound.compare, "clicked");
+    assert(bound.preview().find("- first\n+ current") != string::npos);
+    gtk_window_destroy(w);
+}
 
 void test_review() {
     g_autofree char *dir = g_dir_make_tmp("temper-review-XXXXXX", nullptr);
@@ -91,6 +211,11 @@ void test_review() {
     if (!gtk_init_check())
         return;
     auto *parent = GTK_WINDOW(gtk_window_new());
+    test_comparison_controls(parent);
+    auto *older = review(parent, source, {5}, review_compare);
+    Inspector offscreen(older);
+    assert(offscreen.checks.size() == 256 && offscreen.preview().find("- line 4\n+ line 5") != string::npos);
+    gtk_window_destroy(older);
     auto *w = review(parent, source, {1});
     Inspector a(w);
     assert(a.checks.size() == 257);
@@ -131,6 +256,7 @@ void test_review() {
 } // namespace
 
 int main() {
+    test_pairs();
     test_review();
     Block a{"ls", "same\nold\n", "/work", 0, 123, 100, 42};
     Block b{"ls", "same\nnew\n", "/work", 2, 150, 22, 44};

@@ -17,6 +17,8 @@ class PhoneLink {
     void tick();
     // Zero when disconnected. A fresh ID invalidates old view generations.
     std::uint64_t connection() const;
+    // Also catches a successful connect and immediate close in one tick.
+    bool ended() const;
 
   private:
     struct State;

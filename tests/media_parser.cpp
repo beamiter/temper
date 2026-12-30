@@ -78,6 +78,11 @@ int main() {
               "png");
     segmented(kitty("a=T,i=12,f=100,t=d", encoded), png, "png");
     segmented(kitty("a=T,i=12,f=100,o=z", base64(zlib_data(png))), png, "png");
+    auto compressed = base64(zlib_data(png));
+    segmented(kitty("a=T,i=12,p=2,f=100,o=z,m=1", compressed.substr(0, 3)) +
+                  kitty("q=2,m=1", " \t" + compressed.substr(3, 16) + "\r\n") +
+                  kitty("m=0", compressed.substr(19)),
+              png, "png");
     const auto first = kitty("a=T,i=12,f=100,c=3,r=2,C=1,m=1", encoded.substr(0, 5));
     const auto middle = kitty("m=1,q=2", encoded.substr(5, 7));
     const auto last = kitty("m=0", encoded.substr(12));
@@ -90,6 +95,37 @@ int main() {
     assert(received.size() == 1);
     assert(received[0].columns == 3 && received[0].rows == 2 && !received[0].move_cursor &&
            received[0].id == 12);
+
+    received.clear();
+    parser.feed(first + kitty("a=T,i=55,f=24,s=1,v=1,o=z", base64(zlib_data("\xff\x01\x02"))) + middle +
+                last);
+    assert(received.size() == 2 && received[0].id == 55 && received[0].width == 1 && received[1].id == 12 &&
+           received[1].columns == 3 && !received[1].move_cursor);
+    received.clear();
+    parser.feed(kitty("a=p,i=55,p=8,c=4,r=3,x=1,y=2,w=5,h=6,X=2,Y=3", "") + kitty("a=d,d=i,i=55,p=8", "") +
+                kitty("a=d,d=I,i=55", ""));
+    assert(received.size() == 3);
+    auto &placement = received.front();
+    assert(placement.kitty && placement.kind == MediaEvent::Kind::Show && placement.placement == 8 &&
+           placement.x == 1 && placement.y == 2 && placement.crop_width == 5 && placement.crop_height == 6 &&
+           placement.offset_x == 2 && placement.offset_y == 3 && placement.columns == 4 &&
+           placement.rows == 3);
+    assert(received[1].placement == 8 && !received[1].free_data && received[2].free_data);
+    received.clear();
+    for (auto keys : {"a=d,d=i", "a=d,d=a,i=9", "a=d,i=8,p=1", "a=d,d=A,x=1", "a=d,d=i,i=1,p=3,p=4",
+                      "a=p,p=1", "a=p,i=1,x=99999999", "a=p,i=1,p=4294967296", "a=p,i=1,X=-2", "a=p,i=1,U=1",
+                      "a=p,i=1,C=2", "a=p,i=1,z=-1", "a=p,i=1,m=1"})
+        parser.feed(kitty(keys, ""));
+    assert(received.empty());
+    for (auto keys : {"a=q,f=24,s=1,v=1", "a=q,i=0", "a=q,i=7,t=f", "a=q,i=7,t=t", "a=q,i=7,t=s",
+                      "a=q,i=7,m=1", "a=q,i=7,q=2", "a=q,i=7,i=9"})
+        parser.feed(kitty(keys, "/wAA"));
+    assert(received.empty());
+    parser.feed(kitty("a=q,i=7,f=24,s=1,v=1", "/wAA") + kitty("a=q,i=9,f=100,q=1", "%%%"));
+    assert(received.size() == 2 && received[0].kind == MediaEvent::Kind::Query && received[0].id == 7 &&
+           !received[0].display && received[0].format == "png");
+    assert(received[1].kind == MediaEvent::Kind::Query && received[1].id == 9 && received[1].quiet == 1 &&
+           received[1].bytes.empty() && received[1].format.empty());
 
     received.clear();
     // Non-media OSCs, UTF-8 data, SIXEL, clipboard, shell markers, alternate

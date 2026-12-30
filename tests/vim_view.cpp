@@ -18,7 +18,11 @@ bool until(const function<bool()> &done) {
     return done();
 }
 
-unsigned painted(GtkWidget *widget, bool *found_color = nullptr) {
+struct Ink {
+    int left = 0, visual = 0, folded = 0, tail = 0, right = 0, nested = 0;
+    bool visual_left = false, visual_right = false;
+};
+unsigned painted(GtkWidget *widget, Ink *ink = nullptr) {
     int width = gtk_widget_get_width(widget), height = gtk_widget_get_height(widget);
     if (!gtk_widget_get_mapped(widget) || width < 1 || height < 1)
         return 0;
@@ -39,11 +43,31 @@ unsigned painted(GtkWidget *widget, bool *found_color = nullptr) {
     auto *bytes = cairo_image_surface_get_data(surface);
     for (int i = 0; i < height * cairo_image_surface_get_stride(surface); ++i)
         sum = sum * 31 + bytes[i];
-    if (found_color) {
+    if (ink) {
         auto *pixels = reinterpret_cast<unsigned *>(bytes);
         for (int i = 0; i < width * height; ++i) {
-            if ((pixels[i] & 0xffffff) == 0x204060) {
-                *found_color = true;
+            switch (pixels[i] & 0xffffff) {
+            case 0x204060:
+                ++ink->left;
+                break;
+            case 0x574b90:
+                ++ink->visual;
+                if (i % width < width / 2)
+                    ink->visual_left = true;
+                else
+                    ink->visual_right = true;
+                break;
+            case 0x315a44:
+                ++ink->folded;
+                break;
+            case 0x7b2662:
+                ++ink->tail;
+                break;
+            case 0x91702f:
+                ++ink->right;
+                break;
+            case 0x164099:
+                ++ink->nested;
                 break;
             }
         }
@@ -64,6 +88,16 @@ void parse() {
     for (auto *bad :
          {"[]", "{}", "invalid", "[1,[]]", "[2,[1,1,\"n\",1,1]]", R"([1,[1,1,"n",1,1],80,24,{},[]])",
           R"([1,[1,1,"n",1,1],80,24,{"0":["","",0]},[[1,1,80,[[0,81,0,"x"]]]]])"})
+        assert(!frame.receive(bad) && frame.rows.empty());
+    // Disjoint screen spans may share a row, including in reverse order.
+    assert(frame.receive(
+        R"([1,[1,6,"b",2,4,2],10,8,{"0":["","",0],"3":["","#574b90",0]},[[1,6,5,[[0,2,0,"文"]],[0,2,3]],[1,1,4,[]],[2,1,4,[]]]])"));
+    assert(frame.cursor_cells == 2 && frame.rows[0].selection_width == 2 &&
+           frame.rows[0].selection_style == 3);
+    for (auto *bad : {R"([1,[1,1,"n",1,1],10,3,{"0":["","",0]},[[1,6,5,[]],[1,1,6,[]]]])",
+                      R"([1,[1,1,"V",1,1],10,3,{"0":["","",0]},[[1,2,5,[],[4,2,0]]]])",
+                      R"([1,[1,1,"v",1,1],10,3,{"0":["","",0]},[[1,1,5,[],[2,1,8]]]])",
+                      R"([1,[1,10,"n",1,1,2],10,3,{"0":["","",0]},[[1,1,10,[]]]])"})
         assert(!frame.receive(bad) && frame.rows.empty());
     assert(frame.receive(snapshot));
     assert(frame.receive("[0]") && frame.rows.empty());
@@ -91,7 +125,9 @@ void mapped() {
     string dir = tmp;
     g_free(tmp);
     auto path = dir + "/example.txt";
-    ofstream(path) << "abc\n第二行\n" << string(125, 'w') << "\n";
+    ofstream(path) << "abc\n第二行\n" << string(125, 'w') << "TAIL\n";
+    ofstream(dir + "/right.txt") << "RIGHT 中文 e\u0301\nsecond\n";
+    ofstream(dir + "/nested.txt") << "NESTED\n";
     auto term = make_shared<Terminal>();
     auto *window = GTK_WINDOW(gtk_window_new());
     gtk_window_set_default_size(window, 760, 460);
@@ -108,8 +144,12 @@ void mapped() {
     assert(args[1] == "-c");
     auto *view = gtk_widget_get_last_child(GTK_WIDGET(overlay));
     assert(!gtk_widget_get_can_target(view));
-    args.insert(args.begin() + 1, {"-Nu", "NONE", "-n", "-i", "NONE", "-c", "syntax match Test /abc/", "-c",
-                                   "hi Test guibg=#204060 guifg=#ff3366 gui=bold"});
+    args.insert(args.begin() + 1,
+                {"-Nu", "NONE", "-n", "-i", "NONE", "-c", "syntax match Test /abc/", "-c",
+                 "hi Test guibg=#204060 guifg=#ff3366 gui=bold", "-c",
+                 "hi Visual guibg=#574b90 guifg=#ffffee gui=NONE | hi Folded guibg=#315a44 | hi Tail "
+                 "guibg=#7b2662 | hi Other guibg=#91702f | hi Third guibg=#164099",
+                 "-c", "syntax match Tail /TAIL/"});
     gtk_window_present(window);
     gtk_widget_grab_focus(term->widget());
     term->spawn(dir, args, false);
@@ -118,9 +158,9 @@ void mapped() {
         cerr << "No native Vim frame. Terminal reports:\n" << term->text() << endl;
         abort();
     }
-    bool styled = false;
+    Ink styled;
     auto before = painted(view, &styled);
-    assert(styled);
+    assert(styled.left && styled.tail);
     auto send = [&](const char *keys) { vte_terminal_feed_child(term->vte, keys, -1); };
     send("AMODIFIED");
     assert(until([&] {
@@ -140,7 +180,51 @@ void mapped() {
     assert(until([&] { return !gtk_widget_get_visible(view); }));
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(button), true);
     assert(until(active));
-    send(":q\r");
+    const int cell = int(vte_terminal_get_char_width(term->vte) * vte_terminal_get_char_height(term->vte));
+    auto expect = [&](const char *keys, auto check) {
+        send(keys);
+        Ink last;
+        if (!until([&] {
+                last = {};
+                return gtk_widget_get_visible(view) && painted(view, &last) && check(last);
+            })) {
+            cerr << "Native Vim paint missing after " << keys << " · colors " << last.left << " "
+                 << last.visual << " " << last.folded << " " << last.tail << " " << last.right << " "
+                 << last.nested << "\n"
+                 << term->text() << endl;
+            abort();
+        }
+    };
+    auto plain = [](Ink i) { return !i.visual && i.left; };
+    expect("gg0v4l", [=](Ink i) { return i.visual >= 2 * cell; });
+    expect("\033", plain);
+    expect("gg0Vj", [=](Ink i) { return i.visual >= 8 * cell; });
+    expect("\033", plain);
+    expect("gg0\0262lj", [=](Ink i) { return i.visual >= cell && i.visual < 8 * cell; });
+    expect("\033", plain);
+    expect(":2,3fold\r", [=](Ink i) { return i.folded > 12 * cell && !i.tail; });
+    expect("2Gzv", [](Ink i) { return !i.folded && i.tail; });
+    expect(":set nowrap\rG$", [](Ink i) { return !i.left && i.tail; });
+    expect("gg0", [](Ink i) { return i.left && !i.tail; });
+    // Vim renders a selection in both views of one buffer, but not in a
+    // different buffer. The active cursor still belongs to just one split.
+    expect(":vsplit\rgg0v4l", [](Ink i) { return i.visual_left && i.visual_right; });
+    expect("\033:close\r", plain);
+    expect(":vsplit right.txt\r:syntax match Other /RIGHT/\r", [](Ink i) { return i.left && i.right; });
+    expect("gg0v4l", [](Ink i) { return i.left && i.visual && !i.right; });
+    expect("\033:split nested.txt\r:syntax match Third /NESTED/\r",
+           [](Ink i) { return i.left && i.right && i.nested && !i.visual; });
+    auto native_splits = [](Ink i) { return i.left && i.right && i.nested; };
+    send(":call win_execute(win_getid(2), 'setlocal conceallevel=2')\r");
+    assert(until([&] { return !gtk_widget_get_visible(view); }));
+    expect(":call win_execute(win_getid(2), 'setlocal conceallevel=0')\r", native_splits);
+    send(":let g:panel = popup_create('floating help', {})\r");
+    assert(until([&] { return !gtk_widget_get_visible(view); }));
+    expect(":call popup_hide(g:panel)\r", native_splits);
+    send(":call popup_show(g:panel)\r");
+    assert(until([&] { return !gtk_widget_get_visible(view); }));
+    expect(":call popup_clear()\r", native_splits);
+    send(":qa!\r");
     assert(until([&] { return !term->alive(); }));
     gtk_window_destroy(window);
     weak_ptr<Terminal> weak = term;

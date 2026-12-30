@@ -109,7 +109,8 @@ class Coordinator:
 
 
 FEATURES = ["withdrawal_resume_v1", "dialogue_history_v1", "voice_text_v1", "cognition_notice_v1",
-            "cognition_proposal_v1", "cognition_delegation_v1", "provider_controls_v1"]
+            "cognition_proposal_v1", "cognition_delegation_v1", "conversation_context_v1",
+            "conversation_transfer_v1", "provider_controls_v1", "conversation_sources_v1"]
 
 
 class Workspace(Coordinator):
@@ -153,6 +154,10 @@ class Workspace(Coordinator):
                 "context", {}).get("revision", 0) + 1
             self.last["context_observed"] = data
             return
+        elif kind == "conversation_control":
+            assert body == dict(type=kind, context=self.last["context_observed"]["context"], action="pause")
+            self.send("conversation_context", context=body["context"], conversation_id="a" * 32,
+                      paused=True, selection_expires_in_ms=None, turn_id=None, used_turn_ids=[])
         elif kind == "dialogue_start":
             assert body == dict(type=kind, context=self.last["context_observed"]["context"],
                                 text="Review this sample", approved_selection=None, turn_id=body["turn_id"])
@@ -195,6 +200,8 @@ def workspace(server, proc, window, home):
     server.wait("context_observed", context=updated)
 
     open_panel(proc, window, "F7", "^Ask Eva$")
+    server.wait("conversation_control", action="pause")
+    time.sleep(.15)
     xdo("type", "--delay", "15", "--", "Review this sample")
     xdo("key", "ctrl+Return")
     server.wait("dialogue_start")

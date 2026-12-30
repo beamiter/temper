@@ -1,4 +1,5 @@
 #include "eva_dialogue.hpp"
+#include "eva_conversation.hpp"
 #include "ui.hpp"
 #include <algorithm>
 #include <cstring>
@@ -185,6 +186,14 @@ void Dialogue::cancel() {
     auto id = exchange(turn, {});
     status = send(request("dialogue_cancel", id)) ? "Stop requested." : "Unable to confirm cancellation.";
 }
+void Dialogue::clear_card() {
+    clear_history();
+    turn.clear();
+    receipt.clear();
+    status.clear();
+    reply.clear();
+}
+
 void Dialogue::displayed() {
     if (!receipt.empty())
         send(request("dialogue_displayed", exchange(receipt, {})));
@@ -349,16 +358,129 @@ GtkTextBuffer *buffer(GtkWidget *view) {
 void replace(GtkWidget *view, const string &text) {
     gtk_text_buffer_set_text(buffer(view), text.c_str(), -1);
 }
-struct View {
+using eva_dialogue_detail::Conversation;
+using Choice = eva_dialogue_detail::Operation;
+
+GtkWidget *description(GtkWidget *box, const string &value = {}, const char *style = nullptr) {
+    auto *l = add(box, label(value, style));
+    gtk_label_set_ellipsize(GTK_LABEL(l), PANGO_ELLIPSIZE_NONE);
+    gtk_label_set_wrap(GTK_LABEL(l), true);
+    gtk_label_set_wrap_mode(GTK_LABEL(l), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_max_width_chars(GTK_LABEL(l), 66);
+    return l;
+}
+
+struct View : enable_shared_from_this<View> {
     Dialogue model;
+    Conversation session;
+    Choice choice = Choice::None;
+    GtkWidget *mode{}, *state{}, *pause{}, *resume{}, *reset{}, *sources{}, *review{}, *count{}, *question{},
+        *confirm{}, *dismiss{}, *approval{}, *offer{}, *claim{}, *entry{}, *ticket{}, *revoke{}, *transfer{},
+        *controls{};
+    bool revealed = false, closed = false;
     GtkWidget *draft{}, *reply{}, *status{}, *send{}, *cancel{}, *history{}, *scope{}, *hint{}, *load{},
         *older{};
     vector<string> scopes{"context"};
     explicit View(shared_ptr<EvaChannel> channel)
-        : model(channel->context(), [channel](JsonObject *o) { return channel->send(o); }) {}
+        : model(channel->context(), [channel](JsonObject *o) { return channel->send(o); }), session(channel) {
+    }
+    bool available() const { return session.ready() && !model.waiting() && choice == Choice::None; }
+    void update_session() {
+        gtk_label_set_text(GTK_LABEL(mode),
+                           !session.ready() ? "Sending is paused. See the Conversation tab."
+                           : session.paused()
+                               ? "Single question · Previous exchanges stay out of this request."
+                               : "Continuous dialogue · Eva may send earlier exchanges to its provider.");
+        gtk_label_set_text(GTK_LABEL(state), session.status().c_str());
+        gtk_widget_set_sensitive(send, available());
+        gtk_widget_set_sensitive(controls, available());
+        visible(pause, !session.paused());
+        visible(resume, session.paused());
+        gtk_widget_set_sensitive(transfer, available());
+        bool have_code = !session.code().empty();
+        visible(ticket, have_code);
+        visible(revoke, have_code);
+        gtk_widget_set_sensitive(revoke, !session.busy());
+        if (session.code() != gtk_label_get_text(GTK_LABEL(ticket)))
+            gtk_label_set_text(GTK_LABEL(ticket), session.code().c_str());
+        if (!session.count())
+            revealed = false;
+        gtk_widget_set_sensitive(review, session.count() > 0);
+        gtk_button_set_label(GTK_BUTTON(review), revealed ? "Hide sources" : "Review sources");
+        string note = session.count() == 0 ? "No earlier exchanges reported for this request."
+                      : session.count() == 1
+                          ? "One earlier exchange used for the latest request."
+                          : to_string(session.count()) + " earlier exchanges used for the latest request.";
+        gtk_label_set_text(GTK_LABEL(count), note.c_str());
+        if (!revealed)
+            replace(sources, {});
+        visible(approval, choice != Choice::None);
+    }
+    void ask(Choice action) {
+        if (!available())
+            return;
+        string msg, caption;
+        if (action == Choice::Resume && session.paused()) {
+            msg = "Allow Eva to send up to six recent exchanges from this conversation to its provider with "
+                  "your next questions? Pause or close this dialog to return to single questions.";
+            caption = "Allow continuous dialogue";
+        } else if (action == Choice::Clear) {
+            msg = "Reset working context for this pane? Eva will forget its conversation and memory grants. "
+                  "Read-only history remains available.";
+            caption = "Confirm reset";
+        } else if (action == Choice::Export) {
+            msg = "Anyone with this one-use code in the same project and task can move the conversation to "
+                  "their window within five minutes. Closing this dialog requests revocation.";
+            caption = "Create code";
+        } else if (action == Choice::Import) {
+            if (!Conversation::valid_code(gtk_editable_get_text(GTK_EDITABLE(entry)))) {
+                gtk_label_set_text(GTK_LABEL(state),
+                                   "Enter the 32 lowercase hexadecimal characters from the other window.");
+                return;
+            }
+            msg = "Move the conversation from the other window to this pane? It leaves the original window. "
+                  "Eva will keep previous exchanges out of new requests until you resume.";
+            caption = "Confirm move";
+        } else
+            return;
+        gtk_label_set_text(GTK_LABEL(question), msg.c_str());
+        gtk_button_set_label(GTK_BUTTON(confirm), caption.c_str());
+        choice = action;
+        update_session();
+        gtk_widget_grab_focus(dismiss);
+    }
+    void decide(bool yes) {
+        auto action = exchange(choice, Choice::None);
+        if (yes && available()) {
+            if (action == Choice::Resume)
+                session.resume();
+            else if (action == Choice::Clear)
+                session.reset();
+            else if (action == Choice::Export)
+                session.offer();
+            else if (action == Choice::Import)
+                session.claim(gtk_editable_get_text(GTK_EDITABLE(entry)));
+        }
+        if (action == Choice::Import)
+            gtk_editable_set_text(GTK_EDITABLE(entry), "");
+        update_session();
+    }
+    void expiry() {
+        if (closed || session.code().empty())
+            return;
+        if (session.tick())
+            update_session();
+        else
+            later(
+                [weak = weak_from_this()] {
+                    if (auto self = weak.lock())
+                        self->expiry();
+                },
+                1000);
+    }
     void update_turn() {
         gtk_label_set_text(GTK_LABEL(status), model.status.c_str());
-        gtk_widget_set_sensitive(send, !model.waiting());
+        update_session();
         gtk_text_view_set_editable(GTK_TEXT_VIEW(draft), !model.waiting());
         gtk_widget_set_sensitive(cancel, model.waiting());
     }
@@ -377,17 +499,36 @@ struct View {
         update_page();
     }
     void submit() {
+        if (!available())
+            return;
         GtkTextIter first, last;
         auto *b = buffer(draft);
         gtk_text_buffer_get_bounds(b, &first, &last);
         // Read at most one extra character before the stricter byte check.
         if (gtk_text_buffer_get_char_count(b) > int(text_limit))
             gtk_text_buffer_get_iter_at_offset(b, &last, int(text_limit + 1));
-        if (model.start(take(gtk_text_buffer_get_text(b, &first, &last, true))))
+        if (model.start(take(gtk_text_buffer_get_text(b, &first, &last, true)))) {
             replace(reply, {});
+            session.forget_sources();
+        }
         update_turn();
     }
     void receive(JsonObject *o) {
+        auto generation = session.generation();
+        bool had_code = !session.code().empty();
+        if (session.observe(o, model.current_turn())) {
+            if (generation != session.generation()) {
+                choice = Choice::None;
+                gtk_editable_set_text(GTK_EDITABLE(entry), "");
+                model.clear_card();
+                replace(reply, {});
+                replace(history, {});
+                update_page();
+            }
+            if (!had_code && !session.code().empty())
+                expiry();
+            update_turn();
+        }
         auto change = model.observe(o);
         if (change == Dialogue::Change::None)
             return;
@@ -423,13 +564,14 @@ void eva_dialogue(GtkWindow *parent, shared_ptr<EvaChannel> channel, string draf
     }
     auto v = make_shared<View>(channel);
     auto *book = gtk_notebook_new();
-    auto *d = dialog(parent, "Ask Eva", 620, 540, book);
+    auto *d = dialog(parent, "Ask Eva", 640, 620, book);
     g_object_set_data(G_OBJECT(d), dialog_key, GINT_TO_POINTER(1));
     auto *chat = pad(column(10), 16);
     gtk_notebook_append_page(GTK_NOTEBOOK(book), chat, gtk_label_new("Ask Eva"));
     auto *head = add(chat, row());
     add(head, label("Eva", "title"));
     v->status = add(head, expand(label("", "muted")));
+    v->mode = description(chat);
     v->reply = text_view(chat, false, "Eva reply");
     connect(v->reply, "map", [v] { v->model.displayed(); });
     add(chat, label("Message"));
@@ -463,8 +605,6 @@ void eva_dialogue(GtkWindow *parent, shared_ptr<EvaChannel> channel, string draf
                             }),
                             v->send, G_CONNECT_DEFAULT);
     gtk_widget_add_controller(v->draft, keys);
-    v->update_turn();
-
     auto *page = pad(column(10), 16);
     gtk_notebook_append_page(GTK_NOTEBOOK(book), page, gtk_label_new("History"));
     add(page, label("Read-only history", "title"));
@@ -494,8 +634,60 @@ void eva_dialogue(GtkWindow *parent, shared_ptr<EvaChannel> channel, string draf
                          view->update_page();
                      }),
                      v.get());
-    connect(GTK_WIDGET(d), "unrealize", [v] { v->model.cancel(); });
+    auto *panel = pad(column(10), 16);
+    gtk_notebook_append_page(GTK_NOTEBOOK(book), panel, gtk_label_new("Conversation"));
+    add(panel, label("Working context", "title"));
+    v->state = description(panel);
+    v->controls = add(panel, row());
+    v->resume = add(v->controls, button("Resume", [v] { v->ask(Choice::Resume); }));
+    v->pause = add(v->controls, button("Pause", [v] {
+                       v->session.pause();
+                       v->update_session();
+                   }));
+    v->reset = add(v->controls, button("Reset conversation", [v] { v->ask(Choice::Clear); }));
+    auto *move = add(panel, column(6));
+    auto &context = channel->context();
+    visible(move, !context.project_id.empty());
+    auto location = "Move within project " + context.project_id;
+    if (!context.task_id.empty())
+        location += " · Task " + context.task_id;
+    description(move, location, "title");
+    v->transfer = add(move, row());
+    v->offer = add(v->transfer, button("Offer move", [v] { v->ask(Choice::Export); }));
+    v->entry = add(v->transfer, expand(gtk_password_entry_new()));
+    g_object_set(v->entry, "placeholder-text", "One-use code", nullptr);
+    gtk_editable_set_enable_undo(GTK_EDITABLE(v->entry), false);
+    v->claim = add(v->transfer, button("Move here", [v] { v->ask(Choice::Import); }));
+    auto *issued = add(move, row());
+    v->ticket = add(issued, expand(label("", "monospace")));
+    gtk_label_set_selectable(GTK_LABEL(v->ticket), true);
+    v->revoke = add(issued, button("Revoke code", [v] {
+                        v->session.revoke();
+                        v->update_session();
+                    }));
+    v->approval = add(panel, column(6));
+    v->question = description(v->approval);
+    auto *options = add(v->approval, row());
+    v->dismiss = add(options, button("Go back", [v] { v->decide(false); }));
+    v->confirm = add(options, button("Confirm", [v] { v->decide(true); }));
+    add(panel, gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+    auto *tools2 = add(panel, row());
+    v->count = expand(description(tools2));
+    v->review = add(tools2, button("Review sources", [v] {
+                        v->revealed = !v->revealed && v->session.count() > 0;
+                        if (v->revealed)
+                            replace(v->sources, v->session.sources());
+                        v->update_session();
+                    }));
+    v->sources = text_view(panel, false, "Earlier exchanges sent with the latest request");
+    connect(GTK_WIDGET(d), "unrealize", [v] {
+        v->closed = true;
+        v->model.cancel();
+        v->session.close();
+    });
     channel->listen(d, [v](JsonObject *message) { v->receive(message); });
+    v->session.open();
+    v->update_turn();
     gtk_window_present(d);
     gtk_widget_grab_focus(v->draft);
 }

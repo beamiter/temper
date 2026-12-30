@@ -1,5 +1,6 @@
 // Local expressions and compact artwork adapted from the companion-host
 // expression catalogue vendored by Forge (MIT OR Apache-2.0).
+#include "eva_conversation.hpp"
 #include "eva_dialogue.hpp"
 #include "eva_frames.hpp"
 #include "eva_handoff.hpp"
@@ -282,6 +283,7 @@ struct SharedResident {
                     eva_inbox_observe(current, message);
                     if (g_str_equal(json_object_get_string_member(message, "type"), "agent_handoff"))
                         eva_handoff(win, current, message, task_dir());
+                    eva_conversation_observe(current, message);
                     current->receive(message);
                 }
             });

@@ -20,10 +20,11 @@ struct Run {
 struct Row {
     int y, x, width;
     std::vector<Run> runs;
+    int selection_x = 0, selection_width = 0, selection_style = 0;
 };
 struct Frame {
     int columns = 0, lines = 0;
-    int x = 0, y = 0, line = 0, column = 0;
+    int x = 0, y = 0, line = 0, column = 0, cursor_cells = 1;
     std::string mode;
     std::unordered_map<int, Style> styles;
     std::vector<Row> rows;

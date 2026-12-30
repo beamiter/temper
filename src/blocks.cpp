@@ -1,4 +1,6 @@
+#include "block_filter.hpp"
 #include "eva_ui.hpp"
+#include "phone.hpp"
 #include "review.hpp"
 #include "window.hpp"
 
@@ -202,8 +204,8 @@ struct CardRange {
         // Leave native label selection, scrolling and action buttons alone.
         auto *target = gtk_widget_pick(p->feed, x, y, GTK_PICK_DEFAULT);
         for (auto *w = target; w && w != p->feed; w = gtk_widget_get_parent(w)) {
-            if ((GTK_IS_LABEL(w) && gtk_label_get_selectable(GTK_LABEL(w))) || GTK_IS_SCROLLBAR(w) ||
-                (GTK_IS_BUTTON(w) && !gtk_widget_has_css_class(w, "command-header"))) {
+            if (GTK_IS_EDITABLE(w) || (GTK_IS_LABEL(w) && gtk_label_get_selectable(GTK_LABEL(w))) ||
+                GTK_IS_SCROLLBAR(w) || (GTK_IS_BUTTON(w) && !gtk_widget_has_css_class(w, "command-header"))) {
                 gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_DENIED);
                 return;
             }
@@ -288,23 +290,6 @@ void jump(Pane *p) {
     }
 }
 
-// A card only displays a preview. Review and Copy retain the original text.
-string preview(const Block &b) {
-    if (!b.output_available)
-        return "No output snapshot available";
-    const auto &s = b.output;
-    size_t n = 0;
-    int lines = 0;
-    while (n < s.size() && n < 4096 && lines < 24)
-        if (s[n++] == '\n')
-            ++lines;
-    if (n < s.size()) {
-        while (n && (static_cast<unsigned char>(s[n]) & 0xc0) == 0x80)
-            --n;
-        return s.substr(0, n) + "\n… Open Review for retained output";
-    }
-    return s;
-}
 } // namespace
 
 ReviewIds selected_block_ids(Pane *p) {
@@ -357,6 +342,7 @@ void Window::complete(Pane *p, Block b, long first) {
     }
 
     g_object_set_data(G_OBJECT(p->root), "temper-last-clear", nullptr);
+    phone_completed(win, p->term.get(), b);
     p->blocks.push_back(std::move(b));
     p->rows.push_back(first);
     bool remove = trim(p, std::clamp(cfg.max_visible_blocks, 1, 1024));
@@ -470,7 +456,9 @@ void Window::browse(Pane *p, int selected) {
         navigate(p, -1);
         p->term->paste(command);
     };
-    review(win, {source, remember, paste, [this](string message) { notify(std::move(message)); }},
+    review(win,
+           {source, remember, paste, [this](string message) { notify(std::move(message)); },
+            shortcuts.contains({GDK_KEY_r, GDK_ALT_MASK}), shortcuts.contains({GDK_KEY_b, GDK_ALT_MASK})},
            std::move(ids), selected);
 }
 
@@ -549,7 +537,8 @@ void Window::place_card(Pane *p) {
                     copy(p->root, p->blocks[i].output);
             }));
     }
-    auto *out = add(card, styled(label(preview(b), b.output_available ? "monospace" : "muted"), "caption"));
+    auto text_preview = b.output_available ? block_preview(b.output) : "No output snapshot available";
+    auto *out = add(card, styled(label(text_preview, b.output_available ? "monospace" : "muted"), "caption"));
     gtk_label_set_ellipsize(GTK_LABEL(out), PANGO_ELLIPSIZE_NONE);
     gtk_label_set_wrap(GTK_LABEL(out), true);
     gtk_label_set_wrap_mode(GTK_LABEL(out), PANGO_WRAP_WORD_CHAR);

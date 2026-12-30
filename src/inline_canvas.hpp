@@ -9,6 +9,7 @@ class InlineCanvas {
     InlineCanvas(VteTerminal *terminal, GtkOverlay *overlay);
     ~InlineCanvas();
     std::string render(MediaEvent event);
+    static bool probe(const MediaEvent &event);
     size_t count() const;
 
   private:

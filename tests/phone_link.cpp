@@ -66,7 +66,7 @@ struct Mock {
         assert(!link.connection());
         link.tick();
         peer = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
-        assert(peer >= 0 && link.connection());
+        assert(peer >= 0 && link.connection() && !link.ended());
         quiet();
     }
     void quiet() {
@@ -196,7 +196,7 @@ void reconnect() {
     // nor the next queued write is allowed onto the new connection.
     s.drop();
     link.tick();
-    assert(!link.connection() && calls == 1);
+    assert(!link.connection() && link.ended() && calls == 1);
     g_usleep(2010000);
     s.open(link);
     assert(link.connection() != id && calls == 1);
@@ -204,7 +204,7 @@ void reconnect() {
     link.tick();
     s.drop();
     link.tick();
-    assert(!link.connection() && calls == 1);
+    assert(!link.connection() && link.ended() && calls == 1);
 }
 void bounds() {
     Mock s;

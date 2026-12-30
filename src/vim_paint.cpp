@@ -73,14 +73,25 @@ void parse_styles(Frame &frame, JsonNode *node) {
 }
 
 void parse_rows(Frame &frame, JsonNode *node) {
-    int previous = -1;
-    each(node, 200, 4, [&](JsonArray *row) {
+    // Vertical and nested splits share screen rows. A span may never cover
+    // another window, even if the frame arrives out of drawing order.
+    vector<bool> occupied(frame.lines * frame.columns);
+    each(node, 1024, 5, [&](JsonArray *row) {
         int y = number(row, 0, 1, frame.lines) - 1;
-        require(y > previous);
-        previous = y;
         int x = number(row, 1, 1, frame.columns) - 1;
         int width = number(row, 2, 1, frame.columns - x);
+        for (int i = y * frame.columns + x; i < y * frame.columns + x + width; ++i) {
+            require(!occupied[i]);
+            occupied[i] = true;
+        }
         auto &target = frame.rows.emplace_back(Row{y, x, width, {}});
+        if (json_array_get_length(row) == 5) {
+            auto *span = list(get(row, 4), 3);
+            target.selection_x = number(span, 0, 0, width - 1);
+            target.selection_width = number(span, 1, 1, width - target.selection_x);
+            target.selection_style = number(span, 2, 0, G_MAXINT);
+            require(frame.styles.contains(target.selection_style));
+        }
         int right = 0;
         each(get(row, 3), width, 4, [&](JsonArray *run) {
             int offset = number(run, 0, right, width - 1);
@@ -154,7 +165,7 @@ bool Frame::receive(std::string_view json) {
             *this = {};
             return true;
         }
-        auto *cursor = list(get(packet, 1), 5);
+        auto *cursor = list(get(packet, 1), 6);
         if (kind == 1) {
             *this = {};
             columns = number(packet, 2, 1, 600);
@@ -166,7 +177,8 @@ bool Frame::receive(std::string_view json) {
         y = number(cursor, 0, 1, lines) - 1;
         x = number(cursor, 1, 1, columns) - 1;
         mode = text(cursor, 2, 1);
-        require(mode == "n" || mode == "i" || mode == "R");
+        require(mode == "n" || mode == "i" || mode == "R" || mode == "v" || mode == "V" || mode == "b");
+        cursor_cells = json_array_get_length(cursor) == 6 ? number(cursor, 5, 1, min(2, columns - x)) : 1;
         line = number(cursor, 3, 1, G_MAXINT);
         column = number(cursor, 4, 1, G_MAXINT);
         return true;
@@ -180,8 +192,12 @@ bool Frame::fits(VteTerminal *vte) const {
     if (rows.empty() || columns != vte_terminal_get_column_count(vte) ||
         lines != vte_terminal_get_row_count(vte) || vte_terminal_get_has_selection(vte))
         return false;
-    return std::ranges::any_of(rows,
-                               [this](const Row &r) { return y == r.y && x >= r.x && x < r.x + r.width; });
+    auto *adj = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(vte));
+    if (adj && gtk_adjustment_get_value(adj) + gtk_adjustment_get_page_size(adj) + .5 <
+                   gtk_adjustment_get_upper(adj))
+        return false;
+    return std::ranges::any_of(
+        rows, [this](const Row &r) { return y == r.y && x >= r.x && x + cursor_cells <= r.x + r.width; });
 }
 
 void Frame::draw(GtkWidget *area, cairo_t *cr, VteTerminal *vte) const {
@@ -210,25 +226,53 @@ void Frame::draw(GtkWidget *area, cairo_t *cr, VteTerminal *vte) const {
     auto fg = color(normal.fg, bg.green > .55f ? GdkRGBA{.1f, .12f, .15f, 1} : GdkRGBA{.87f, .9f, .96f, 1});
     for (const auto &row : rows) {
         fill(cr, bg, row.x * w, row.y * h, row.width * w, h);
-        for (const auto &run : row.runs) {
+        auto draw_run = [&](const Run &run, const Style &style) {
             cairo_save(cr);
             cairo_translate(cr, (row.x + run.x) * w, row.y * h);
-            paint_run(cr, layout, run, styles.at(run.style), run.width * w, h, fg, bg);
+            paint_run(cr, layout, run, style, run.width * w, h, fg, bg);
             cairo_restore(cr);
-        }
+        };
+        for (const auto &run : row.runs)
+            draw_run(run, styles.at(run.style));
+        if (!row.selection_width)
+            continue;
+        // Clip the same shaped text rather than splitting a ligature or CJK
+        // cluster at the selection edge. The span may also include tab cells.
+        const auto &visual = styles.at(row.selection_style);
+        const int left = (row.x + row.selection_x) * w;
+        const int top = row.y * h;
+        cairo_save(cr);
+        cairo_rectangle(cr, left, top, row.selection_width * w, h);
+        cairo_clip(cr);
+        auto tint = [&](Style style) {
+            if (!visual.fg.empty())
+                style.fg = visual.fg;
+            if (!visual.bg.empty())
+                style.bg = visual.bg;
+            style.flags = (style.flags & ~32) | visual.flags;
+            return style;
+        };
+        auto background = tint(normal);
+        fill(cr, (background.flags & 32) ? color(background.fg, fg) : color(background.bg, bg), left, top,
+             row.selection_width * w, h);
+        for (const auto &run : row.runs)
+            if (run.x + run.width > row.selection_x && run.x < row.selection_x + row.selection_width)
+                draw_run(run, tint(styles.at(run.style)));
+        cairo_restore(cr);
     }
+    int cursor_width = cursor_cells * w;
     if (!gtk_widget_has_focus(GTK_WIDGET(vte))) {
         gdk_cairo_set_source_rgba(cr, &fg);
         cairo_set_line_width(cr, 1);
-        cairo_rectangle(cr, x * w + .5, y * h + .5, w - 1, h - 1);
+        cairo_rectangle(cr, x * w + .5, y * h + .5, cursor_width - 1, h - 1);
         cairo_stroke(cr);
     } else if (mode == "i") {
         fill(cr, fg, x * w, y * h, 2, h);
     } else if (mode == "R") {
-        fill(cr, fg, x * w, y * h + h - 2, w, 2);
+        fill(cr, fg, x * w, y * h + h - 2, cursor_width, 2);
     } else {
         cairo_set_operator(cr, CAIRO_OPERATOR_DIFFERENCE);
-        fill(cr, {1, 1, 1, 1}, x * w, y * h, w, h);
+        fill(cr, {1, 1, 1, 1}, x * w, y * h, cursor_width, h);
     }
     g_object_unref(layout);
 }

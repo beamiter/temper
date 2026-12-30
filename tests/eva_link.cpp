@@ -128,7 +128,7 @@ struct Mock {
     }
 };
 string features() {
-    return R"(["withdrawal_resume_v1","dialogue_history_v1","voice_text_v1","cognition_notice_v1","cognition_proposal_v1","cognition_delegation_v1","provider_controls_v1"])";
+    return R"(["withdrawal_resume_v1","dialogue_history_v1","voice_text_v1","cognition_notice_v1","cognition_proposal_v1","cognition_delegation_v1","conversation_context_v1","conversation_transfer_v1","provider_controls_v1","conversation_sources_v1"])";
 }
 string ack(const Mock &s, string nonce = "current") {
     return R"("host_id":")" + s.host +

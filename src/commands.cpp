@@ -1,4 +1,5 @@
 #include "agent_cli.hpp"
+#include "block_filter.hpp"
 #include "diagnostics.hpp"
 #include "eva_ui.hpp"
 #include "key_aliases.hpp"
@@ -101,6 +102,10 @@ void Window::setup_commands() {
          [this] { diagnostics(win, groups, active()); });
     bind("open_history_palette", "Command history · 命令历史", "Ctrl+Shift+H", [this] { palette("@"); });
     bind("cross_block_search", "Search blocks · 跨块搜索", "Ctrl+Shift+G", [this] { browse(active(), -1); });
+    bind("toggle_block_filter", "Filter block output · 筛选命令块输出", "Alt+Shift+F", [this] {
+        if (!toggle_block_filter(active()))
+            notify("Select a completed Block or Chat card with output");
+    });
     bind("compare_selected_outputs", "Review and compare command output · 比较输出", "",
          [this] { browse(active(), review_compare); });
     bind("export_selected_markdown", "Export selected commands as Markdown · 导出所选记录", "",
@@ -233,7 +238,8 @@ void Window::setup_commands() {
                                       {"expand_all_blocks", "Expand all outputs · 展开全部"},
                                       {"collapse_selected_blocks", "Collapse selected outputs · 折叠所选"},
                                       {"expand_selected_blocks", "Expand selected outputs · 展开所选"}})
-        bind(action, title, "", [this, action] { edit_blocks(action); });
+        bind(action, title, action == "toggle_block_collapsed" ? "Alt+Shift+O" : "",
+             [this, action] { edit_blocks(action); });
     bind("clear_block_filter", "Go to oldest command · 最早记录", "Ctrl+Shift+N",
          [this] { navigate(active(), 0); });
     bind("toggle_block_pinned", "Pin or unpin selected block · 书签", "Ctrl+Shift+B",
@@ -417,7 +423,16 @@ void Window::setup_commands() {
     for (int d : {1, -1})
         bind(d > 0 ? "scroll_down" : "scroll_up", d > 0 ? "Scroll down" : "Scroll up",
              d > 0 ? "Ctrl+Down" : "Ctrl+Up", [this, d] {
-                 auto *a = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(active()->term->vte));
+                 auto *p = active();
+                 if ((p->mode == "block" || p->mode == "chat") && !p->term->busy() && !p->blocks.empty()) {
+                     if (p->index < 0) {
+                         if (d < 0)
+                             navigate(p, int(p->blocks.size()) - 1);
+                     } else
+                         navigate(p, max(0, p->index + d));
+                     return;
+                 }
+                 auto *a = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(p->term->vte));
                  gtk_adjustment_set_value(a, gtk_adjustment_get_value(a) + 3 * d);
              });
     for (int n = 1; n <= 9; ++n)
@@ -454,7 +469,41 @@ bool Window::key(guint keyval, GdkModifierType state) {
     if (keyval == GDK_KEY_ISO_Left_Tab)
         keyval = GDK_KEY_Tab;
     auto found = shortcuts.find({gdk_keyval_to_lower(keyval), mods});
+    if (auto *focus = gtk_window_get_focus(win);
+        focus && gtk_widget_get_ancestor(focus, GTK_TYPE_SEARCH_ENTRY)) {
+        // Editing a filter must never paste or submit text to the terminal.
+        if (found == shortcuts.end() || !ranges::any_of(commands, [&](const auto &cmd) {
+                return cmd.id == "toggle_block_filter" && !cmd.keys.empty() &&
+                       binding(cmd.keys) == found->first;
+            }))
+            return false;
+    }
+    auto *pane = active();
+    bool at_cards = (pane->mode == "block" || pane->mode == "chat") && !pane->term->busy() &&
+                    !pane->running && !pane->blocks.empty();
+    if (found == shortcuts.end() && at_cards && gtk_window_get_focus(win) == pane->term->widget()) {
+        if (!mods && keyval == GDK_KEY_Escape && pane->index >= 0) {
+            navigate(pane, -1);
+            return true;
+        }
+        if (mods == GDK_CONTROL_MASK && (keyval == GDK_KEY_comma || keyval == GDK_KEY_period)) {
+            bool next = keyval == GDK_KEY_period;
+            if (!cfg.keybindings.contains(next ? "jump_to_next_pinned" : "jump_to_prev_pinned") &&
+                ranges::any_of(pane->blocks, &Block::pinned)) {
+                jump_block("pinned", next ? 1 : -1);
+                return true;
+            }
+        }
+    }
     if (found != shortcuts.end()) {
+        // Leave the default card-only chords to interactive applications.
+        if (!at_cards && mods == (GDK_ALT_MASK | GDK_SHIFT_MASK)) {
+            auto key = gdk_keyval_to_lower(keyval);
+            if ((key == GDK_KEY_f || key == GDK_KEY_o) &&
+                !ranges::any_of(cfg.keybindings,
+                                [&](const auto &item) { return binding(item.second) == found->first; }))
+                return false;
+        }
         auto run = found->second;
         run();
         return true;

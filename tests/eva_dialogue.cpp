@@ -256,6 +256,16 @@ GtkDropDown *history_scope(GtkWidget *w) {
             return found;
     return nullptr;
 }
+void mode(const shared_ptr<EvaChannel> &channel, bool paused) {
+    g_autoptr(JsonNode) obj = json_from_string(
+        R"({"type":"conversation_context","conversation_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "turn_id":null,"selection_expires_in_ms":null,"used_turn_ids":[]})",
+        nullptr);
+    auto *msg = json_node_get_object(obj);
+    json_object_set_boolean_member(msg, "paused", paused);
+    json_object_set_object_member(msg, "context", channel->context().encode());
+    channel->receive(msg);
+}
 void widgets() {
     Sink s;
     auto channel = make_shared<EvaChannel>(context, [&](JsonObject *body) { return s.take(body); });
@@ -265,10 +275,16 @@ void widgets() {
     auto count = g_list_model_get_n_items(windows);
     eva_dialogue(parent, channel, "preview");
     eva_dialogue(parent, channel, "replacement");
-    assert(!s.sent && g_list_model_get_n_items(windows) == count + 1);
+    assert(s.sent == 1 && value(s.last, "action") == "pause" &&
+           g_list_model_get_n_items(windows) == count + 1);
     g_autoptr(GtkWindow) dialog = GTK_WINDOW(g_list_model_get_item(windows, count));
     auto *send = find_button(GTK_WIDGET(dialog), "Send");
-    assert(send);
+    assert(send && !gtk_widget_is_sensitive(send));
+    g_signal_emit_by_name(send, "clicked");
+    mode(channel, false);
+    assert(s.sent == 1 && !gtk_widget_is_sensitive(send));
+    mode(channel, true);
+    assert(gtk_widget_is_sensitive(send));
     auto *draft = gtk_window_get_focus(dialog);
     assert(GTK_IS_TEXT_VIEW(draft));
     g_autoptr(GListModel) controllers = gtk_widget_observe_controllers(draft);
@@ -279,42 +295,92 @@ void widgets() {
             continue;
         gboolean handled = false;
         g_signal_emit_by_name(c, "key-pressed", GDK_KEY_Return, 0, 0, &handled);
-        assert(!handled && !s.sent);
+        assert(!handled && s.sent == 1);
         g_signal_emit_by_name(c, "key-pressed", GDK_KEY_Return, 0, GDK_CONTROL_MASK, &handled);
-        assert(handled && s.sent == 1);
+        assert(handled && s.sent == 2);
         g_signal_emit_by_name(c, "key-pressed", GDK_KEY_KP_Enter, 0, GDK_CONTROL_MASK, &handled);
-        assert(handled && s.sent == 1);
+        assert(handled && s.sent == 2);
         break;
     }
-    assert(s.sent == 1);
+    assert(s.sent == 2);
     g_signal_emit_by_name(send, "clicked");
-    assert(value(s.last, "text") == "preview" && s.sent == 1);
+    assert(value(s.last, "text") == "preview" && s.sent == 2);
     auto *book = GTK_NOTEBOOK(gtk_window_get_child(dialog));
     gtk_notebook_set_current_page(book, 1);
     auto *scope = history_scope(GTK_WIDGET(book));
     assert(scope && g_list_model_get_n_items(gtk_drop_down_get_model(scope)) == 3);
     g_autoptr(JsonObject) reply = response(value(s.last, "turn_id"), "generated", "Answer");
     channel->receive(reply);
-    assert(s.sent == 1);
+    assert(s.sent == 2);
     gtk_notebook_set_current_page(book, 0);
-    assert(s.sent == 2 && value(s.last, "type") == "dialogue_displayed");
+    assert(s.sent == 3 && value(s.last, "type") == "dialogue_displayed");
+    gtk_notebook_set_current_page(book, 2);
+    auto click = [&](const char *title) {
+        auto *button = find_button(GTK_WIDGET(book), title);
+        assert(button && gtk_widget_is_sensitive(button) && gtk_widget_is_visible(button));
+        g_signal_emit_by_name(button, "clicked");
+    };
+    click("Resume");
+    click("Go back");
+    click("Offer move");
+    click("Go back");
+    click("Reset conversation");
+    click("Go back");
+    click("Resume");
+    assert(s.sent == 3 && !gtk_widget_is_sensitive(send));
+    click("Allow continuous dialogue");
+    assert(s.sent == 4 && value(s.last, "action") == "resume");
+    mode(channel, false);
+    assert(gtk_widget_is_sensitive(send));
+    gtk_notebook_set_current_page(book, 0);
+    gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(draft)), "Next question", -1);
+    click("Send");
+    assert(s.sent == 5 && value(s.last, "type") == "dialogue_start" && json_object_get_size(s.last) == 5);
+    g_autoptr(JsonNode) sources = json_from_string(R"({"type":"conversation_context",
+        "conversation_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","paused":false,"selection_expires_in_ms":null,
+        "used_turn_ids":["old"],"used_turns":[{"turn_id":"old","user":"earlier question","assistant":"earlier reply"}]})",
+                                                   nullptr);
+    auto *message = json_node_get_object(sources);
+    json_object_set_object_member(message, "context", context.encode());
+    json_object_set_string_member(message, "turn_id", value(s.last, "turn_id").c_str());
+    channel->receive(message);
+    gtk_notebook_set_current_page(book, 2);
+    auto *scroller = gtk_widget_get_last_child(gtk_notebook_get_nth_page(book, 2));
+    auto *view = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(scroller));
+    auto *source_text = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
+    assert(!gtk_text_buffer_get_char_count(source_text));
+    click("Review sources");
+    assert(gtk_text_buffer_get_char_count(source_text) > 0);
+    click("Hide sources");
+    assert(!gtk_text_buffer_get_char_count(source_text) && s.sent == 5);
+    gtk_notebook_set_current_page(book, 0);
+    click("Cancel");
+    gtk_notebook_set_current_page(book, 2);
+    click("Pause");
+    assert(s.sent == 7 && value(s.last, "action") == "pause");
+    mode(channel, true);
+    click("Offer move");
+    click("Create code");
+    assert(s.sent == 8 && value(s.last, "type") == "conversation_transfer_export");
     channel->invalidate();
     assert(!gtk_widget_get_mapped(GTK_WIDGET(dialog)));
     auto bound = context;
     bound.task_id = "task-1";
     channel = make_shared<EvaChannel>(bound, [&](JsonObject *body) { return s.take(body); });
     eva_dialogue(parent, channel);
+    assert(s.sent == 9 && value(s.last, "action") == "pause");
+    mode(channel, true);
     g_autoptr(GtkWindow) task_dialog = GTK_WINDOW(g_list_model_get_item(windows, count));
     book = GTK_NOTEBOOK(gtk_window_get_child(task_dialog));
     gtk_notebook_set_current_page(book, 1);
     scope = history_scope(GTK_WIDGET(book));
     assert(scope && g_list_model_get_n_items(gtk_drop_down_get_model(scope)) == 4);
     gtk_drop_down_set_selected(scope, 1);
-    assert(s.sent == 2);
+    assert(s.sent == 9);
     auto *load = find_button(GTK_WIDGET(book), "Load history");
     assert(load);
     g_signal_emit_by_name(load, "clicked");
-    assert(s.sent == 3 && value(s.last, "scope") == "task" && bound.matches(s.last));
+    assert(s.sent == 10 && value(s.last, "scope") == "task" && bound.matches(s.last));
     channel->invalidate();
     gtk_window_destroy(parent);
 }

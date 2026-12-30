@@ -16,6 +16,8 @@ class Dialogue {
     Dialogue(EvaContext context, std::function<bool(JsonObject *)> send);
     bool start(const std::string &text);
     void cancel();
+    void clear_card();
+    const std::string &current_turn() const { return turn; }
     void displayed();
     void clear_history();
     void load(const std::string &scope, bool older);

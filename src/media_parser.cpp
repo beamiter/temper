@@ -284,60 +284,99 @@ bool raw_png(MediaEvent &e, unsigned format) {
 
 struct Kitty {
     char action = 't', deletion = 'a';
-    unsigned id{}, format = 32, width{}, height{}, columns{}, rows{};
-    bool more = false, move_cursor = true, continuation = true, compressed = false;
+    MediaEvent event;
+    unsigned format = 32;
+    bool more = false, continuation = true, compressed = false;
 
     bool parse(View header) {
         std::array<bool, 256> seen{};
-        return fields(header, ',', [&](View key, View value) {
-            if (key.size() != 1 || value.empty() || std::exchange(seen[std::uint8_t(key[0])], true))
-                return false;
-            if (key != "m" && key != "q")
-                continuation = false;
-            if (key == "t")
-                return value == "d"; // direct data only, never files or shared memory
-            if (key == "o") {
-                compressed = true;
-                return value == "z";
-            }
-            if (key == "a") {
-                action = value.front();
-                return value.size() == 1 && View("Ttdp").find(action) != View::npos;
-            }
-            if (key == "d") {
-                deletion = g_ascii_tolower(value.front());
-                return value.size() == 1 && (deletion == 'a' || deletion == 'i');
-            }
-            auto n = number(value);
-            if (!n)
-                return false;
-            if (key == "i")
-                id = *n;
-            else if (key == "m") {
-                more = *n != 0;
-                return *n <= 1;
-            } else if (key == "q")
-                return *n <= 2;
-            else if (key == "f") {
-                format = *n;
-                return format == 24 || format == 32 || format == 100;
-            } else if (key == "s")
-                width = *n;
-            else if (key == "v")
-                height = *n;
-            else if (key == "c") {
-                columns = *n;
-                return columns <= 8192;
-            } else if (key == "r") {
-                rows = *n;
-                return rows <= 8192;
-            } else if (key == "C") {
-                move_cursor = *n == 0;
-                return *n <= 1;
-            } else if (*n != 0 || View("xywhXYpz").find(key.front()) == View::npos)
-                return false;
-            return true;
-        });
+        if (header.ends_with(',') || !fields(header, ',', [&](View key, View value) {
+                if (key.size() != 1 || value.empty() || std::exchange(seen[std::uint8_t(key[0])], true))
+                    return false;
+                if (key != "m" && key != "q")
+                    continuation = false;
+                if (key == "t")
+                    return value == "d"; // direct data only, never files or shared memory
+                if (key == "o") {
+                    compressed = true;
+                    return value == "z";
+                }
+                if (key == "a") {
+                    action = value.front();
+                    return value.size() == 1 && View("Ttdpq").find(action) != View::npos;
+                }
+                if (key == "d") {
+                    deletion = g_ascii_tolower(value.front());
+                    event.free_data = g_ascii_isupper(value.front());
+                    return value.size() == 1 && (deletion == 'a' || deletion == 'i');
+                }
+                auto n = number(value);
+                if (!n)
+                    return false;
+                if (key == "i")
+                    event.id = *n;
+                else if (key == "p")
+                    event.placement = *n;
+                else if (key == "m") {
+                    more = *n != 0;
+                    return *n <= 1;
+                } else if (key == "q") {
+                    event.quiet = *n;
+                    return *n <= 2;
+                } else if (key == "f") {
+                    format = *n;
+                    return format == 24 || format == 32 || format == 100;
+                } else if (key == "s")
+                    event.width = *n;
+                else if (key == "v")
+                    event.height = *n;
+                else if (key == "C") {
+                    event.move_cursor = *n == 0;
+                    return *n <= 1;
+                } else if (key == "z")
+                    return *n == 0; // the overlay cannot render behind terminal text
+                else {
+                    if (*n > 8192)
+                        return false;
+                    if (key == "c")
+                        event.columns = *n;
+                    else if (key == "r")
+                        event.rows = *n;
+                    else if (key == "x")
+                        event.x = *n;
+                    else if (key == "y")
+                        event.y = *n;
+                    else if (key == "w")
+                        event.crop_width = *n;
+                    else if (key == "h")
+                        event.crop_height = *n;
+                    else if (key == "X")
+                        event.offset_x = *n;
+                    else if (key == "Y")
+                        event.offset_y = *n;
+                    else
+                        return false;
+                }
+                return true;
+            }))
+            return false;
+        if (event.placement && !event.id)
+            return false;
+        if (action == 'd') {
+            // In particular, a mistyped targeted delete must never turn into
+            // an implicit "delete all".
+            for (unsigned i = 0; i < seen.size(); ++i)
+                if (seen[i] && View("adiqp").find(char(i)) == View::npos)
+                    return false;
+            return deletion == 'i' ? event.id != 0 : !event.id && !event.placement;
+        }
+        if (seen['d'])
+            return false;
+        if (action == 'p')
+            return event.id && !more && !compressed && !seen['s'] && !seen['v'] && !seen['f'];
+        if (action == 'q')
+            return event.id && !more && !event.placement;
+        return true;
     }
 };
 } // namespace
@@ -347,6 +386,7 @@ MediaParser::MediaParser(Callback fn, bool capture) : callback(std::move(fn)), d
 
 void MediaParser::cancel_upload() {
     pending_control.clear();
+    pending_chunks = 0;
     std::string{}.swap(pending_payload);
 }
 
@@ -378,52 +418,62 @@ void MediaParser::complete(std::size_t offset) {
             cancel_upload();
             return;
         }
-        if (!pending_control.empty() && k.continuation) {
-            if (payload.size() > max_encoded - pending_payload.size()) {
+        if (!pending_control.empty()) {
+            Kitty start;
+            if (!start.parse(pending_control)) {
                 cancel_upload();
                 return;
             }
-            pending_payload += payload;
-            if (k.more)
-                return;
-            k = Kitty{};
-            k.parse(pending_control);
-            k.more = false;
-            payload.swap(pending_payload);
-            cancel_upload();
-        } else if (!pending_control.empty())
-            cancel_upload();
+            if (k.continuation) {
+                if (++pending_chunks > 4096 || payload.size() > max_encoded - pending_payload.size()) {
+                    cancel_upload();
+                    return;
+                }
+                pending_payload += payload;
+                if (k.more)
+                    return;
+                k = std::move(start);
+                k.more = false;
+                payload.swap(pending_payload);
+                cancel_upload();
+            } else if (k.more || (k.action != 'T' && k.action != 't') || k.event.id == start.event.id) {
+                // A complete upload for another ID may be interleaved. An
+                // interrupted transfer cannot be continued after a control.
+                cancel_upload();
+            }
+        }
+        if (k.more) {
+            pending_control = std::move(control);
+            pending_payload = std::move(payload);
+            pending_chunks = 1;
+            return;
+        }
 
-        event.id = k.id;
-        event.columns = k.columns;
-        event.rows = k.rows;
-        event.move_cursor = k.move_cursor;
+        event = std::move(k.event);
+        event.kitty = true;
+        event.offset = offset;
         if (k.action == 'd' || k.action == 'p') {
-            if (!payload.empty() || k.more)
+            if (!payload.empty())
                 return;
             event.kind = k.action == 'd' ? MediaEvent::Kind::Delete : MediaEvent::Kind::Show;
-            if (k.action == 'd' && k.deletion == 'a')
-                event.id = 0;
-            else if (!k.id)
-                return;
         } else {
-            if (k.more) {
-                pending_control = std::move(control);
-                pending_payload = std::move(payload);
-                return;
-            }
             event.display = k.action == 'T';
             event.bytes = decode(payload);
             if (k.compressed)
                 event.bytes = inflate(event.bytes);
-            if (k.format == 100) {
-                if (!identify(event, true))
+            bool valid = k.format == 100 ? identify(event, true) : raw_png(event, k.format);
+            if (k.action == 'q') {
+                // A query validates a sample but must never become an upload.
+                if (event.quiet == 2)
                     return;
-            } else {
-                event.width = k.width;
-                event.height = k.height;
-                if (!raw_png(event, k.format))
-                    return;
+                event.kind = MediaEvent::Kind::Query;
+                if (!valid) {
+                    event.format.clear();
+                    event.bytes.clear();
+                }
+            } else if (!valid) {
+                cancel_upload();
+                return;
             }
         }
     }
@@ -591,7 +641,7 @@ std::string MediaParser::feed(View bytes) {
                 control += c;
             continue;
         }
-        if (osc && (c == '\r' || c == '\n'))
+        if ((osc && (c == '\r' || c == '\n')) || (!osc && g_ascii_isspace(c)))
             continue;
         if (payload.size() == max_encoded)
             discard();

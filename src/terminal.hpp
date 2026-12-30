@@ -19,6 +19,7 @@ class Terminal : public std::enable_shared_from_this<Terminal> {
     void spawn(std::string cwd, std::vector<std::string> argv, bool integrate);
     void apply(const Config &);
     bool busy() const;
+    unsigned last_sequence() const { return sequence_; }
     unsigned running_sequence() const { return begin_ ? sequence_ : 0; }
     bool alive() const { return pid_ > 0; }
     std::string cwd() const;

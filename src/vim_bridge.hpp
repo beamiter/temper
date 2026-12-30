@@ -24,77 +24,255 @@ def Style(id: number): list<any>
     return [synIDattr(id, 'fg', 'gui'), synIDattr(id, 'bg', 'gui'), flags]
 enddef
 
-def Display(info: dict<any>): list<any>
-    var styles: dict<any> = {}
-    styles['0'] = Style(hlID('Normal'))
-    var rows: list<any> = []
-    var budget = 20000
-    for lnum in range(info.topline, info.botline)
+# Window-local APIs (syntax, folds, options and display widths) need the
+# correct current window. win_execute() restores focus without WinEnter.
+var sid = expand('<SID>')
+var views: list<any> = []
+var signatures: list<any> = []
+var styles: dict<any> = {}
+var rows: list<any> = []
+var budget = 0
+var failed = false
+var active = 0
+var activeBuffer = 0
+var current: dict<any> = {}
+var visual: list<any> = []
+
+def Inspect()
+    var w = getwininfo(win_getid())[0]
+    if &buftype != '' || &diff || &list || &conceallevel || &rightleft || &spell
+            || &cursorcolumn || &colorcolumn != '' || &cursorline || !empty(getmatches())
+            || w.botline < w.topline || w.height > 200 || w.width <= w.textoff || w.winbar
+            || get(winsaveview(), 'skipcol', 0) != 0 || (&wrap && w.leftcol > 0)
+        failed = true
+        return
+    endif
+    var visible: list<any> = []
+    var lnum = w.topline
+    while lnum <= w.botline
+        if len(visible) >= w.height
+            failed = true
+            return
+        endif
+        var last = &foldenable ? foldclosedend(lnum) : -1
+        visible->add([lnum, last])
+        lnum = last < 0 ? lnum + 1 : last + 1
+    endwhile
+    views->add({info: w, visible: visible})
+    signatures->add([w.winid, w.bufnr, b:changedtick, w.winrow, w.wincol, w.height, w.width,
+        w.textoff, w.leftcol, visible, &wrap, &linebreak, &breakindent, &showbreak,
+        &tabstop, &vartabstop, &syntax, &foldtext, &fillchars])
+enddef
+
+def Register(id: number): number
+    if !has_key(styles, id)
+        styles[id] = Style(id)
+    endif
+    return id
+enddef
+
+# Selection bounds in zero-based display cells, not character or byte offsets.
+# Sampling the two endpoints keeps a whole-file selection bounded.
+def Selection(m: string): list<any>
+    if index(['v', 'V', 'b'], m) < 0
+        return []
+    endif
+    var a = line('v')
+    var b = line('.')
+    if m == 'V'
+        return [m, min([a, b]), max([a, b]), 0, 0]
+    endif
+    var x = virtcol('v', 1)
+    var y = virtcol('.', 1)
+    if m == 'b'
+        var right = max([x[1], y[1]])
+        if getcurpos()[4] == 2147483647
+            right = 2147483647
+        elseif &selection == 'exclusive' && x[0] != y[0]
+            right = max([x[0], y[0]]) - 1
+        endif
+        return [m, min([a, b]), max([a, b]), min([x[0], y[0]]) - 1, right]
+    endif
+    if a > b || (a == b && x[0] > y[0])
+        [a, b] = [b, a]
+        [x, y] = [y, x]
+    endif
+    var end = &selection == 'exclusive' && (a != b || x[0] != y[0]) ? y[0] - 1 : y[1]
+    return [m, a, b, x[0] - 1, end]
+enddef
+
+def Span(w: dict<any>, n: number, size: number): list<number>
+    # Vim shows a selection in every view of this buffer. The cursor is
+    # still owned exclusively by the active window.
+    if activeBuffer != w.bufnr || empty(visual) || n < visual[1] || n > visual[2]
+        return []
+    endif
+    if visual[0] == 'V'
+        return [0, size + 1]
+    elseif visual[0] == 'b'
+        return [visual[3], min([size, visual[4]])]
+    endif
+    return [n == visual[1] ? visual[3] : 0, n == visual[2] ? visual[4] : size + 1]
+enddef
+
+def AddRow(row: number, left: number, width: number, runs: list<any>, origin: number, span: list<number>)
+    var band: list<any> = [row, left, width, runs]
+    if !empty(span)
+        var first = max([0, span[0] - origin])
+        var last = min([width, span[1] - origin])
+        if last > first
+            band->add([first, last - first, Register(synIDtrans(hlID('Visual')))])
+        endif
+    endif
+    rows->add(band)
+enddef
+
+def Safe(text: string): bool
+    return text !~# '[\x00-\x08\x0a-\x1f\x7f\u0080-\u009f\u0590-\u08ff\u200e-\u200f\u2028-\u202e\u2066-\u2069]'
+enddef
+
+def Fold(w: dict<any>, n: number, last: number, row: number): bool
+    var left = w.wincol + w.textoff
+    var width = w.width - w.textoff
+    var pos = screenpos(w.winid, n, 1)
+    if pos.row != row || pos.col != left
+        return false
+    endif
+    var span: list<number> = []
+    if w.bufnr == activeBuffer && !empty(visual) && n <= visual[2] && last >= visual[1]
+        if visual[0] != 'V'
+            return false
+        endif
+        span = [0, width]
+    endif
+    # Sample the displayed fold label and fill cells without evaluating the
+    # user's foldtext expression a second time or reading any hidden lines.
+    var text = ''
+    var cells = 0
+    while cells < width
+        var glyph = screenstring(row, left + cells)
+        var step = strdisplaywidth(glyph)
+        if step < 1 || step > 2 || len(text) > 4096
+            return false
+        endif
+        text ..= glyph
+        cells += step
+    endwhile
+    budget -= len(text)
+    if cells != width || budget < 0 || len(text) > 4096 || !Safe(text)
+        return false
+    endif
+    var group = Register(synIDtrans(hlID('Folded')))
+    AddRow(row, left, width, [[0, width, group, text]], 0, span)
+    return true
+enddef
+
+def Display(): bool
+    var w = current.info
+    var bottom = w.winrow + w.height
+    var row = w.winrow
+    for pair in current.visible
+        if row >= bottom
+            return false
+        endif
+        var lnum = pair[0]
+        if pair[1] >= 0
+            if !Fold(w, lnum, pair[1], row)
+                return false
+            endif
+            row += 1
+            continue
+        endif
         var text = getline(lnum)
         budget -= len(text)
-        if text =~# '[\u0590-\u08ff\u200e-\u200f\u2028-\u202e\u2066-\u2069]'
-            return []
+        if budget < 0 || len(text) > 4096 || !Safe(text)
+            return false
         endif
-        if budget < 0 || len(text) > 4096 || text =~# '[\x00-\x08\x0a-\x1f\x7f]' || foldclosed(lnum) >= 0
-            return []
+        var left = w.wincol + w.textoff
+        var width = w.width - w.textoff
+        if !w.leftcol
+            var pos = screenpos(w.winid, lnum, 1)
+            if pos.col != left || pos.row != row
+                return false
+            endif
         endif
-        var pos = screenpos(info.winid, lnum, 1)
-        var left = info.wincol + info.textoff
-        var width = info.width - info.textoff
-        var row = pos.row
-        if pos.col != left || row == 0 || (!&wrap && strdisplaywidth(text) > width)
-            return []
-        endif
+        var span = Span(w, lnum, strdisplaywidth(text))
+        var origin = w.leftcol
         var runs: list<any> = []
         var group = -1
         var chunk = ''
-        var col = 0
+        var start = 0
         var offset = 0
         var byte = 1
         for char in split(text, '\zs')
-            var id = synIDtrans(synID(lnum, byte, 1))
+            var col = offset - origin
+            if !&wrap && col >= width
+                break
+            endif
             var cells = strdisplaywidth(char, offset)
+            if col + cells <= 0
+                offset += cells
+                byte += len(char)
+                continue
+            endif
+            var id = synIDtrans(synID(lnum, byte, 1))
             var wrap = col + cells > width
             if id != group || char == "\t" || wrap
                 if !empty(chunk)
-                    var runwidth = strdisplaywidth(chunk)
-                    runs->add([col - runwidth, runwidth, group, chunk])
+                    runs->add([start, col - start, group, chunk])
                     chunk = ''
                 endif
-                if !has_key(styles, id)
-                    styles[id] = Style(id)
-                endif
-                group = id
+                group = Register(id)
             endif
-            if wrap
-                if &linebreak || &breakindent || &showbreak != '' || char == "\t"
-                    return []
+            if wrap && &wrap
+                if &linebreak || &breakindent || &showbreak != '' || char == "\t" || col != width
+                    return false
                 endif
-                var next = screenpos(info.winid, lnum, byte)
-                if next.row != row + 1 || next.col < info.wincol
-                    return []
+                var next = screenpos(w.winid, lnum, byte)
+                if next.row != row + 1 || next.row >= bottom || next.col < w.wincol
+                    return false
                 endif
-                rows->add([row, left, width, runs])
+                AddRow(row, left, width, runs, origin, span)
                 row = next.row
                 left = next.col
-                width = info.width + info.wincol - left
+                width = w.width + w.wincol - left
                 runs = []
+                origin = offset
                 col = 0
             endif
             if char != "\t"
+                if col < 0 || col + cells > width || cells <= 0
+                    return false
+                endif
+                if empty(chunk)
+                    start = col
+                endif
                 chunk ..= char
             endif
             byte += len(char)
-            col += cells
             offset += cells
         endfor
         if !empty(chunk)
-            var runwidth = strdisplaywidth(chunk)
-            runs->add([col - runwidth, runwidth, group, chunk])
+            runs->add([start, offset - origin - start, group, chunk])
         endif
-        rows->add([row, left, width, runs])
+        AddRow(row, left, width, runs, origin, span)
+        row += 1
     endfor
-    return [styles, rows]
+    return true
+enddef
+
+def Render()
+    failed = !Display()
+enddef
+
+def Visit(id: number, rendering: bool)
+    if id != active
+        win_execute(id, 'noautocmd call ' .. sid .. (rendering ? 'Render()' : 'Inspect()'))
+    elseif rendering
+        Render()
+    else
+        Inspect()
+    endif
 enddef
 
 def Fallback()
@@ -104,6 +282,20 @@ def Fallback()
     endif
 enddef
 
+def HasPopup(): bool
+    if pumvisible()
+        return true
+    endif
+    if exists('*popup_list')
+        for id in popup_list()
+            if get(popup_getpos(id), 'visible', 1)
+                return true
+            endif
+        endfor
+    endif
+    return false
+enddef
+
 def Refresh(timer: number)
     if ch_status(wire) != 'open'
         timer_stop(timer)
@@ -111,37 +303,78 @@ def Refresh(timer: number)
     endif
     try
         var m = mode(1)
-        if index(['n', 'i', 'R'], m) < 0 || &buftype != '' || &encoding != 'utf-8'
-                || &diff || &list || &conceallevel || &rightleft || &spell
-                || &cursorcolumn || &colorcolumn != '' || &cursorline || pumvisible()
-                || (v:hlsearch && !empty(@/)) || !empty(getmatches()) || (exists('*popup_list') && !empty(popup_list()))
+        if m == "\<C-V>"
+            m = 'b'
+        endif
+        if index(['n', 'i', 'R', 'v', 'V', 'b'], m) < 0 || &encoding != 'utf-8'
+                || &columns > 600 || &lines > 1000 || &virtualedit != '' || HasPopup()
+                || (v:hlsearch && !empty(@/))
             Fallback()
             return
         endif
-        var w = getwininfo(win_getid())[0]
-        if w.leftcol > 0 || w.botline < w.topline || w.height > 200 || &columns > 600
+        var ids = gettabinfo(tabpagenr())[0].windows
+        if len(ids) > 12
             Fallback()
             return
         endif
-        var key = string([w.winid, w.bufnr, b:changedtick, w.winrow, w.wincol, w.height, w.width,
-                          w.topline, w.botline, w.textoff, &columns, &lines, &tabstop, &syntax,
-                          &background, get(g:, 'colors_name', '')])
-        var cursor = [screenrow(), screencol(), m, line('.'), col('.')]
-        var packet: list<any> = []
-        if previous != key
-            # Avoid resampling a large or unsupported viewport on every timer.
-            if key == retryKey && retryDelay > 0
-                retryDelay -= 1
+        active = win_getid()
+        activeBuffer = bufnr()
+        var pos = screenpos(active, line('.'), col('.'))
+        if pos.row < 1 || pos.curscol < 1 || pos.curscol > &columns || pos.row > &lines || pos.endcol > &columns
+            Fallback()
+            return
+        endif
+        var size = pos.curscol == pos.col && pos.endcol == pos.col + 1 ? 2 : 1
+        var cursor = [pos.row, pos.curscol, m, line('.'), col('.'), size]
+        visual = Selection(m)
+        views = []
+        signatures = []
+        failed = false
+        for id in ids
+            Visit(id, false)
+            if failed
+                Fallback()
                 return
             endif
-            var data = Display(w)
-            if empty(data)
+        endfor
+        if len(views) != len(ids)
+            Fallback()
+            return
+        endif
+        var key = string([active, signatures, visual, &columns, &lines, &background, histnr(':'), get(g:, 'colors_name', '')])
+        var packet: list<any> = []
+        if previous == key && heartbeat >= 5
+            for id in keys(styles)
+                if styles[id] != Style(id == '0' ? hlID('Normal') : str2nr(id))
+                    previous = ''
+                    break
+                endif
+            endfor
+        endif
+        if previous != key
+            if key == retryKey && retryDelay > 0
+                retryDelay -= 1
+                Fallback()
+                return
+            endif
+            styles = {}
+            styles['0'] = Style(hlID('Normal'))
+            rows = []
+            budget = 20000
+            for w in views
+                current = w
+                Visit(w.info.winid, true)
+                if failed
+                    break
+                endif
+            endfor
+            if failed || empty(rows) || len(rows) > 1024 || len(styles) > 1024
                 retryKey = key
                 retryDelay = 12
                 Fallback()
                 return
             endif
-            packet = [1, cursor, &columns, &lines, data[0], data[1]]
+            packet = [1, cursor, &columns, &lines, styles, rows]
             previous = key
             retryKey = ''
         else
@@ -153,7 +386,12 @@ def Refresh(timer: number)
         endif
         lastCursor = string(cursor)
         heartbeat = 0
-        ch_sendraw(wire, json_encode(packet) .. "\n")
+        var payload = json_encode(packet)
+        if len(payload) > 512 * 1024
+            Fallback()
+            return
+        endif
+        ch_sendraw(wire, payload .. "\n")
     catch
         Fallback()
     endtry

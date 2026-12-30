@@ -1,17 +1,29 @@
 #include "inline_canvas.hpp"
 #include "media_clip.hpp"
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <cstring>
 #include <deque>
+#include <optional>
+#include <unordered_map>
 
 namespace temper {
 namespace {
 using namespace std;
 template <class T> using Ref = shared_ptr<T>;
 
+struct Placement {
+    uint64_t serial{};
+    unsigned id{}, rows{}, columns{}, x{}, y{}, w{}, h{}, offset_x{}, offset_y{};
+    bool kitty{}, sized{};
+    string label;
+};
+
 struct Picture {
-    string marker, format;
-    unsigned id{}, rows{}, columns{};
+    string format;
+    unsigned id{}, width{}, height{};
+    vector<Placement> placements;
     size_t pixels{};
     Ref<GdkPixbufAnimation> image;
     Ref<GdkPixbufAnimationIter> animation;
@@ -58,9 +70,12 @@ struct InlineCanvas::State {
     VteTerminal *vte;
     GtkWidget *area;
     deque<Picture> pictures;
-    unsigned serial{};
+    uint64_t serial{};
+    string prefix;
     guint timer{};
     explicit State(VteTerminal *term, GtkOverlay *overlay) : vte(term), area(gtk_drawing_area_new()) {
+        g_autofree auto *nonce = g_uuid_string_random();
+        prefix = "temper-image://" + string(nonce) + "/";
         gtk_widget_set_can_target(area, false);
         gtk_widget_set_hexpand(area, true);
         gtk_widget_set_vexpand(area, true);
@@ -108,44 +123,153 @@ struct InlineCanvas::State {
             },
             this);
     }
+    optional<Placement> resolve(const MediaEvent &event, unsigned width, unsigned height) {
+        if (event.x >= width || event.y >= height)
+            return {};
+        Placement p;
+        p.id = event.placement;
+        p.kitty = event.kitty;
+        p.x = event.x;
+        p.y = event.y;
+        p.w = event.crop_width ? event.crop_width : width - p.x;
+        p.h = event.crop_height ? event.crop_height : height - p.y;
+        p.offset_x = event.offset_x;
+        p.offset_y = event.offset_y;
+        if (p.w > width - p.x || p.h > height - p.y)
+            return {};
+        double cw = max(1L, vte_terminal_get_char_width(vte)),
+               ch = max(1L, vte_terminal_get_char_height(vte));
+        if (p.offset_x >= cw || p.offset_y >= ch)
+            return {};
+        auto cols = clamp<long>(vte_terminal_get_column_count(vte), 1, 256);
+        auto lines = clamp<long>(vte_terminal_get_row_count(vte), 1, 24);
+        double scale = min({1., (cols * cw - p.offset_x) / p.w, (lines * ch - p.offset_y) / p.h});
+        if (event.columns || event.rows) {
+            double sx = (double(event.columns) * cw - p.offset_x) / p.w;
+            double sy = (double(event.rows) * ch - p.offset_y) / p.h;
+            scale = event.columns && event.rows ? min(sx, sy) : max(sx, sy);
+        }
+        p.columns =
+            clamp<unsigned>(event.columns ? event.columns : ceil((scale * p.w + p.offset_x) / cw), 1, cols);
+        p.rows = clamp<unsigned>(event.rows ? event.rows : ceil((scale * p.h + p.offset_y) / ch), 1, lines);
+        p.sized = event.columns && event.rows;
+        return p;
+    }
+
+    string address(const Placement &p, unsigned row) const {
+        return prefix + to_string(p.serial) + "/" + to_string(row);
+    }
+
+    // A nonbreaking space is a single visible cell to VTE. Mark each row
+    // independently with a private OSC 8 URI so partially scrolled images
+    // survive, while clearing the terminal erases the corresponding overlay.
+    string markers(const Placement &p, bool move) const {
+        string out;
+        if (!move)
+            out = "\0337";
+        for (unsigned row = 0; row < p.rows; ++row) {
+            if (!p.kitty)
+                out += '\r';
+            out += "\033]8;;" + address(p, row) + "\033\\";
+            out += !p.kitty && !row ? p.label : "\xc2\xa0";
+            out += "\033]8;;\033\\";
+            if (p.kitty)
+                out += '\b';
+            if (row + 1 < p.rows)
+                out += '\n';
+        }
+        if (!move)
+            out += "\0338";
+        else if (p.kitty)
+            // Relative motion anchors to the exact column where this APC
+            // completed, even if preceding text is still queued inside VTE.
+            out += "\033[" + to_string(p.columns) + "C";
+        else
+            out += "\r\n";
+        return out;
+    }
+
+    void remove(const MediaEvent &event) {
+        erase_if(pictures, [&](auto &pic) {
+            if (event.id && event.id != pic.id)
+                return false;
+            auto n = erase_if(pic.placements,
+                              [&](auto &p) { return !event.placement || event.placement == p.id; });
+            // Lowercase selectors retain reusable image data. Anonymous
+            // uploads have no protocol handle to show them again.
+            return pic.placements.empty() && (!pic.id || (event.free_data && (!event.placement || n)));
+        });
+    }
+
+    void trim() {
+        // Limit references independently of decoded images. Named placements
+        // are replaced, anonymous placements can accumulate until this cap.
+        size_t count = 0;
+        for (auto &pic : pictures)
+            count += pic.placements.size();
+        if (count <= 64)
+            return;
+        auto old = ranges::min_element(pictures, {}, [](auto &pic) {
+            return pic.placements.empty() ? UINT64_MAX : pic.placements.front().serial;
+        });
+        old->placements.erase(old->placements.begin());
+        if (old->placements.empty() && !old->id)
+            pictures.erase(old);
+    }
+
     string add(MediaEvent event) {
+        if (event.kind == MediaEvent::Kind::Query)
+            return {};
         if (area)
             gtk_widget_queue_draw(area);
-        auto same = [&](auto &p) { return p.id == event.id; };
         if (event.kind == MediaEvent::Kind::Delete) {
-            if (!event.id)
-                pictures.clear();
-            else
-                erase_if(pictures, same);
+            remove(event);
             return {};
         }
-        if (event.kind == MediaEvent::Kind::Image) {
+        auto same = [&](auto &p) { return event.id && p.id == event.id; };
+        auto found = ranges::find_if(pictures, same);
+        bool upload = event.kind == MediaEvent::Kind::Image;
+        if (!upload && found == pictures.end())
+            return {};
+        bool video = event.format == "mp4" || event.format == "webm";
+        unsigned width = !upload ? found->width : video ? MediaClip::width : event.width;
+        unsigned height = !upload ? found->height : video ? MediaClip::height : event.height;
+        optional<Placement> placement;
+        if (event.display) {
+            placement = resolve(event, width, height);
+            if (!placement)
+                return {};
+        } else if (!event.id) {
+            return {}; // a transmit-only image with no reusable identifier
+        }
+        if (upload) {
             Picture pic;
             pic.id = event.id;
             pic.format = event.format;
-            if (event.format == "mp4" || event.format == "webm") {
+            pic.width = width;
+            pic.height = height;
+            pic.pixels = size_t(width) * height;
+            if (video) {
+                pic.clip = MediaClip::open(event);
+                if (!pic.clip)
+                    return "[Video requires FFmpeg 7.1 or later]\r\n";
                 if (ranges::count_if(pictures, [](auto &p) { return bool(p.clip); }) >= 2) {
                     auto old = ranges::find_if(pictures, [](auto &p) { return bool(p.clip); });
                     pictures.erase(old);
                 }
-                pic.clip = MediaClip::open(event);
-                if (!pic.clip)
-                    return "[Video requires FFmpeg 7.1 or later]\r\n";
-                pic.pixels = MediaClip::width * MediaClip::height;
             } else {
                 pic.image = load(event);
                 if (!pic.image)
-                    return "[Invalid inline image]\r\n";
-                pic.pixels = event.width * event.height;
+                    return event.kitty ? "" : "[Invalid inline image]\r\n";
                 if (!gdk_pixbuf_animation_is_static_image(pic.image.get())) {
-                    // Limit concurrent animated canvases independently from stills.
                     erase_if(pictures, [](auto &p) { return bool(p.animation); });
                     pic.animation.reset(gdk_pixbuf_animation_get_iter(pic.image.get(), nullptr),
                                         g_object_unref);
                 }
             }
-            if (event.id)
-                erase_if(pictures, same);
+            // Commit only after validating both the placement and the new
+            // decoder. A failed replacement must leave the old image intact.
+            erase_if(pictures, same);
             size_t total = pic.pixels;
             for (auto &old : pictures)
                 total += old.pixels;
@@ -154,37 +278,52 @@ struct InlineCanvas::State {
                 pictures.pop_front();
             }
             pictures.emplace_back(std::move(pic));
+            found = prev(pictures.end());
             if (!event.display)
                 return {};
         }
-        auto found = event.id           ? ranges::find_if(pictures, same)
-                     : pictures.empty() ? pictures.end()
-                                        : prev(pictures.end());
-        if (found == pictures.end())
-            return {};
-        auto &pic = *found;
-        if (pic.animation || pic.clip)
+        if (found->animation || found->clip)
             animate();
-        int width = pic.clip ? MediaClip::width : gdk_pixbuf_animation_get_width(pic.image.get());
-        int height = pic.clip ? MediaClip::height : gdk_pixbuf_animation_get_height(pic.image.get());
-        double cw = max(1L, vte_terminal_get_char_width(vte)),
-               ch = max(1L, vte_terminal_get_char_height(vte));
-        auto cols = clamp<long>(vte_terminal_get_column_count(vte) - 1, 1, 256);
-        auto lines = clamp<long>(vte_terminal_get_row_count(vte) - 2, 1, 24);
-        double ratio = min({1., cols * cw / width, lines * ch / height});
-        pic.columns = clamp<unsigned>(event.columns ? event.columns : ceil(ratio * width / cw), 1, cols);
-        pic.rows = clamp<unsigned>(event.rows ? event.rows : ceil(ratio * height / ch), 1, lines);
-        // The text placeholder also gives selection, scrollback, snapshots
-        // and exports a useful representation without storing any media bytes.
-        pic.marker = "[" + pic.format + " #" + to_string(++serial) + "]";
-        string out = "\r" + pic.marker;
-        if (event.move_cursor) {
-            for (unsigned i = 0; i < pic.rows; ++i)
-                out += "\r\n";
-        } else {
-            out = "\0337" + out + "\0338";
-        }
+        if (placement->id)
+            erase_if(found->placements, [&](auto &p) { return p.id == placement->id; });
+        placement->serial = ++serial;
+        if (!event.kitty)
+            placement->label = "[" + found->format + " #" + to_string(serial) + "]";
+        auto out = markers(*placement, event.move_cursor);
+        found->placements.push_back(std::move(*placement));
+        trim();
         return out;
+    }
+
+    void draw(cairo_t *cr, Picture &pic, const Placement &p, double x, double y, double cw, double ch) {
+        auto *frame = pic.frame();
+        if (!frame)
+            return;
+        double box_w = p.columns * cw - p.offset_x, box_h = p.rows * ch - p.offset_y;
+        if (box_w <= 0 || box_h <= 0)
+            return;
+        double sx = box_w / p.w, sy = box_h / p.h;
+        if (!p.kitty || !p.sized)
+            sx = sy = min(sx, sy);
+        cairo_save(cr);
+        cairo_translate(cr, x, y);
+        if (!p.kitty) {
+            GdkRGBA bg{};
+            vte_terminal_get_color_background_for_draw(vte, &bg);
+            cairo_set_source_rgb(cr, bg.red, bg.green, bg.blue);
+            cairo_rectangle(cr, 0, 0, max(box_w, double(p.label.size() * cw)), box_h);
+            cairo_fill(cr);
+        }
+        cairo_translate(cr, p.offset_x, p.offset_y + (p.kitty ? 0 : (box_h - sy * p.h) / 2));
+        cairo_scale(cr, sx, sy);
+        // Clamp filtering to the selected crop, so scaling an icon from a
+        // sprite sheet cannot sample adjacent pixels outside the selection.
+        g_autoptr(GdkPixbuf) crop = gdk_pixbuf_new_subpixbuf(frame, p.x, p.y, p.w, p.h);
+        gdk_cairo_set_source_pixbuf(cr, crop, 0, 0);
+        cairo_pattern_set_extend(cairo_get_source(cr), CAIRO_EXTEND_PAD);
+        cairo_rectangle(cr, 0, 0, p.w, p.h);
+        cairo_fill(cr);
+        cairo_restore(cr);
     }
 
     void paint(cairo_t *cr, int width, int height) {
@@ -206,37 +345,80 @@ struct InlineCanvas::State {
         cairo_rectangle(cr, left, top_padding, content_width,
                         min(height, gtk_widget_get_height(GTK_WIDGET(vte))));
         cairo_clip(cr);
-        for (long row = max(0L, top - 23); row < top + visible; ++row) {
-            g_autofree char *text =
-                vte_terminal_get_text_range_format(vte, VTE_FORMAT_TEXT, row, 0, row, 32, nullptr);
-            if (!text || text[0] != '[')
-                continue;
-            for (auto &pic : pictures) {
-                if (pic.marker.empty() || !g_str_has_prefix(text, pic.marker.c_str()) ||
-                    row + pic.rows <= top)
-                    continue;
-                auto *frame = pic.frame();
-                if (!frame)
-                    continue;
-                const double box_w = min<double>(content_width, pic.columns * cw), box_h = pic.rows * ch;
-                double w = gdk_pixbuf_get_width(frame), h = gdk_pixbuf_get_height(frame);
-                double scale = min(box_w / w, box_h / h);
-                if (scale <= 0)
-                    continue;
-                cairo_save(cr);
-                cairo_translate(cr, left, top_padding + (row - top) * ch);
-                GdkRGBA bg{};
-                vte_terminal_get_color_background_for_draw(vte, &bg);
-                cairo_set_source_rgb(cr, bg.red, bg.green, bg.blue);
-                cairo_rectangle(cr, 0, 0, max(box_w, double(pic.marker.size() * cw)), box_h);
-                cairo_fill(cr);
-                cairo_translate(cr, 0, (box_h - h * scale) / 2);
-                cairo_scale(cr, scale, scale);
-                gdk_cairo_set_source_pixbuf(cr, frame, 0, 0);
-                cairo_rectangle(cr, 0, 0, w, h);
-                cairo_fill(cr);
-                cairo_restore(cr);
+        struct Hit {
+            Picture *pic;
+            Placement *placement;
+            double x{}, y{};
+            unsigned rows{};
+        };
+        unordered_map<uint64_t, Hit> hits;
+        for (auto &pic : pictures)
+            for (auto &p : pic.placements)
+                hits.emplace(p.serial, Hit{&pic, &p});
+        if (hits.empty())
+            return;
+        auto probe = [&](string_view uri, double x, double y) {
+            if (!uri.starts_with(prefix))
+                return;
+            uri.remove_prefix(prefix.size());
+            const auto *end = uri.data() + uri.size();
+            uint64_t serial{};
+            auto id = from_chars(uri.data(), end, serial);
+            if (id.ec != errc{} || id.ptr == end || *id.ptr != '/')
+                return;
+            unsigned row{};
+            auto index = from_chars(id.ptr + 1, end, row);
+            auto item = hits.find(serial);
+            if (item == hits.end() || index.ec != errc{} || index.ptr != end ||
+                row >= item->second.placement->rows)
+                return;
+            auto &hit = item->second;
+            y -= row * ch;
+            if (!hit.rows) {
+                hit.x = x;
+                hit.y = y;
             }
+            if (x == hit.x && y == hit.y)
+                hit.rows |= 1u << row; // up to 24 rows per placement
+        };
+        // Probe only plausible cells, and require the nonce-backed URI even
+        // for a matching human-readable label printed by a process.
+        auto cols = clamp<long>(vte_terminal_get_column_count(vte), 1, 1024);
+        unsigned probes = 0;
+        for (long row = top; row < top + visible && probes < 4096; ++row) {
+            g_autofree char *text =
+                vte_terminal_get_text_range_format(vte, VTE_FORMAT_TEXT, row, 0, row, cols - 1, nullptr);
+            if (!text || (*text != '[' && !strstr(text, "\xc2\xa0")))
+                continue;
+            long col = 0;
+            for (auto *c = text; *c && col < cols && probes < 4096; c = g_utf8_next_char(c)) {
+                auto glyph = g_utf8_get_char(c);
+                if ((!col && glyph == '[') || glyph == 0xa0) {
+                    ++probes;
+                    double x = col * cw, y = (row - top) * ch;
+                    g_autofree char *uri = vte_terminal_check_hyperlink_at(vte, x + cw * .5, y + ch * .5);
+                    if (uri)
+                        probe(uri, x, y);
+                }
+                if (!g_unichar_iszerowidth(glyph))
+                    col += g_unichar_iswide(glyph) ? 2 : 1;
+            }
+        }
+        // Clip each picture to rows whose markers survived. Draw each
+        // placement just once, even if VTE has erased part of the image.
+        vector<Hit> ordered;
+        for (auto &[_, hit] : hits)
+            if (hit.rows)
+                ordered.push_back(hit);
+        ranges::sort(ordered, {}, [](auto &hit) { return hit.placement->serial; });
+        for (auto &hit : ordered) {
+            cairo_save(cr);
+            for (unsigned r = 0; r < hit.placement->rows; ++r)
+                if (hit.rows & (1u << r))
+                    cairo_rectangle(cr, left + hit.x, top_padding + hit.y + r * ch, content_width, ch);
+            cairo_clip(cr);
+            draw(cr, *hit.pic, *hit.placement, left + hit.x, top_padding + hit.y, cw, ch);
+            cairo_restore(cr);
         }
     }
 };
@@ -246,6 +428,9 @@ InlineCanvas::InlineCanvas(VteTerminal *vte, GtkOverlay *overlay)
 InlineCanvas::~InlineCanvas() = default;
 std::string InlineCanvas::render(MediaEvent event) {
     return state->add(std::move(event));
+}
+bool InlineCanvas::probe(const MediaEvent &event) {
+    return event.kind == MediaEvent::Kind::Query && bool(load(event));
 }
 size_t InlineCanvas::count() const {
     return state->pictures.size();

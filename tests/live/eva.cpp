@@ -1,5 +1,6 @@
 // Optional interoperability check against an explicitly supplied jcompaniond.
 // tests/live/eva.sh creates both Unix endpoints in a fresh, offline profile.
+#include "eva_conversation.hpp"
 #include "eva_dialogue.hpp"
 #include "eva_link.hpp"
 #include "eva_plans.hpp"
@@ -23,6 +24,7 @@ struct Host {
         make_shared<EvaChannel>(context, [this](auto *o) { return link.send_workspace(o); });
     plans::Session plans{context, [this](auto *o) { return channel->send(o); }};
     eva_dialogue_detail::Dialogue dialogue{context, [this](auto *o) { return channel->send(o); }};
+    eva_dialogue_detail::Conversation conversation{channel};
     map<string, Object> replies;
     Host() {
         link.enable_workspace([this](JsonObject *o) {
@@ -31,6 +33,8 @@ struct Host {
                 fprintf(stderr, "%s  %s %s\n", type.c_str(), field(o, "status").c_str(),
                         field(o, "reason").c_str());
             replies[type] = Object(json_object_ref(o), json_object_unref);
+            eva_conversation_observe(channel, o);
+            conversation.observe(o, dialogue.current_turn());
             dialogue.observe(o);
             plans.observe(o);
         });
@@ -65,11 +69,52 @@ void exercise() {
     b.send("context_observed");
     wait("context binding", [&] { return a.replies.contains("goals") && b.replies.contains("goals"); });
     assert(a.context.matches(a.replies.at("goals").get()) && b.context.matches(b.replies.at("goals").get()));
+    a.conversation.open();
+    b.conversation.open();
+    wait("initial pause", [&] { return a.conversation.ready() && b.conversation.ready(); });
+    assert(a.conversation.paused() && b.conversation.paused());
+    auto conversation_id = [](Host &h) {
+        return field(h.replies.at("conversation_context").get(), "conversation_id");
+    };
+    auto original = conversation_id(a);
+    assert(original != conversation_id(b));
+    a.conversation.resume();
+    wait("conversation resume", [&] { return a.conversation.ready() && !a.conversation.paused(); });
     assert(a.dialogue.start("Hello Eva"));
     wait("offline reply", [&] { return !a.dialogue.waiting(); });
     fprintf(stderr, "Dialogue %s\n", a.dialogue.status.c_str());
     assert(!a.dialogue.reply.empty());
     a.dialogue.displayed();
+
+    // Move the working context, including its identity. The offline provider
+    // does not promise any generated history suitable for replay.
+    a.conversation.offer();
+    wait("conversation export", [&] { return !a.conversation.busy(); });
+    auto code = a.conversation.code();
+    assert(eva_dialogue_detail::Conversation::valid_code(code));
+    b.conversation.claim(code);
+    wait("conversation move", [&] {
+        return b.conversation.ready() && a.conversation.ready() && a.conversation.paused() &&
+               b.conversation.paused() && conversation_id(b) == original && conversation_id(a) != original;
+    });
+    a.conversation.claim(code);
+    wait("consumed transfer code", [&] { return a.conversation.ready(); });
+    assert(field(a.replies.at("conversation_transfer").get(), "status") == "transfer_unavailable");
+    b.conversation.offer();
+    wait("second conversation export", [&] { return !b.conversation.code().empty(); });
+    auto withdrawn = b.conversation.code();
+    b.conversation.revoke();
+    wait("conversation revocation", [&] { return b.conversation.ready(); });
+    assert(field(b.replies.at("conversation_transfer").get(), "status") == "revoked");
+    a.replies.erase("conversation_transfer");
+    a.conversation.claim(withdrawn);
+    wait("refused revoked code",
+         [&] { return a.conversation.ready() && a.replies.contains("conversation_transfer"); });
+    assert(field(a.replies.at("conversation_transfer").get(), "status") == "transfer_unavailable");
+    b.conversation.reset();
+    wait("clear working context", [&] { return b.conversation.ready() && conversation_id(b) != original; });
+    a.conversation.close();
+    b.conversation.close();
 
     a.send(
         "memory_propose",
@@ -145,7 +190,8 @@ void exercise() {
     a.link.withdraw();
     b.link.withdraw();
     wait("withdrawals", [&] { return a.link.cleared_to_close() && b.link.cleared_to_close(); });
-    puts("jcompaniond offline dialogue, shared project memory, two-host plan transfer, goal watch and "
+    puts("jcompaniond offline dialogue, conversation move and revocation, shared project memory, two-host "
+         "plan transfer, goal watch and "
          "withdrawal passed");
 }
 } // namespace

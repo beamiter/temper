@@ -72,13 +72,32 @@ struct Bridge {
         if (!text.empty())
             vte_terminal_feed(vte, text.data(), text.size());
     }
+    void probe(const MediaEvent &event) {
+        // Answer only explicit single-APC direct probes from a raw-mode
+        // client. Never copy data, arbitrary strings or escape sequences
+        // from a child into its input, or queue a reply for the next reader.
+        termios mode{};
+        if (!event.id || event.quiet >= 2 || !pending.empty() || tcgetattr(master(), &mode) ||
+            (mode.c_lflag & (ICANON | ECHO)))
+            return;
+        bool ok = InlineCanvas::probe(event);
+        if (ok && event.quiet)
+            return;
+        auto reply = "\033_Gi=" + std::to_string(event.id) + (ok ? ";OK\033\\" : ";EINVAL\033\\");
+        // The master is nonblocking. A congested PTY drops probe replies
+        // rather than mixing them with the user's input backlog.
+        auto written = write(master(), reply.data(), reply.size());
+        (void)written;
+    }
     void receive(std::string_view bytes, bool eof = false) {
         auto plain = eof ? parser.finish() : parser.feed(bytes);
         size_t begin = 0;
         for (auto &event : events) {
             auto end = std::clamp(event.offset, begin, plain.size());
             feed(std::string_view(plain).substr(begin, end - begin));
-            if (event.format == "sixel") {
+            if (event.kind == MediaEvent::Kind::Query) {
+                probe(event);
+            } else if (event.format == "sixel") {
                 auto image =
                     decode_sixel({reinterpret_cast<const char *>(event.bytes.data()), event.bytes.size()});
                 if (image)

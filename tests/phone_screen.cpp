@@ -57,20 +57,22 @@ struct Frame {
     JsonObject *data;
     string revision, text;
     vector<string> rows;
-    unsigned cursors = 0;
+    unsigned cursors = 0, history = 0;
     bool styled = false;
-    Frame(VteTerminal *vte, uint32_t generation, bool writable)
-        : data(phone_frame(vte, generation, writable)),
+    Frame(VteTerminal *vte, uint32_t generation, bool writable, PhoneHistory opt = {})
+        : data(phone_frame(vte, generation, writable, opt)),
           revision(json_object_get_string_member(data, "revision")) {
         assert(json_object_get_size(data) == 8);
         assert(revision.size() == 16 && revision.find_first_not_of("0123456789abcdef") == string::npos);
         assert(json_object_get_int_member(data, "generation") == generation);
         assert(json_object_get_boolean_member(data, "writable") == writable);
-        assert(json_object_get_int_member(data, "history") == 0);
+        history = json_object_get_int_member(data, "history");
+        assert(history <= 48 && (opt.enabled || !history));
         auto cols = json_object_get_int_member(data, "cols");
         assert(1 <= cols && cols <= 512);
         auto *lines = json_object_get_array_member(data, "rows");
         assert(1 <= json_array_get_length(lines) && json_array_get_length(lines) <= 160);
+        assert(history < json_array_get_length(lines));
         size_t runs = 0;
         for (unsigned y = 0; y < json_array_get_length(lines); ++y) {
             string row;
@@ -83,8 +85,10 @@ struct Frame {
                 auto bg = json_array_get_int_element(r, 2);
                 auto flags = json_array_get_int_element(r, 3);
                 assert(color(fg) && color(bg) && flags >= 0 && flags <= 63);
-                if (flags & 16)
+                if (flags & 16) {
+                    assert(y >= history);
                     ++cursors;
+                }
                 if (s == "RGB" && fg == 0x116fcea && bg == 0x1010203 && flags == (1 | 8 | 32))
                     styled = true;
                 assert(g_utf8_validate(s.data(), s.size(), nullptr));
@@ -137,6 +141,65 @@ void normal() {
     assert(a.revision != b.revision);
 }
 
+void bounded_history() {
+    for (int count : {75, 5000}) {
+        Fixture f(40, 7);
+        vte_terminal_set_scrollback_lines(f.vte, 100);
+        string data;
+        for (int i = 0; i < count; ++i)
+            data += "line-" + to_string(i) + "\r\n";
+        f.write(data + "prompt", "prompt");
+        Frame live(f.vte, 1, false);
+        Frame page(f.vte, 1, false, {true});
+        assert(live.rows.size() == 7 && page.history == 48 && page.rows.size() == 55);
+        assert(page.revision != live.revision && page.cursors == 1);
+        for (int i = 0; i < 54; ++i)
+            assert(page.rows[i] == "line-" + to_string(count - 54 + i));
+        assert(page.rows.back().starts_with("prompt"));
+        vector<Block> cards = {{"before", "old", "secret", 0, 0, 0, 1},
+                               {"never send", "one\n\t中文\u202e", "hidden", 0, 0, 0, 2},
+                               {"omit", "missing", "hidden", 0, 0, 0, 3, false},
+                               {"last", "two\n", "secret", 0, 0, 0, 4}};
+        PhoneCardTail buffer;
+        buffer.after = 1;
+        set<uint64_t> expanded = {1, 2, 3, 4};
+        for (auto &b : cards)
+            buffer.append(f.vte, b);
+        PhoneHistory context{true, &buffer, &expanded};
+        Frame card(f.vte, 1, false, context);
+        assert(card.history == 3 && card.rows[0] == "one" && card.rows[1] == "        中文 " &&
+               card.rows[2] == "two");
+        assert(card.text == "one        中文 two" + live.text);
+        expanded.clear();
+        assert(Frame(f.vte, 1, false, context).revision == live.revision);
+        cards.push_back({"omit", "never" + string(90000, 'a') + "tail", {}, 0, 0, 0, 5});
+        buffer.append(f.vte, cards.back());
+        expanded = {1, 2, 3, 4, 5};
+        Frame tail(f.vte, 1, false, context);
+        assert(tail.history == 48 && tail.text.ends_with("tail" + live.text));
+        assert(tail.text.size() <= 32 * 1024 + live.text.size());
+        assert(json_object_get_boolean_member(tail.data, "clipped"));
+        expanded.erase(5);
+        assert(Frame(f.vte, 1, false, context).history == 0); // no backfill
+        expanded.insert(5);
+        g_object_set_data(G_OBJECT(f.vte), "temper-phone-alternate", GINT_TO_POINTER(1));
+        assert(Frame(f.vte, 1, false, context).history == 0);
+        assert(Frame(f.vte, 1, false, {true}).history == 0);
+    }
+}
+
+void ambiguous_history() {
+    Fixture f(40, 7);
+    vte_terminal_set_scrollback_lines(f.vte, 100);
+    string data(300, '\n');
+    data += "before-limit\r\n";
+    for (int i = 0; i < 54; ++i)
+        data += "repeated\r\n";
+    f.write(data + "repeated\033[2A", "repeated");
+    Frame page(f.vte, 1, false, {true});
+    assert(!page.history && page.text.find("before-limit") == string::npos);
+}
+
 void decoration_limit() {
     Fixture f(128, 50);
     string data;
@@ -176,6 +239,8 @@ int main() {
         return 0;
     }
     normal();
+    bounded_history();
+    ambiguous_history();
     decoration_limit();
     limits();
     cout << "Phone screen checks passed\n";

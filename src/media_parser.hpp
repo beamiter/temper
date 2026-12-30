@@ -8,7 +8,7 @@
 namespace temper {
 
 struct MediaEvent {
-    enum class Kind { Image, Delete, Show };
+    enum class Kind { Image, Delete, Show, Query };
     Kind kind = Kind::Image;
     std::string format; // png, jpeg, gif, mp4, webm or sixel
     std::vector<unsigned char> bytes;
@@ -17,6 +17,10 @@ struct MediaEvent {
     std::size_t offset{}; // byte index in the text returned by this feed()
     unsigned columns{}, rows{};
     bool move_cursor = true;
+    bool kitty = false, free_data = false;
+    unsigned placement{}, quiet{};
+    unsigned x{}, y{}, crop_width{}, crop_height{}; // source rectangle, in pixels
+    unsigned offset_x{}, offset_y{};                // within the first terminal cell
 };
 
 // Incrementally filter OSC 1337 File and direct Kitty graphics. SIXEL passes
@@ -38,6 +42,7 @@ class MediaParser {
     bool osc = false, escaped = false;
     // Kitty chunks may span many APCs, independently of read boundaries.
     std::string pending_control, pending_payload;
+    unsigned pending_chunks{};
     void complete(std::size_t offset);
     void cancel_upload();
 };

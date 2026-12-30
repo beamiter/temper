@@ -22,8 +22,9 @@ constexpr size_t max_frame = 65536;
 constexpr size_t max_pending = 4 * max_frame;
 constexpr char surface[] = "eva-overlay";
 constexpr const char *features[] = {
-    "withdrawal_resume_v1",  "dialogue_history_v1",     "voice_text_v1",       "cognition_notice_v1",
-    "cognition_proposal_v1", "cognition_delegation_v1", "provider_controls_v1"};
+    "withdrawal_resume_v1",  "dialogue_history_v1",     "voice_text_v1",           "cognition_notice_v1",
+    "cognition_proposal_v1", "cognition_delegation_v1", "conversation_context_v1", "conversation_transfer_v1",
+    "provider_controls_v1",  "conversation_sources_v1"};
 bool exact_features(JsonObject *o) {
     auto *node = json_object_get_member(o, "features");
     if (!node || !JSON_NODE_HOLDS_ARRAY(node))
@@ -632,10 +633,11 @@ bool EvaLink::send_workspace(JsonObject *body) {
     auto type = field(body, "type");
     if (type == "context_observed")
         state->metadata(json_object_ref(body));
-    else if (type.starts_with("dialogue_") || type.starts_with("memory_") || type.starts_with("plan_") ||
-             type.starts_with("provider_") || type.starts_with("cognition_") || type == "goal_list" ||
-             type == "goal_cancel" || type == "task_observation" || type == "watch_task" ||
-             type == "agent_handoff_receipt" || type == "agent_task_status")
+    else if (type.starts_with("conversation_") || type.starts_with("dialogue_") ||
+             type.starts_with("memory_") || type.starts_with("plan_") || type.starts_with("provider_") ||
+             type.starts_with("cognition_") || type == "goal_list" || type == "goal_cancel" ||
+             type == "task_observation" || type == "watch_task" || type == "agent_handoff_receipt" ||
+             type == "agent_task_status")
         state->queue(json_object_ref(body));
     else
         return false;

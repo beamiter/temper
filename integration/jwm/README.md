@@ -4,7 +4,7 @@
 
 ## 兼容性
 
-[JWM e1337b8](https://github.com/beamiter/jwm/tree/e1337b8539216ffac8b6874d07557c1ca593c3c4) 的 v1 协议只接受五个应用名。随附的 [temper.patch](temper.patch) 为代理、终端协议和手机页面增加 `temper` 名称。补丁没有改动配对、加密、输入许可或网络监听方式。已对该版本检查补丁可应用性和页面脚本语法。尚未构建完整 JWM，尚未用实体手机联调。
+[JWM e1337b8](https://github.com/beamiter/jwm/tree/e1337b8539216ffac8b6874d07557c1ca593c3c4) 的 v1 协议只接受五个应用名。随附的 [temper.patch](temper.patch) 为代理、终端协议和手机页面增加 `temper` 名称。补丁没有改动配对、加密、输入许可或网络监听方式。已对该版本检查补丁可应用性和页面脚本语法。这里只需要构建独立的 `jwm-remote`。完整桌面集成和实体手机配对仍需单独验证。
 
 用单独的 JWM 工作副本测试。以下示例假定两个仓库同级，已按 JWM 构建文档安装 Rust 和系统依赖。
 
@@ -12,8 +12,8 @@
 cd jwm
 git apply --check ../temper/integration/jwm/temper.patch
 git apply ../temper/integration/jwm/temper.patch
-cargo test --locked --bin jwm-remote --features remote-x11 strict_app_selection_and_invitation_versions
-cargo build --locked --release --bin jwm-remote --features remote-x11
+cargo test --locked --no-default-features --features remote-x11 --bin jwm-remote phone::terminal::
+cargo build --locked --release --no-default-features --features remote-x11 --bin jwm-remote
 ```
 
 如需回退，在该副本中执行 `git apply -R ../temper/integration/jwm/temper.patch` 并重新构建。Temper 的 C++ 构建本身不依赖 JWM 或 Rust。
@@ -25,6 +25,14 @@ cargo build --locked --release --bin jwm-remote --features remote-x11
 3. 在 Temper 顶部点 **Phone**，再点 **Share**。检查手机上的画面。已显示的文件名、命令、输出都可能含有隐私内容。
 4. 点标题栏的 **Stop** 立即停止此窗格的共享。切换到其他窗格、设为私密或已建立的连接断开也会结束共享。要停掉整个代理，在代理端按 Ctrl+C。
 
+## 共享历史
+
+每次共享时，**Include history** 都默认关闭。勾选后，先前离开画面的内容也可能出现在手机上。历史授权与输入授权相互独立。
+
+- Shell 和 Unified 在屏幕底部附带最多 48 行回滚文字。VTE 的绝对行号与可见文字无法核对时，跳过附加历史。
+- Block 和 Chat 最多附带 48 行、32 KiB 的卡片输出。仅选取本次连接建立后开始、现已完成且仍展开、未应用行筛选的命令。附加内容不读取磁盘命令记录，也不另附命令名和目录。终端画面和程序输出本身仍可能包含这些信息。
+- 全屏程序使用备用屏幕时不附加历史。断开、切换窗格或停止共享后，重新共享需要重新选择。
+
 ## 可选输入
 
 只有在信任设备且确实需要远程操作时才使用 `JTERM_REMOTE=on temper`。在代理启动参数中加上 `--allow-input`，在 Temper 确认框中勾选 **Allow input**，最后在手机上核对目标并开启输入。按键和文本可能以当前用户身份运行程序。每次重新共享都要重新确认。
@@ -32,6 +40,6 @@ cargo build --locked --release --bin jwm-remote --features remote-x11
 ## 范围与测试
 
 - 适配器只主动连接同一用户的私有 Unix 套接字 `$XDG_RUNTIME_DIR/jterm-remote-v1/temper.sock`。它不监听网络，手机配对由独立的 JWM 代理管理。
-- 传输当前 VTE 画面的文字与可提取的样式，最多 512 列、160 行、128 KiB 文本。不附加滚屏历史、命令卡片或内联媒体。复杂换行、光标和字体样式可能有偏差。
+- 传输当前 VTE 画面的文字与可提取的样式，最多 512 列、160 行、128 KiB 文本。上述行数和文本上限包含可选的历史。历史只传纯文本，不传内联媒体。复杂换行、光标和字体样式可能有偏差。
 - VTE 文本接口可以返回 SGR 8 隐藏字符。Temper 检测到此类样式会停止共享，并拒绝再次共享该窗格。保守检测可能将一些带数字 8 的配色序列也视为隐藏标记。共享不提供通用敏感信息脱敏。
-- `python3 tests/phone_host.py` 使用独立的 Xvfb、临时用户目录和模拟代理。检查拒绝连接、启动与停止共享、旧窗格标识失效、只读限制、帧修订号和未提交的测试文字。它不会启动 JWM 或发布真实终端。
+- `python3 tests/phone_host.py` 使用独立的 Xvfb、临时用户目录和模拟代理。检查拒绝连接、启动与停止共享、旧窗格标识失效、只读限制、帧修订号、历史授权、卡片折叠与重连隔离，以及未提交的测试文字。它不会启动 JWM 或发布真实终端。

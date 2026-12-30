@@ -162,7 +162,6 @@ struct PhoneLink::State {
     }
     void disconnect() {
         close(exchange(fd, -1));
-        epoch = 0;
         used = length = sent = 0;
         response.clear();
         deadline = g_get_monotonic_time() + 2 * second;
@@ -272,6 +271,9 @@ void PhoneLink::tick() {
     state->tick();
 }
 uint64_t PhoneLink::connection() const {
-    return state->epoch;
+    return state->fd < 0 ? 0 : state->epoch;
+}
+bool PhoneLink::ended() const {
+    return state->fd < 0 && state->epoch != 0;
 }
 } // namespace temper

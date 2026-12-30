@@ -39,27 +39,36 @@ struct Control {
     GtkWidget *button{};
     function<shared_ptr<Terminal>()> target;
     function<void(string)> notify;
+    function<PhoneCards()> cards;
     weak_ptr<Terminal> shared;
     unique_ptr<PhoneLink> link;
     guint timer{};
     string id;
     uint64_t connection{};
     uint32_t generation{};
-    bool writable{}, observed{};
+    bool writable{}, observed{}, history{}, card_mode{};
+    PhoneCardTail tail;
+    void connected(uint64_t epoch, const Terminal &terminal) {
+        if (!connection) {
+            connection = epoch;
+            tail.after = terminal.last_sequence();
+        }
+    }
     ~Control() {
         if (timer)
             g_source_remove(timer);
     }
 
     bool current(const shared_ptr<Terminal> &t) const {
-        return t && t->alive() && t == target() && phone_screen_safe(t->vte);
+        return t && t->alive() && t == target() && phone_screen_safe(t->vte) &&
+               (!history || card_mode == (cards().blocks != nullptr));
     }
     JsonObject *answer(JsonObject *request) {
         auto t = shared.lock();
         const auto epoch = link->connection();
         if (!epoch || !current(t) || (connection && epoch != connection))
             return reply("gone");
-        connection = epoch;
+        connected(epoch, *t);
         auto *operation = field(request, "op");
         if (!operation)
             return reply("invalid");
@@ -88,7 +97,24 @@ struct Control {
             auto *known = field(request, "known");
             if (size != (known ? 3u : 2u) || (known && string_view(known).size() > 32))
                 return reply("invalid");
-            auto *frame = phone_frame(t->vte, generation, writable);
+            set<uint64_t> expanded;
+            if (history && card_mode) {
+                auto [blocks, list] = cards();
+                if (!blocks || !list)
+                    return reply("gone");
+                auto *card = gtk_widget_get_first_child(list);
+                for (auto &block : *blocks) {
+                    if (!card)
+                        break;
+                    auto *output = gtk_widget_get_last_child(card);
+                    if (output && GTK_IS_LABEL(output) && gtk_widget_is_visible(output) &&
+                        !g_object_get_data(G_OBJECT(output), "temper-card-filtered"))
+                        expanded.insert(block.id);
+                    card = gtk_widget_get_next_sibling(card);
+                }
+            }
+            auto *frame =
+                phone_frame(t->vte, generation, writable, {history, card_mode ? &tail : nullptr, &expanded});
             if (!frame)
                 return reply("busy");
             if (known && observed && g_strcmp0(known, field(frame, "revision")) == 0) {
@@ -117,6 +143,8 @@ struct Control {
         // permitted key or text+submit is admitted once as one VTE event.
         if (!vte_terminal_get_input_enabled(t->vte))
             return reply("busy");
+        if (bytes->ends_with('\r'))
+            t->note_input();
         vte_terminal_feed_child(t->vte, bytes->data(), bytes->size());
         return reply("accepted");
     }
@@ -126,14 +154,18 @@ struct Control {
         link.reset();
         shared.reset();
         connection = 0;
-        observed = writable = false;
+        observed = writable = history = card_mode = false;
+        tail = {};
         gtk_button_set_label(GTK_BUTTON(button), "Phone");
         gtk_widget_remove_css_class(button, "destructive-action");
     }
-    void start(const shared_ptr<Terminal> &t, bool input) {
-        if (!current(t) || link || !phone_enabled())
+    void start(const shared_ptr<Terminal> &t, bool input, bool share_history, bool show_cards) {
+        if (!current(t) || link || !phone_enabled() ||
+            (share_history && show_cards != (cards().blocks != nullptr)))
             return notify("Select an eligible local shell");
         shared = t;
+        history = share_history;
+        card_mode = show_cards;
         writable = input && !g_strcmp0(g_getenv("JTERM_REMOTE"), "on");
         id = take(g_uuid_string_random());
         erase(id, '-');
@@ -147,17 +179,17 @@ struct Control {
             40,
             [](gpointer data) -> gboolean {
                 auto *self = static_cast<Control *>(data);
-                if (self->current(self->shared.lock())) {
+                if (auto pane = self->shared.lock(); self->current(pane)) {
                     self->link->tick();
                     auto next = self->link->connection();
                     if (next && (!self->connection || next == self->connection)) {
-                        self->connection = next;
+                        self->connected(next, *pane);
                         auto caption = self->writable ? "Stop · Input" : "Stop · View";
                         if (g_strcmp0(gtk_button_get_label(GTK_BUTTON(self->button)), caption))
                             gtk_button_set_label(GTK_BUTTON(self->button), caption);
                         return G_SOURCE_CONTINUE;
                     }
-                    if (!self->connection)
+                    if (!self->connection && !self->link->ended())
                         return G_SOURCE_CONTINUE;
                 }
                 self->timer = 0;
@@ -183,6 +215,19 @@ struct Control {
         gtk_label_set_wrap(GTK_LABEL(msg), true);
         gtk_label_set_max_width_chars(GTK_LABEL(msg), 46);
         gtk_label_set_ellipsize(GTK_LABEL(msg), PANGO_ELLIPSIZE_NONE);
+        const bool show_cards = cards().blocks != nullptr;
+        auto *past = add(box, gtk_check_button_new_with_mnemonic(
+                                  show_cards ? "Include _history · up to 48 lines of new card output"
+                                             : "Include _history · up to 48 lines of scrollback"));
+        auto *warning =
+            add(box,
+                label(show_cards
+                          ? "Only commands started after connection are included. Output may contain secrets."
+                          : "Earlier text may include secrets no longer on screen.",
+                      "muted"));
+        gtk_label_set_wrap(GTK_LABEL(warning), true);
+        gtk_label_set_max_width_chars(GTK_LABEL(warning), 46);
+        gtk_label_set_ellipsize(GTK_LABEL(warning), PANGO_ELLIPSIZE_NONE);
         auto *input =
             add(box, gtk_check_button_new_with_mnemonic("Allow _input · devices may run commands as you"));
         visible(input, !g_strcmp0(g_getenv("JTERM_REMOTE"), "on"));
@@ -190,10 +235,11 @@ struct Control {
         gtk_widget_set_halign(buttons, GTK_ALIGN_END);
         auto *cancel = add(buttons, ui::button("Cancel", [d] { gtk_window_destroy(d); }));
         auto *share = add(buttons, gtk_button_new_with_mnemonic("_Share"));
-        connect(share, "clicked", [this, d, input, weak = weak_ptr(t)] {
+        connect(share, "clicked", [this, d, input, past, show_cards, weak = weak_ptr(t)] {
             bool write = gtk_check_button_get_active(GTK_CHECK_BUTTON(input));
+            bool share_history = gtk_check_button_get_active(GTK_CHECK_BUTTON(past));
             gtk_window_destroy(d);
-            start(weak.lock(), write);
+            start(weak.lock(), write, share_history, show_cards);
         });
         gtk_window_present(d);
         gtk_widget_grab_focus(cancel);
@@ -237,16 +283,26 @@ bool phone_enabled() {
     return !g_strcmp0(g_getenv("JTERM_REMOTE"), "on") || !g_strcmp0(g_getenv("JTERM_REMOTE"), "read");
 }
 GtkWidget *phone_control(GtkWindow *win, std::function<std::shared_ptr<Terminal>()> target,
-                         std::function<void(std::string)> notify) {
+                         std::function<void(std::string)> notify, std::function<PhoneCards()> cards) {
     auto *control = new Control;
     control->win = win;
     control->target = std::move(target);
     control->notify = std::move(notify);
+    control->cards = std::move(cards);
     control->button =
         ui::button("Phone", [control] { control->toggle(); }, "Share this pane with JWM or stop sharing");
     g_object_set_data_full(G_OBJECT(win), control_id, control,
                            [](gpointer p) { delete static_cast<Control *>(p); });
     return control->button;
+}
+void phone_completed(GtkWindow *win, const Terminal *terminal, const Block &block) {
+    auto *p = static_cast<Control *>(g_object_get_data(G_OBJECT(win), control_id));
+    if (!p || !p->history || !p->card_mode || !p->link || !p->connection ||
+        p->connection != p->link->connection())
+        return;
+    auto pane = p->shared.lock();
+    if (pane.get() == terminal && p->current(pane))
+        p->tail.append(pane->vte, block);
 }
 void toggle_phone(GtkWindow *win) {
     if (auto *p = static_cast<Control *>(g_object_get_data(G_OBJECT(win), control_id)))

@@ -59,7 +59,7 @@ def frame_text(frame):
     return "\n".join("".join(text for text, _, _, _ in row) for row in frame["rows"])
 
 
-def check_share(peer, pid, writable, previous):
+def check_share(peer, pid, writable, previous, history):
     peer.settimeout(5)
     catalog = request(peer, "list")
     assert catalog["status"] == "catalog"
@@ -75,7 +75,13 @@ def check_share(peer, pid, writable, previous):
     frame = reply["frame"]
     assert frame["writable"] is writable
     assert 1 <= frame["cols"] <= 512 and 1 <= len(frame["rows"]) <= 160
-    assert 0 <= frame["history"] < len(frame["rows"])
+    assert frame["history"] == (48 if history else 0)
+    assert frame["history"] < len(frame["rows"])
+    live = frame["rows"][frame["history"]:]
+    if history:
+        assert "test-row-" in frame_text(dict(rows=frame["rows"][:48]))
+    assert len(live) > 1 and PROMPT in frame_text(dict(rows=live))
+    assert "test-row-001" not in frame_text(frame)
     assert PROMPT in frame_text(frame)
     assert re.fullmatch("[0-9a-f]{16}", frame["revision"])
     assert request(peer, "read", pane=uid, known=frame["revision"]) == {"status": "unchanged"}
@@ -113,18 +119,86 @@ def consent(proc, listener):
     disconnected()
     xdo("windowfocus", "--sync", window)
     previous = None
-    for writable in (False, True):
+    for writable, history in ((False, False), (False, True), (True, False)):
         dialog()
+        if history:
+            key("alt+h")
+            disconnected()
         if writable:
             key("alt+i")
             disconnected()
         key("alt+s")
         xdo("windowfocus", "--sync", window)
         with listener.accept()[0] as peer:
-            previous = check_share(peer, proc.pid, writable, previous)
+            previous = check_share(peer, proc.pid, writable, previous, history)
             key("ctrl+alt+p")
             assert peer.recv(1) == b"", "stop did not disconnect the local broker"
         disconnected()
+    key("ctrl+shift+w")
+    assert proc.wait(timeout=5) == 0
+
+
+def card_history(proc, listener):
+    window = focus(proc.pid, "Temper")
+    time.sleep(.35)
+
+    def command(text):
+        xdo("type", "--delay", "5", "--", text)
+        key("Return")
+        time.sleep(.45)
+
+    def share():
+        key("ctrl+alt+p")
+        focus(proc.pid, "^Share this pane")
+        key("alt+h")
+        key("alt+s")
+        xdo("windowfocus", "--sync", window)
+        peer = listener.accept()[0]
+        peer.settimeout(5)
+        pane = request(peer, "list")["panes"][0]
+        assert not pane["writable"]
+        assert request(peer, "read", pane=pane["id"])["frame"]["history"] == 0
+        return peer, pane["id"]
+
+    command("echo before-connection")
+    peer, uid = share()
+    with peer:
+        command("echo after-connection; seq 1 43")
+        for _ in range(30):
+            frame = request(peer, "read", pane=uid)["frame"]
+            if frame["history"]:
+                break
+            time.sleep(.1)
+        assert 1 <= frame["history"] <= 48
+        past = frame_text(dict(rows=frame["rows"][:frame["history"]]))
+        assert "after-connection" in past and "before-connection" not in past and "echo " not in past
+        key("ctrl+alt+z")
+        hidden = request(peer, "read", pane=uid, known=frame["revision"])["frame"]
+        assert not hidden["history"] and "after-connection" not in frame_text(hidden)
+        key("ctrl+alt+x")
+        shown = request(peer, "read", pane=uid, known=hidden["revision"])["frame"]
+        assert shown["history"] > 0 and "after-connection" in frame_text(shown)
+        key("alt+shift+f")
+        xdo("type", "--delay", "10", "--", "not-a-match")
+        time.sleep(.35)
+        assert not request(peer, "read", pane=uid)["frame"]["history"]
+        key("Escape")
+        key("alt+shift+f")
+        key("ctrl+a")
+        key("BackSpace")
+        time.sleep(.35)
+        assert not request(peer, "read", pane=uid)["frame"]["history"]
+        key("Escape")
+        assert request(peer, "read", pane=uid)["frame"]["history"]
+        key("alt+shift+o")
+        key("ctrl+alt+c")
+        key("ctrl+alt+u")
+        assert request(peer, "read", pane=uid)["frame"]["history"] == 0
+        key("ctrl+alt+p")
+        assert peer.recv(1) == b""
+    peer, _ = share()
+    peer.close()
+    assert not select.select([listener], [], [], 2.5)[0], "unexpected reconnection after broker close"
     key("ctrl+shift+w")
     assert proc.wait(timeout=5) == 0
 
@@ -142,21 +216,27 @@ def run(binary):
         settings.parent.mkdir(parents=True)
         settings.write_text("show_welcome_on_startup = false\nwallpaper_animation = false\n"
                             "eva_companion_enabled = false\n[keybindings]\n"
+                            'collapse_all_blocks = "Ctrl+Alt+Z"\n'
+                            'expand_all_blocks = "Ctrl+Alt+X"\n'
+                            'clear_blocks = "Ctrl+Alt+C"\n'
+                            'undo_clear_blocks = "Ctrl+Alt+U"\n'
                             'phone_share = "Ctrl+Alt+P"\n')
-        (home / ".bashrc").write_text(f"PS1='test $ '\nprintf '%s\\n' {PROMPT}\n")
+        (home / ".bashrc").write_text("PS1='test $ '\nprintf 'test-row-%03d\\n' {1..100}\n" +
+                                      f"printf '%s\\n' {PROMPT}\n")
         env = dict(os.environ, HOME=str(home), XDG_RUNTIME_DIR=str(home), JTERM_REMOTE="on",
                    XDG_CONFIG_HOME=str(home / "config"), XDG_STATE_HOME=str(home / "state"),
                    XDG_DATA_HOME=str(home / "data"), XDG_CACHE_HOME=str(home / "cache"),
                    GTK_A11Y="none", G_DEBUG="fatal-criticals", GDK_BACKEND="x11",
                    GSK_RENDERER="cairo")
-        proc = subprocess.Popen([binary, "--no-restore", "--mode", "shell"], env=env, cwd=home)
-        try:
-            consent(proc, listener)
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                proc.wait(timeout=5)
-    print("Phone consent, read-only access, fresh pane IDs, bound input and stop passed")
+        for mode, check in (("shell", consent), ("block", card_history)):
+            proc = subprocess.Popen([binary, "--no-restore", "--mode", mode], env=env, cwd=home)
+            try:
+                check(proc, listener)
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+    print("Phone consent, bounded scrollback, new cards, read-only access, bound input and stop passed")
 
 
 if __name__ == "__main__":

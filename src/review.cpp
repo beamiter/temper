@@ -2,12 +2,14 @@
 #include "ui.hpp"
 #include <algorithm>
 #include <fcntl.h>
+#include <iterator>
 #include <json-glib/json-glib.h>
 #include <memory>
 #include <stdexcept>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace temper {
 using namespace std;
@@ -222,6 +224,42 @@ Selection resolve_selection(const vector<Block> *blocks, const ReviewIds &ids) {
 }
 
 namespace {
+bool complete_identity(const Block &b) {
+    // The shell hook repairs malformed input with U+FFFD. Its original bytes
+    // cannot be compared reliably. Output truncation is independent of this.
+    auto intact = [](const string &s) {
+        return !s.empty() && s.find("\uFFFD") == string::npos && g_utf8_validate(s.data(), s.size(), nullptr);
+    };
+    if (!intact(b.command) || !intact(b.cwd) || b.command == "[command too long to report]" ||
+        b.command == "(command capture unavailable)")
+        return false;
+    for (auto *p = b.command.c_str(); *p; p = g_utf8_next_char(p))
+        if (!g_unichar_isspace(g_utf8_get_char(p)))
+            return true;
+    return false;
+}
+} // namespace
+
+Selection resolve_comparison(const vector<Block> *blocks, const ReviewIds &ids, optional<uint64_t> baseline) {
+    if (ids.size() == 2)
+        return resolve_selection(blocks, ids);
+    if (!blocks || ids.size() != 1)
+        return {};
+    if (baseline)
+        return resolve_selection(blocks, {*baseline, ids.front()});
+    // Numeric IDs can be out of order. Locate the selected run by ID, then
+    // search the full pane, including records outside the displayed results.
+    auto current = ranges::find(*blocks, ids.front(), &Block::id);
+    if (current == blocks->end() || !complete_identity(*current))
+        return {};
+    for (auto earlier = make_reverse_iterator(current); earlier != blocks->rend(); ++earlier) {
+        if (earlier->command == current->command && earlier->cwd == current->cwd)
+            return resolve_selection(blocks, {earlier->id, current->id});
+    }
+    return {};
+}
+
+namespace {
 using namespace ui;
 using Lookup = unordered_map<uint64_t, const Block *>;
 
@@ -256,7 +294,10 @@ struct Review {
     ReviewContext context;
     vector<Entry> records;
     GtkWidget *preview, *notice, *compare, *markdown, *json, *recall, *copy_cmd, *copy_output;
-    bool batch = false;
+    GtkWidget *baseline_button{}, *baseline_label{};
+    optional<uint64_t> baseline, paired_baseline;
+    ReviewIds pair, paired_checks;
+    bool batch = false, comparing = false, baseline_held = false;
 
     ReviewIds selected() const {
         ReviewIds ids;
@@ -280,6 +321,7 @@ struct Review {
     }
 
     void show(const string &text) {
+        comparing = false;
         gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(preview)), text.c_str(), -1);
     }
 
@@ -293,6 +335,61 @@ struct Review {
         if (items.empty())
             refresh();
         return items;
+    }
+
+    void toggle_baseline() {
+        if (baseline) {
+            baseline.reset();
+            refresh();
+            return;
+        }
+        auto items = current();
+        if (items.size() != 1)
+            return;
+        // Move the checkmark to a separate, dialog-local baseline. The next
+        // selection can now change freely without editing an invisible row.
+        auto &b = *items.front();
+        baseline = b.id;
+        auto text = "Baseline  #" + to_string(b.id) + "  ·  " + b.command + "  ·  " + b.cwd;
+        gtk_label_set_text(GTK_LABEL(baseline_label), text.c_str());
+        select(false);
+    }
+
+    void update_comparison(const vector<Block> *blocks, const ReviewIds &ids, const Selection &items) {
+        const bool single = ids.size() == 1;
+        gtk_button_set_label(GTK_BUTTON(baseline_button), baseline ? "Clear baseline" : "Set baseline");
+        gtk_widget_set_sensitive(baseline_button, baseline.has_value() || items.size() == 1);
+        visible(baseline_label, baseline.has_value());
+        gtk_button_set_label(GTK_BUTTON(compare), !single    ? "Compare 2 outputs"
+                                                  : baseline ? "Compare with baseline"
+                                                             : "Compare previous run");
+        // A redraw (including Escape from the diff) must not silently change
+        // which run is paired. Only a new selection or baseline can do that.
+        if (ids != paired_checks || baseline != paired_baseline) {
+            paired_checks = ids;
+            paired_baseline = baseline;
+            pair.clear();
+            for (auto *record : resolve_comparison(blocks, ids, baseline))
+                pair.push_back(record->id);
+        } else if (items.empty())
+            pair.clear();
+        gtk_widget_set_sensitive(compare, pair.size() == 2);
+        string hint;
+        if (!pair.empty()) {
+            hint = single && !baseline ? "Compare with the last run of this exact command in the same folder"
+                                       : "Compare the two commands in execution order";
+            if (!context.compare_key_bound)
+                hint += " (Alt+R)";
+        } else if (items.size() != 1)
+            hint = "Select one or two retained commands.";
+        else if (baseline)
+            hint = *baseline == items.front()->id ? "Choose a different command from the baseline."
+                                                  : "Baseline unavailable. Clear it to choose another.";
+        else if (!complete_identity(*items.front()))
+            hint = "A complete command and working directory are required for an automatic match.";
+        else
+            hint = "No earlier retained run has the same command and working directory.";
+        gtk_widget_set_tooltip_text(compare, hint.c_str());
     }
 
     void copy_selection(bool output) {
@@ -334,7 +431,7 @@ struct Review {
             context.remember(ids);
         auto items = resolve_selection(blocks, ids);
         status(to_string(ids.size()) + " selected  ·  Export up to 64 records (8 MiB)");
-        gtk_widget_set_sensitive(compare, items.size() == 2);
+        update_comparison(blocks, ids, items);
         for (auto *w : {markdown, json, copy_cmd})
             gtk_widget_set_sensitive(w, !items.empty());
         gtk_widget_set_sensitive(copy_output, !items.empty() && ranges::all_of(items, [](const Block *b) {
@@ -360,7 +457,9 @@ struct Review {
         }
         if (items.empty())
             text = records.empty() ? "No completed commands in this pane."
-                                   : "Choose a command to see its output, or two to compare them.";
+                   : baseline
+                       ? "Choose another command to compare with the baseline."
+                       : "Choose one command to compare with its previous run, or select two commands.";
         show(text);
     }
 
@@ -381,9 +480,40 @@ struct Review {
         }
     }
     void compare_selection() {
-        auto items = current();
-        if (items.size() == 2)
-            show(compare_outputs(*items[0], *items[1]));
+        if (pair.size() != 2)
+            return status(gtk_widget_get_tooltip_text(compare));
+        // Retention can evict the nearest previous run while Review is open.
+        // Never replace that run with an older match on button activation.
+        auto items = resolve_comparison(context.source(), selected(), baseline);
+        if (items.size() != 2 || items[0]->id != pair[0] || items[1]->id != pair[1]) {
+            pair.clear();
+            gtk_widget_set_sensitive(compare, false);
+            gtk_widget_set_tooltip_text(compare, "Comparison unavailable. Select the commands again.");
+            status("A command in this comparison changed or is no longer retained.");
+            return show("Select the commands again. No replacement was chosen.");
+        }
+        show(compare_outputs(*items[0], *items[1]));
+        comparing = true;
+    }
+    bool key(guint key, GdkModifierType state) {
+        auto mods = state & gtk_accelerator_get_default_mod_mask();
+        if (key == GDK_KEY_Escape && !mods && comparing) {
+            refresh();
+            return true;
+        }
+        if (mods != GDK_ALT_MASK)
+            return false;
+        auto letter = gdk_keyval_to_lower(key);
+        if (letter == GDK_KEY_r && !context.compare_key_bound) {
+            compare_selection();
+            return true;
+        }
+        if (letter == GDK_KEY_b && !context.baseline_key_bound) {
+            if (!exchange(baseline_held, true) && gtk_widget_is_sensitive(baseline_button))
+                toggle_baseline();
+            return true;
+        }
+        return false;
     }
     void save_selection(bool as_json) {
         auto items = current();
@@ -435,8 +565,15 @@ GtkWindow *review(GtkWindow *parent, ReviewContext context, ReviewIds checked, i
     gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(query),
                                           "Filter by command, output, directory or ID");
     connect(query, "search-changed", [r, query] { r->filter(gtk_editable_get_text(GTK_EDITABLE(query))); });
+    r->baseline_button = add(bar, button(
+                                      "Set baseline", [r] { r->toggle_baseline(); },
+                                      r->context.baseline_key_bound
+                                          ? "Set or clear the comparison baseline across filters"
+                                          : "Set or clear the comparison baseline across filters (Alt+B)"));
     add(bar, button("Select all", [r] { r->select(true); }, "Select all visible commands"));
-    add(bar, button("Clear", [r] { r->select(false); }));
+    add(bar, button("Clear", [r] { r->select(false); }, "Clear checked records only"));
+    r->baseline_label = add(root, label("", "title"));
+    gtk_label_set_single_line_mode(GTK_LABEL(r->baseline_label), true);
     auto *split = add(root, expand(gtk_paned_new(GTK_ORIENTATION_HORIZONTAL), true));
     auto *list = column(7);
     gtk_paned_set_start_child(GTK_PANED(split), scroll(list));
@@ -493,10 +630,25 @@ GtkWindow *review(GtkWindow *parent, ReviewContext context, ReviewIds checked, i
     add(controls, expand(label("")));
     r->markdown = add(controls, button("Export Markdown", [r] { r->save_selection(false); }));
     r->json = add(controls, button("Export JSON", [r] { r->save_selection(true); }));
+    auto *keys = gtk_event_controller_key_new();
+    gtk_event_controller_set_name(keys, "temper-review-shortcuts");
+    gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
+    g_signal_connect(keys, "key-pressed",
+                     G_CALLBACK(+[](GtkEventControllerKey *, guint key, guint, GdkModifierType mods,
+                                    Review *state) -> gboolean { return state->key(key, mods); }),
+                     r.get());
+    g_signal_connect(
+        keys, "key-released",
+        G_CALLBACK(+[](GtkEventControllerKey *, guint key, guint, GdkModifierType, Review *state) {
+            if (gdk_keyval_to_lower(key) == GDK_KEY_b)
+                state->baseline_held = false;
+        }),
+        r.get());
+    gtk_widget_add_controller(GTK_WIDGET(window), keys);
     r->refresh();
     if (oversized)
         r->status("Selection exceeds 64 commands. Filter the list and choose up to 64.");
-    else if (action == review_compare && checked.size() == 2)
+    else if (action == review_compare && (checked.size() == 1 || checked.size() == 2))
         r->compare_selection();
     gtk_window_present(window);
     return window;
