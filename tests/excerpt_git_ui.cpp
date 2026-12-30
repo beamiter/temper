@@ -103,6 +103,8 @@ int main() {
     assert(!git_repository_init_ext(&repo, root.c_str(), &options));
     fs::create_directory(file.parent_path());
     string rest = "retained line\n3\n4\n5\n6\n7\n8\n9\n10\n";
+    for (int i = 11; i <= 80; ++i)
+        rest += to_string(i) + "\n";
     ofstream(file) << "committed line\n" << rest;
     auto first = save_commit(repo, "Ada");
     ofstream(file) << "disk version\n" << rest;
@@ -122,9 +124,22 @@ int main() {
     assert(text(w, false).find(first) == string::npos &&
            text(w, false).find("committed line") != string::npos);
 
+    auto *view = GTK_TEXT_VIEW(find(w, {}));
+    auto *vertical = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(view));
+    wait_for([&] {
+        return gtk_adjustment_get_page_size(vertical) > 0 &&
+               gtk_adjustment_get_upper(vertical) > 2 * gtk_adjustment_get_page_size(vertical);
+    });
+    gtk_adjustment_set_value(vertical, gtk_adjustment_get_upper(vertical));
+    assert(gtk_adjustment_get_value(vertical) > 0);
     auto second = save_commit(repo, "Grace", first);
     click(w, "Refresh");
     wait_for([&] { return text(w).find("Grace") != string::npos; });
+    wait_for([&] {
+        GdkRectangle visible{};
+        gtk_text_view_get_visible_rect(view, &visible);
+        return visible.y <= 0 && gtk_adjustment_get_value(vertical) == gtk_adjustment_get_lower(vertical);
+    });
     assert(find(w, "HEAD  " + second) && text(w).find("Ada") != string::npos);
     click(w, "Diff vs HEAD");
     wait_for([&] { return find(w, "The file matches HEAD."); });

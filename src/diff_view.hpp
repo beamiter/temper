@@ -24,6 +24,19 @@ inline GtkTextView *diff_view(GtkWidget *box) {
     return view;
 }
 
+// Replacing the buffer can race GTK's deferred scroll-to-mark animation
+// while the first layout is pending. Start at the origin without scheduling
+// a scroll against the previous allocation.
+inline void reset_diff_position(GtkTextView *view) {
+    auto *buffer = gtk_text_view_get_buffer(view);
+    GtkTextIter first;
+    gtk_text_buffer_get_start_iter(buffer, &first);
+    gtk_text_buffer_place_cursor(buffer, &first);
+    auto *scroll = GTK_SCROLLABLE(view);
+    for (auto *axis : {gtk_scrollable_get_hadjustment(scroll), gtk_scrollable_get_vadjustment(scroll)})
+        gtk_adjustment_set_value(axis, gtk_adjustment_get_lower(axis));
+}
+
 inline void display_blame(GtkTextBuffer *buffer, const std::string &text) {
     // Retain the full ids in the buffer but leave room for the source.
     // Only the numeric line and the fixed-width id form the prefix.

@@ -55,10 +55,7 @@ struct Browser : enable_shared_from_this<Browser> {
                            to_string(result.added) + "    −" + to_string(result.removed);
             caption(summary, result.text.empty() ? "" : stats);
         }
-        GtkTextIter start;
-        gtk_text_buffer_get_start_iter(buffer, &start);
-        gtk_text_buffer_place_cursor(buffer, &start);
-        gtk_text_view_scroll_to_mark(view, gtk_text_buffer_get_insert(buffer), 0, true, 0, 0);
+        reset_diff_position(view);
         if (result.notice.empty()) {
             if (result.text.empty())
                 result.notice = blaming ? "No lines in this file." : "No changes for this selection.";

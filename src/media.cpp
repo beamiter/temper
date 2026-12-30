@@ -21,6 +21,7 @@ struct Bridge {
     VteTerminal *vte;
     VtePty *process;
     int slave;
+    pid_t shell_group = -1;
     guint read_child{}, read_user{}, write_child{}, resize{};
     std::string pending;
     std::vector<MediaEvent> events;
@@ -72,13 +73,24 @@ struct Bridge {
         if (!text.empty())
             vte_terminal_feed(vte, text.data(), text.size());
     }
+    pid_t graphics_client() const {
+        // Bash readline also uses noncanonical, no-echo mode. Never send
+        // responses to the shell after the querying process has exited.
+        pid_t group = tcgetpgrp(master());
+        termios mode{};
+        if (shell_group <= 0 || group <= 0 || group == shell_group || tcgetattr(master(), &mode) ||
+            (mode.c_lflag & (ICANON | ECHO)))
+            return -1;
+        return group;
+    }
     void probe(const MediaEvent &event) {
         // Answer only explicit single-APC direct probes from a raw-mode
         // client. Never copy data, arbitrary strings or escape sequences
         // from a child into its input, or queue a reply for the next reader.
-        termios mode{};
-        if (!event.id || event.quiet >= 2 || !pending.empty() || tcgetattr(master(), &mode) ||
-            (mode.c_lflag & (ICANON | ECHO)))
+        if (!event.id || event.quiet >= 2 || !pending.empty())
+            return;
+        auto client = graphics_client();
+        if (client <= 0)
             return;
         bool ok = InlineCanvas::probe(event);
         if (ok && event.quiet)
@@ -86,6 +98,9 @@ struct Bridge {
         auto reply = "\033_Gi=" + std::to_string(event.id) + (ok ? ";OK\033\\" : ";EINVAL\033\\");
         // The master is nonblocking. A congested PTY drops probe replies
         // rather than mixing them with the user's input backlog.
+        // Decoding can take long enough for the foreground owner to change.
+        if (graphics_client() != client)
+            return;
         auto written = write(master(), reply.data(), reply.size());
         (void)written;
     }
@@ -181,7 +196,8 @@ struct Bridge {
             },
             this);
     }
-    void start() {
+    void start(GPid shell) {
+        shell_group = getpgid(shell);
         synchronize();
         input();
         read_child = g_unix_fd_add(
@@ -247,9 +263,9 @@ VtePty *media_pty(VteTerminal *term) {
     auto *b = bridge(term);
     return b ? b->process : nullptr;
 }
-void start_media(VteTerminal *term) {
+void start_media(VteTerminal *term, GPid shell) {
     if (auto *b = bridge(term))
-        b->start();
+        b->start(shell);
 }
 bool phone_screen_safe(VteTerminal *term) {
     auto *b = bridge(term);

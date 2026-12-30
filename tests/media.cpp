@@ -4,10 +4,14 @@
 #include "terminal.hpp"
 #include <cassert>
 #include <chrono>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sys/ioctl.h>
+#include <termios.h>
 #include <thread>
+#include <unistd.h>
 
 using namespace temper;
 using namespace std;
@@ -226,8 +230,21 @@ print("query complete")
     send("/usr/bin/python3 -I probe.py");
     assert(blocks.back().status == 0 && blocks.back().output == "query complete\n" &&
            media_images(t->vte) == count);
+    // Simulate a late frame while readline owns the foreground again.
+    // Readline also disables ICANON and ECHO, but it is not a graphics client.
+    auto master = vte_pty_get_fd(media_pty(t->vte));
+    assert(wait_for([&] {
+        termios prompt{};
+        return !tcgetattr(master, &prompt) && !(prompt.c_lflag & (ICANON | ECHO));
+    }));
+    int peer = ioctl(master, TIOCGPTPEER, O_NOCTTY | O_CLOEXEC | O_WRONLY);
+    assert(peer >= 0);
+    const string late = "\033_Ga=q,i=73,f=24,s=1,v=1;/wAA\033\\late frame processed\r\n";
+    assert(write(peer, late.data(), late.size()) == ssize_t(late.size()));
+    close(peer);
+    assert(wait_for([&] { return t->text().find("late frame processed") != string::npos; }));
     send("false");
-    assert(blocks.back().status == 1);
+    assert(blocks.back().command == "false" && blocks.back().status == 1);
     vte_terminal_feed_child(t->vte, "exit\r", -1);
     assert(wait_for([&] { return !t->alive(); }));
     gtk_window_destroy(w);

@@ -182,7 +182,7 @@ void Terminal::spawn(string cwd, vector<string> argv, bool integrate, int direct
                     return;
                 }
                 t->pid_ = pid;
-                start_media(t->vte);
+                start_media(t->vte, pid);
                 vte_terminal_watch_child(t->vte, pid);
             },
             new Weak(weak_from_this()));

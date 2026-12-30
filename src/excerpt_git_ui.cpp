@@ -44,10 +44,7 @@ struct Review : enable_shared_from_this<Review> {
             caption(summary, stats);
             display_diff(buffer, detail.text);
         }
-        GtkTextIter first;
-        gtk_text_buffer_get_start_iter(buffer, &first);
-        gtk_text_buffer_place_cursor(buffer, &first);
-        gtk_text_view_scroll_to_mark(view, gtk_text_buffer_get_insert(buffer), 0, true, 0, 0);
+        reset_diff_position(view);
         string message = detail.notice;
         if (message.empty())
             message = blaming ? "First-parent history at HEAD. Uncommitted edits are excluded."
@@ -137,6 +134,7 @@ void review_git(GtkWindow *parent, const string &absolute, bool blame) {
                      state.get());
     gtk_widget_add_controller(panel, keys);
     state->refresh(blame);
+    gtk_window_set_focus(window, blame ? state->lines : state->diff);
     gtk_window_present(window);
 }
 } // namespace temper::excerpt
