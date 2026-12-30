@@ -262,9 +262,22 @@ void Window::build() {
     auto *keys = gtk_event_controller_key_new();
     gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
     g_signal_connect(keys, "key-pressed",
-                     G_CALLBACK(+[](GtkEventControllerKey *, guint k, guint, GdkModifierType state,
-                                    Window *self) -> gboolean { return self->key(k, state); }),
+                     G_CALLBACK(+[](GtkEventControllerKey *keys, guint k, guint code, GdkModifierType state,
+                                    Window *self) -> gboolean {
+                         auto time = gtk_event_controller_get_current_event_time(GTK_EVENT_CONTROLLER(keys));
+                         return self->card_enter.repeat(k, code, time) || self->key(k, code, state);
+                     }),
                      this);
+    g_signal_connect(
+        keys, "key-released",
+        G_CALLBACK(+[](GtkEventControllerKey *keys, guint k, guint code, GdkModifierType, Window *self) {
+            // Controller resets on focus changes can synthesize a release.
+            auto *event = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(keys));
+            if (event && gdk_event_get_event_type(event) == GDK_KEY_RELEASE &&
+                gdk_key_event_get_keycode(event) == code)
+                self->card_enter.release(k, code, gdk_event_get_time(event));
+        }),
+        this);
     gtk_widget_add_controller(GTK_WIDGET(win), keys);
     g_signal_connect(win, "close-request", G_CALLBACK(+[](GtkWindow *, Window *self) -> gboolean {
                          if (self->closing)

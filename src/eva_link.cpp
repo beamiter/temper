@@ -9,6 +9,7 @@
 #include <cstring>
 #include <json-glib/json-glib.h>
 #include <optional>
+#include <span>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -21,20 +22,37 @@ using namespace std;
 constexpr size_t max_frame = 65536;
 constexpr size_t max_pending = 4 * max_frame;
 constexpr char surface[] = "eva-overlay";
-constexpr const char *features[] = {
-    "withdrawal_resume_v1",  "dialogue_history_v1",     "voice_text_v1",           "cognition_notice_v1",
-    "cognition_proposal_v1", "cognition_delegation_v1", "conversation_context_v1", "conversation_transfer_v1",
-    "provider_controls_v1",  "conversation_sources_v1"};
-bool exact_features(JsonObject *o) {
+constexpr const char *features[] = {"withdrawal_resume_v1",
+                                    "dialogue_history_v1",
+                                    "voice_text_v1",
+                                    "cognition_notice_v1",
+                                    "cognition_proposal_v1",
+                                    "cognition_delegation_v1",
+                                    "conversation_context_v1",
+                                    "conversation_transfer_v1",
+                                    "provider_controls_v1",
+                                    "conversation_sources_v1",
+                                    "memory_management_metadata_v1",
+                                    "memory_confidence_v1",
+                                    "workspace_context_v1",
+                                    "memory_typed_v1",
+                                    "plan_recovery_v1",
+                                    "transferred_dialogue_history_v1"};
+auto negotiated(bool extended) {
+    // Only retry the original v1 feature set after an explicit schema rejection.
+    return span(features).first(extended ? size(features) : 10);
+}
+bool exact_features(JsonObject *o, bool extended) {
+    auto expected = negotiated(extended);
     auto *node = json_object_get_member(o, "features");
     if (!node || !JSON_NODE_HOLDS_ARRAY(node))
         return false;
     auto *arr = json_node_get_array(node);
-    if (json_array_get_length(arr) != size(features))
+    if (json_array_get_length(arr) != expected.size())
         return false;
-    for (size_t i = 0; i < size(features); ++i) {
+    for (size_t i = 0; i < expected.size(); ++i) {
         auto *v = json_array_get_element(arr, i);
-        if (json_node_get_value_type(v) != G_TYPE_STRING || strcmp(json_node_get_string(v), features[i]))
+        if (json_node_get_value_type(v) != G_TYPE_STRING || strcmp(json_node_get_string(v), expected[i]))
             return false;
     }
     return true;
@@ -189,7 +207,7 @@ struct EvaLink::State {
     // A lost socket is not proof that the old window has cleared. Retain
     // the exact old token across reconnects, including a new daemon boot.
     optional<Token> current, retirement, prepared, pending_revoke, previous;
-    bool modern = false, activating = false, withdrawal_sent = false;
+    bool extended = true, modern = false, activating = false, withdrawal_sent = false;
     string nonce;
     uint64_t admission = 0;
     std::function<void(JsonObject *)> receiver;
@@ -286,7 +304,7 @@ struct EvaLink::State {
         auto *hello = request(modern ? "hello_with_features" : "hello");
         if (modern) {
             auto *arr = json_array_new();
-            for (auto *feature : features)
+            for (auto *feature : negotiated(extended))
                 json_array_add_string_element(arr, feature);
             json_object_set_array_member(hello, "features", arr);
         }
@@ -369,8 +387,12 @@ struct EvaLink::State {
         if (type == "rejected") {
             // An older daemon can explicitly reject the extension. Never
             // downgrade after accepting an identity or because of a timeout.
-            if (modern && !accepted && boot.empty() && field(obj, "reason") == "invalid_schema")
-                modern = false;
+            if (modern && !accepted && boot.empty() && field(obj, "reason") == "invalid_schema") {
+                if (extended)
+                    extended = false;
+                else
+                    modern = false;
+            }
             disconnect("Shared Eva declined this host");
             return true;
         }
@@ -378,7 +400,7 @@ struct EvaLink::State {
             if (modern) {
                 nonce = field(obj, "connection_nonce");
                 if (type != "host_accepted" || json_object_get_size(obj) != 6 || !identifier(nonce) ||
-                    !exact_features(obj))
+                    !exact_features(obj, extended))
                     return false;
             } else if (type != "accepted" || json_object_get_size(obj) != 4)
                 return false;
@@ -621,6 +643,9 @@ void EvaLink::enable_workspace(std::function<void(JsonObject *)> receiver) {
 bool EvaLink::workspace_ready() const {
     return state->modern && state->admitted() && !state->closing;
 }
+bool EvaLink::extended_workspace() const {
+    return workspace_ready() && state->extended;
+}
 uint64_t EvaLink::connection_serial() const {
     return workspace_ready() ? state->generation : 0;
 }
@@ -631,13 +656,17 @@ bool EvaLink::send_workspace(JsonObject *body) {
     if (!body || !workspace_ready())
         return false;
     auto type = field(body, "type");
+    if ((type.starts_with("workspace_context_") || type == "dialogue_start_workspace" ||
+         type.starts_with("plan_recovery_")) &&
+        !state->extended)
+        return false;
     if (type == "context_observed")
         state->metadata(json_object_ref(body));
-    else if (type.starts_with("conversation_") || type.starts_with("dialogue_") ||
-             type.starts_with("memory_") || type.starts_with("plan_") || type.starts_with("provider_") ||
-             type.starts_with("cognition_") || type == "goal_list" || type == "goal_cancel" ||
-             type == "task_observation" || type == "watch_task" || type == "agent_handoff_receipt" ||
-             type == "agent_task_status")
+    else if (type.starts_with("workspace_context_") || type.starts_with("conversation_") ||
+             type.starts_with("dialogue_") || type.starts_with("memory_") || type.starts_with("plan_") ||
+             type.starts_with("provider_") || type.starts_with("cognition_") || type == "goal_list" ||
+             type == "goal_cancel" || type == "task_observation" || type == "watch_task" ||
+             type == "agent_handoff_receipt" || type == "agent_task_status")
         state->queue(json_object_ref(body));
     else
         return false;

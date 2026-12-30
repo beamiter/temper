@@ -1,5 +1,8 @@
 #include "eva_conversation.hpp"
+#include "eva_dialogue.hpp"
+#include "ui.hpp"
 #include <algorithm>
+#include <cstring>
 #include <map>
 #include <set>
 #include <utility>
@@ -28,6 +31,55 @@ bool valid_id(const string &s) {
     return !s.empty() && s.size() <= 128 && ranges::all_of(s, [](unsigned char c) {
         return g_ascii_isalnum(c) || c == '_' || c == '-' || c == '.' || c == ':';
     });
+}
+bool valid_cursor(const string &s) {
+    return s.size() == 64 &&
+           ranges::all_of(s, [](unsigned char c) { return g_ascii_isdigit(c) || (c >= 'a' && c <= 'f'); });
+}
+bool flag_is(JsonObject *o, const char *key, bool expected) {
+    auto *v = json_object_get_member(o, key);
+    return v && json_node_get_value_type(v) == G_TYPE_BOOLEAN && bool(json_node_get_boolean(v)) == expected;
+}
+
+// A consumed move belongs to this exact connection and immutable context.
+// Reopening the window still requires a fresh control reply with the same
+// conversation ID. No code, transcript, cursor or request survives closing.
+auto &imports() {
+    static map<weak_ptr<EvaChannel>, string, owner_less<>> grants;
+    erase_if(grants, [](const auto &item) {
+        auto c = item.first.lock();
+        return !c || !c->active();
+    });
+    return grants;
+}
+
+optional<string> moved_entry(JsonObject *entry, const EvaContext &context) {
+    auto *node = json_object_get_member(entry, "source");
+    if (!node || !JSON_NODE_HOLDS_OBJECT(node))
+        return {};
+    auto *source = json_node_get_object(node);
+    auto host = field(source, "host_id"), pane = field(source, "pane_id");
+    if (!valid_id(host) || !valid_id(pane) || json_object_get_size(source) != 5 ||
+        context.project_id.empty() || field(source, "project_id") != context.project_id ||
+        (context.task_id.empty() ? !null_field(source, "task_id")
+                                 : field(source, "task_id") != context.task_id))
+        return {};
+    bool local = host == context.host_id && pane == context.pane_id;
+    // TransferredDialogueHistoryV1 extends only Context. Foreign origins
+    // must be complete live text pairs, never offline, voice or redacted rows.
+    if (!local &&
+        (field(entry, "route") != "text" || field(entry, "text") != "shown" ||
+         field(entry, "input").empty() || field(entry, "reply").empty() ||
+         !flag_is(entry, "generated", true) || !flag_is(entry, "finished", true) ||
+         !flag_is(entry, "interrupted", false) || !flag_is(entry, "recovered_after_restart", false)))
+        return {};
+    auto origin = context;
+    origin.host_id = host;
+    origin.pane_id = pane;
+    auto text = eva_dialogue_detail::history_entry_text(entry, origin, "context");
+    if (!text)
+        return {};
+    return (local ? "This pane" : "Moved from " + host + " · pane " + pane) + "\n" + *text;
 }
 bool control(Op op) {
     return op == Op::Pause || op == Op::Resume || op == Op::Clear || op == Op::ImportStatus;
@@ -80,6 +132,9 @@ void drain(Op &op, JsonObject *message) {
 } // namespace
 
 void eva_conversation_observe(const shared_ptr<EvaChannel> &channel, JsonObject *message) {
+    if (message && field(message, "type") == "conversation_transfer" && field(message, "status") == "moved" &&
+        channel && channel->context().matches(message))
+        imports().erase(channel);
     auto &requests = draining();
     auto it = requests.find(channel);
     if (it == requests.end() || !message ||
@@ -91,7 +146,176 @@ void eva_conversation_observe(const shared_ptr<EvaChannel> &channel, JsonObject 
 }
 
 namespace eva_dialogue_detail {
-Conversation::Conversation(shared_ptr<EvaChannel> c) : channel(std::move(c)) {
+struct Conversation::History {
+    Conversation &session;
+    string text, status, next;
+    set<string> cursors, boundaries;
+    uint64_t pending = 0;
+    bool confirmed = false;
+    GWeakRef page{};
+    GtkWidget *load{}, *older{}, *hide{}, *hint{}, *view{};
+
+    explicit History(Conversation &session) : session(session) { g_weak_ref_init(&page, nullptr); }
+    ~History() { g_weak_ref_clear(&page); }
+
+    void paint(bool replace = false) {
+        g_autoptr(GtkWidget) root = static_cast<GtkWidget *>(g_weak_ref_get(&page));
+        if (!root)
+            return;
+        if (replace) {
+            auto *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
+            gtk_text_buffer_set_text(buffer, session.history_text().c_str(), -1);
+        }
+        gtk_label_set_text(GTK_LABEL(hint), status.c_str());
+        gtk_widget_set_sensitive(load, !pending && session.ready());
+        gtk_widget_set_sensitive(older, session.ready() && session.history_older());
+        gtk_widget_set_sensitive(hide, pending || !text.empty());
+        ui::visible(root, session.history_available());
+    }
+    void clear(string reason = {}) {
+        text.clear();
+        next.clear();
+        cursors.clear();
+        boundaries.clear();
+        pending = 0;
+        status = std::move(reason);
+        paint(true);
+    }
+    bool parse(JsonObject *o) {
+        auto *items = array_field(o, "entries");
+        if (!items || json_array_get_length(items) > 8)
+            return false;
+        auto cursor = field(o, "next_before");
+        if (!null_field(o, "next_before") &&
+            (!valid_cursor(cursor) || !json_array_get_length(items) || !boundaries.insert(cursor).second))
+            return false;
+        size_t bytes = 0;
+        for (guint i = 0; i < json_array_get_length(items); ++i) {
+            auto *node = json_array_get_element(items, i);
+            if (!JSON_NODE_HOLDS_OBJECT(node))
+                return false;
+            g_autofree char *encoded = json_to_string(node, false);
+            bytes += strlen(encoded);
+            if (bytes > 48 * 1024)
+                return false;
+            auto *entry = json_node_get_object(node);
+            auto key = field(entry, "cursor");
+            if (!valid_cursor(key) || !cursors.insert(key).second)
+                return false;
+            auto turn = moved_entry(entry, session.channel->context());
+            if (!turn)
+                return false;
+            if (cursors.size() <= 32) {
+                if (!text.empty())
+                    text += "\n\n";
+                text += *turn;
+            }
+        }
+        next = cursor;
+        status = cursors.empty()        ? "No working history is available."
+                 : cursors.size() >= 32 ? "Showing the newest 32 turns."
+                                        : "Newest first";
+        return true;
+    }
+    bool observe(JsonObject *o) {
+        auto *value = json_object_get_member(o, "request_id");
+        if (!session.history_loading() || !value || json_node_get_value_type(value) != G_TYPE_INT64 ||
+            json_node_get_int(value) != static_cast<gint64>(pending) || field(o, "scope") != "context")
+            return false;
+        pending = 0;
+        auto result = field(o, "status");
+        if (result != "ok" || !parse(o))
+            clear(result == "history_cursor_stale"        ? "History changed. Load the newest page again."
+                  : result == "desktop_locked_or_unknown" ? "Unlock the desktop to view history."
+                  : result == "ok"                        ? "History page rejected."
+                                                          : "Working history unavailable.");
+        else
+            paint(true);
+        return true;
+    }
+};
+
+GtkWidget *Conversation::history_widget() {
+    using namespace ui;
+    auto *page = pad(column(10), 16);
+    g_weak_ref_set(&history->page, page);
+    add(page, label("Moved history", "title"));
+    auto *about = add(page, label("Read-only history for this pane and its moved conversation. "
+                                  "Loading it sends no text to the provider."));
+    gtk_label_set_ellipsize(GTK_LABEL(about), PANGO_ELLIPSIZE_NONE);
+    gtk_label_set_wrap(GTK_LABEL(about), true);
+    auto *tools = add(page, row());
+    auto weak = weak_ptr(history);
+    history->load = add(tools, button("Load moved history", [weak] {
+                            if (auto h = weak.lock())
+                                h->session.load_history();
+                        }));
+    history->older = add(tools, button("Older turns", [weak] {
+                             if (auto h = weak.lock())
+                                 h->session.load_history(true);
+                         }));
+    history->hide = add(tools, button("Hide history", [weak] {
+                            if (auto h = weak.lock())
+                                h->clear();
+                        }));
+    history->view = gtk_text_view_new();
+    auto *view = GTK_TEXT_VIEW(history->view);
+    gtk_text_view_set_editable(view, false);
+    gtk_text_view_set_cursor_visible(view, false);
+    gtk_text_view_set_wrap_mode(view, GTK_WRAP_WORD_CHAR);
+    gtk_text_buffer_set_enable_undo(gtk_text_view_get_buffer(view), false);
+    add(page, scroll(history->view));
+    history->hint = add(page, label("", "muted"));
+    history->paint(true);
+    return page;
+}
+
+bool Conversation::history_available() const {
+    return opened && !withdrawn && channel->active() && channel->extended() && history->confirmed;
+}
+bool Conversation::history_loading() const {
+    return history_available() && history->pending;
+}
+bool Conversation::history_older() const {
+    return history_available() && !history->pending && !history->next.empty() && history->cursors.size() < 32;
+}
+const string &Conversation::history_text() const {
+    static const string blank;
+    return history_available() ? history->text : blank;
+}
+const string &Conversation::history_status() const {
+    return history->status;
+}
+bool Conversation::load_history(bool older) {
+    if (!ready() || !history_available() || history->pending || (older && !history_older()))
+        return false;
+    // Ordinary Dialogue uses increasing IDs from 1. Retire these separately
+    // across every close/reopen, even when the context has not changed.
+    static int64_t sequence = int64_t{1} << 62;
+    if (sequence == G_MAXINT64)
+        return false;
+    if (!older)
+        history->clear();
+    auto *o = json_object_new();
+    json_object_set_string_member(o, "type", "dialogue_history");
+    json_object_set_string_member(o, "scope", "context");
+    json_object_set_object_member(o, "context", channel->context().encode());
+    json_object_set_int_member(o, "request_id", ++sequence);
+    if (older)
+        json_object_set_string_member(o, "before", history->next.c_str());
+    else
+        json_object_set_null_member(o, "before");
+    history->pending = sequence;
+    history->status = "Loading working history…";
+    history->paint();
+    if (channel->send(o))
+        return true;
+    history->clear("Could not request working history.");
+    return false;
+}
+
+Conversation::Conversation(shared_ptr<EvaChannel> c)
+    : channel(std::move(c)), history(make_shared<History>(*this)) {
 }
 bool Conversation::valid_code(const string &value) {
     return value.size() == 32 && ranges::all_of(value, [](unsigned char c) {
@@ -115,6 +339,8 @@ void Conversation::forget() {
     id.clear();
     code_.clear();
     paused_ = true;
+    history->confirmed = false;
+    history->clear();
 }
 void Conversation::open() {
     if (opened || !channel->active())
@@ -167,11 +393,21 @@ bool Conversation::send(Op op, const string &code) {
                                                          : "clear");
     pending = op;
     status_ = "Waiting for Eva…";
+    if (op == Op::Clear) {
+        imports().erase(channel);
+        history->confirmed = false;
+        history->clear();
+    } else if (op == Op::Import || op == Op::Export)
+        history->clear();
+    else
+        history->paint();
     if (channel->send(o))
         return true;
     pending = Op::None;
     if (control(op))
         forget();
+    else
+        history->paint();
     status_ = "Eva is unavailable. Reopen the dialog to retry.";
     return false;
 }
@@ -208,6 +444,7 @@ bool Conversation::tick() {
         return false;
     code_.clear();
     status_ = "The one-use code expired.";
+    history->paint();
     return true;
 }
 void Conversation::read_sources(JsonObject *message, const string &turn) {
@@ -251,6 +488,8 @@ void Conversation::receive_control(JsonObject *message) {
     if (pending == Op::ImportStatus) {
         pending = Op::None;
         forget();
+        if (channel->extended() && !channel->context().project_id.empty())
+            imports()[channel] = next_id;
         if (!next_paused) {
             id = std::move(next_id);
             paused_ = false;
@@ -273,6 +512,12 @@ void Conversation::receive_control(JsonObject *message) {
     forget_sources();
     id = std::move(next_id);
     paused_ = next_paused;
+    auto &grants = imports();
+    auto grant = grants.find(channel);
+    history->confirmed = grant != grants.end() && grant->second == id;
+    if (!history->confirmed && grant != grants.end())
+        grants.erase(grant);
+    history->paint();
 }
 void Conversation::receive_transfer(JsonObject *message) {
     auto state = field(message, "status");
@@ -286,6 +531,7 @@ void Conversation::receive_transfer(JsonObject *message) {
         if (!null_field(message, "code"))
             return;
         if (state == "imported") {
+            imports().erase(channel);
             forget();
             pending = Op::ImportStatus;
             status_ = "Waiting for the imported conversation…";
@@ -305,6 +551,7 @@ void Conversation::receive_transfer(JsonObject *message) {
     }
     pending = Op::None;
     tick();
+    history->paint();
 }
 bool Conversation::observe(JsonObject *message, const string &turn) {
     if (!opened || !channel->active() || !message)
@@ -328,6 +575,12 @@ bool Conversation::observe(JsonObject *message, const string &turn) {
     }
     if (withdrawn)
         return false;
+    if (type == "dialogue_history")
+        return history->observe(message);
+    if (type == "operation_error" && field(message, "operation") == "dialogue_history" && history_loading()) {
+        history->clear("Working history unavailable.");
+        return true;
+    }
     if (type == "conversation_context" && !turn.empty() && !paused_ && ready() &&
         field(message, "turn_id") == turn && source_turn != turn && field(message, "conversation_id") == id &&
         null_field(message, "selection_expires_in_ms")) {
@@ -337,8 +590,9 @@ bool Conversation::observe(JsonObject *message, const string &turn) {
         read_sources(message, turn);
         return true;
     }
-    if ((!code_.empty() || pending == Op::Revoke) && type == "conversation_transfer" &&
+    if ((!code_.empty() || pending == Op::Revoke || history->confirmed) && type == "conversation_transfer" &&
         field(message, "status") == "moved" && null_field(message, "code")) {
+        imports().erase(channel);
         forget();
         if (pending != Op::None)
             retired = exchange(pending, Op::None);
@@ -354,6 +608,7 @@ bool Conversation::observe(JsonObject *message, const string &turn) {
             forget();
         pending = Op::None;
         status_ = "Request unavailable. Check the session and reopen the dialog.";
+        history->paint();
     } else if (type == "conversation_context")
         receive_control(message);
     else

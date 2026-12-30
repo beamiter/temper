@@ -140,6 +140,8 @@ Pane *Window::make_pane(Tab *tab, string mode, string dir, Strings args) {
     drop_pane(p);
     if (!launch.safe)
         install_links(win, p->term, !p->external);
+    if (mode == "unified" && !launch.safe && !p->external)
+        setup_block_menu(p);
     p->term->started = [this, p] {
         if (!has(p))
             return;

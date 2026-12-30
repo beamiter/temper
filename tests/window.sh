@@ -94,8 +94,16 @@ key Down
 key shift+Up
 key Return
 key shift+Down
-key ctrl+Return
-key Return
+# Keep Return held past autorepeat, including after releasing Ctrl first.
+# Neither the refused chord nor recall may hand a repeated key to the PTY.
+xdotool keydown Control_L keydown Return keyup Control_L
+sleep 1.2
+xdotool keyup Return
+sleep .25
+xdotool keydown Return
+sleep 1.2
+xdotool keyup Return
+sleep .25
 [[ $(wc -l < card-log) -eq 1 ]]
 xdotool type --delay 18 -- ' && echo edited > card-edit'
 key Return

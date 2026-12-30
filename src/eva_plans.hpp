@@ -22,12 +22,15 @@ Graph decode(const std::string &json);
 // This component never constructs task approval or execution requests.
 class Session {
   public:
-    Session(EvaContext context, std::function<bool(JsonObject *)> send);
+    Session(EvaContext context, std::function<bool(JsonObject *)> send, bool recovery_supported = false);
     void refresh();
     void create(const Graph &graph);
     void review(const std::string &plan);
     void offer(const std::string &address);
     void claim(const std::string &code);
+    void export_recovery();
+    void cancel_recovery();
+    void claim_recovery(const std::string &code);
     bool observe(JsonObject *reply);
     bool tick();
     std::string address() const;
@@ -40,6 +43,8 @@ class Session {
     const std::string &detail() const { return text; }
     const std::string &reviewed() const { return selected; }
     const std::string &code() const { return transfer; }
+    const std::string &recovery_code() const { return ticket; }
+    bool recovery_supported() const { return recovery_enabled; }
     bool busy() const { return !pending.empty(); }
     bool loaded() const { return ready; }
     uint64_t version() const { return generation; }
@@ -53,12 +58,16 @@ class Session {
     std::vector<Entry> entries;
     std::vector<Node> nodes;
     std::string message, pending, selected, target, digest, text, receiver, transfer, expected_code;
+    std::string ticket, request_id, recovered;
+    bool recovery_enabled;
     size_t offset = 0;
     bool ready = false, terminal = false;
     int64_t deadline = 0, expires = 0;
     uint64_t generation = 0;
     void discard();
     void request(const char *type, JsonObject *body = nullptr);
+    void recovery_request(const char *type, const std::string &code = {});
+    bool recovery_reply(JsonObject *reply, const std::string &type);
     void fail(const std::string &reason);
     void proof();
     void view(JsonObject *reply);

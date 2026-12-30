@@ -53,11 +53,13 @@ struct Mock {
         buffer.clear();
         seq = 0;
     }
-    void hello(EvaLink &link, bool modern = false) {
+    void hello(EvaLink &link, bool modern = false, unsigned feature_count = 16) {
         link.tick();
         peer = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
         assert(peer >= 0 && !link.ready());
         g_autoptr(JsonObject) msg = next(modern ? "hello_with_features" : "hello");
+        if (modern)
+            assert(json_array_get_length(json_object_get_array_member(msg, "features")) == feature_count);
         auto *h = json_object_get_object_member(msg, "host");
         assert(value(h, "id") == host && value(h, "surface_id") == "eva-overlay");
         assert(value(h, "retirement") == "native_presented");
@@ -128,19 +130,22 @@ struct Mock {
     }
 };
 string features() {
-    return R"(["withdrawal_resume_v1","dialogue_history_v1","voice_text_v1","cognition_notice_v1","cognition_proposal_v1","cognition_delegation_v1","conversation_context_v1","conversation_transfer_v1","provider_controls_v1","conversation_sources_v1"])";
+    return R"(["withdrawal_resume_v1","dialogue_history_v1","voice_text_v1","cognition_notice_v1","cognition_proposal_v1","cognition_delegation_v1","conversation_context_v1","conversation_transfer_v1","provider_controls_v1","conversation_sources_v1","memory_management_metadata_v1","memory_confidence_v1","workspace_context_v1","memory_typed_v1","plan_recovery_v1", "transferred_dialogue_history_v1"])";
 }
 string ack(const Mock &s, string nonce = "current") {
     return R"("host_id":")" + s.host +
            R"(","incarnation":1,"surface_id":"eva-overlay","connection_nonce":")" + nonce + "\"";
 }
-void admitted(Mock &s, EvaLink &link, bool activation = true) {
-    s.hello(link, true);
+void admitted(Mock &s, EvaLink &link, bool activation = true, bool extended = true) {
+    s.hello(link, true, extended ? 16 : 10);
+    auto list = features();
+    if (!extended)
+        list = list.substr(0, list.find(R"(,"memory_management_metadata_v1")")) + "]";
     s.boot = "boot";
     s.reply(
         link,
         R"({"type":"host_accepted","boot_id":"boot","session_id":"test-sid","companion_id":"eva","connection_nonce":"current","features":)" +
-            features() + "}");
+            list + "}");
     assert(!link.ready() && !link.workspace_ready());
     if (!activation)
         return;
@@ -148,7 +153,8 @@ void admitted(Mock &s, EvaLink &link, bool activation = true) {
     assert(value(activate, "connection_nonce") == "current");
     s.quiet();
     s.reply(link, R"({"type":"host_activated","admission_epoch":3,)" + ack(s) + "}");
-    assert(link.workspace_ready() && link.ready() && !link.authorized());
+    assert(link.workspace_ready() && link.extended_workspace() == extended && link.ready() &&
+           !link.authorized());
 }
 void workspace() {
     Mock s;
@@ -315,6 +321,26 @@ void stalled_retirement() {
     link.tick();
     assert(link.cleared_to_close());
 }
+void base_workspace() {
+    Mock s;
+    EvaLink link(s.path, "test-sid");
+    link.enable_workspace([](JsonObject *) { assert(false); });
+    s.hello(link, true);
+    s.reply(link, R"({"type":"rejected","reason":"invalid_schema"})");
+    s.drop();
+    g_usleep(1050000);
+    admitted(s, link, true, false);
+    g_autoptr(JsonObject) r = json_object_new();
+    for (auto kind : {"workspace_context_begin", "dialogue_start_workspace", "plan_recovery_export"}) {
+        json_object_set_string_member(r, "type", kind);
+        assert(!link.send_workspace(r));
+    }
+    json_object_set_string_member(r, "type", "dialogue_start");
+    assert(link.send_workspace(r));
+    link.tick();
+    json_object_unref(s.next("dialogue_start"));
+    s.quiet();
+}
 void fallback() {
     Mock s;
     EvaLink link(s.path, "test-sid");
@@ -324,8 +350,13 @@ void fallback() {
     assert(!link.ready());
     s.drop();
     g_usleep(1050000);
+    s.hello(link, true, 10);
+    s.reply(link, R"({"type":"rejected","reason":"invalid_schema"})");
+    assert(!link.ready());
+    s.drop();
+    g_usleep(1050000);
     s.accept_host(link);
-    assert(link.ready() && !link.workspace_ready());
+    assert(link.ready() && !link.workspace_ready() && !link.extended_workspace());
 }
 
 void credentials() {
@@ -497,6 +528,7 @@ int main() {
     clearance();
     queued_grant();
     stalled_retirement();
+    base_workspace();
     fallback();
     negotiation();
     reconnect();

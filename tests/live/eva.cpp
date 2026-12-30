@@ -3,6 +3,7 @@
 #include "eva_conversation.hpp"
 #include "eva_dialogue.hpp"
 #include "eva_link.hpp"
+#include "eva_materials.hpp"
 #include "eva_plans.hpp"
 #include <cassert>
 #include <cstdio>
@@ -22,9 +23,10 @@ struct Host {
     EvaContext context{link.host_id(), "test-pane", "test-project", 1};
     shared_ptr<EvaChannel> channel =
         make_shared<EvaChannel>(context, [this](auto *o) { return link.send_workspace(o); });
-    plans::Session plans{context, [this](auto *o) { return channel->send(o); }};
+    plans::Session plans{context, [this](auto *o) { return channel->send(o); }, true};
     eva_dialogue_detail::Dialogue dialogue{context, [this](auto *o) { return channel->send(o); }};
     eva_dialogue_detail::Conversation conversation{channel};
+    materials::Upload upload{channel};
     map<string, Object> replies;
     Host() {
         link.enable_workspace([this](JsonObject *o) {
@@ -35,6 +37,7 @@ struct Host {
             replies[type] = Object(json_object_ref(o), json_object_unref);
             eva_conversation_observe(channel, o);
             conversation.observe(o, dialogue.current_turn());
+            upload.observe(o);
             dialogue.observe(o);
             plans.observe(o);
         });
@@ -49,22 +52,26 @@ struct Host {
 };
 
 void exercise() {
-    Host a, b;
+    Host a;
+    auto other = make_unique<Host>();
+    auto &b = *other;
     auto wait = [&](const char *what, auto condition) {
         auto deadline = g_get_monotonic_time() + G_USEC_PER_SEC * 6;
         while (!condition()) {
             a.link.tick();
-            b.link.tick();
+            if (other)
+                other->link.tick();
             if (g_get_monotonic_time() > deadline) {
                 fprintf(stderr, "Timeout waiting for %s. %s / %s. Plans %s / %s\n", what,
-                        a.link.status().c_str(), b.link.status().c_str(), a.plans.status().c_str(),
-                        b.plans.status().c_str());
+                        a.link.status().c_str(), other ? other->link.status().c_str() : "offline",
+                        a.plans.status().c_str(), other ? other->plans.status().c_str() : "offline");
                 throw runtime_error(what);
             }
             g_usleep(10000);
         }
     };
     wait("host admission", [&] { return a.link.workspace_ready() && b.link.workspace_ready(); });
+    assert(a.link.extended_workspace() && b.link.extended_workspace());
     a.send("context_observed");
     b.send("context_observed");
     wait("context binding", [&] { return a.replies.contains("goals") && b.replies.contains("goals"); });
@@ -78,6 +85,28 @@ void exercise() {
     };
     auto original = conversation_id(a);
     assert(original != conversation_id(b));
+    materials::Packet packet;
+    packet.project = a.context.project_id;
+    packet.conversation = "temper-local-materials";
+    packet.notes[0] = "Review a local excerpt";
+    string excerpt;
+    for (int i = 0; i < 3200; ++i)
+        excerpt += "中文\n";
+    packet.items.push_back({"FileExcerpt", "sample.cpp", excerpt});
+    assert(a.upload.begin(packet));
+    wait("workspace review", [&] { return a.upload.ready() || !a.upload.busy(); });
+    assert(a.upload.ready());
+    a.replies.erase("ack");
+    a.upload.cancel();
+    wait("workspace cancellation", [&] { return a.replies.contains("ack"); });
+    assert(!a.dialogue.start("Stale attempt", &a.upload));
+    assert(a.upload.begin(packet));
+    wait("renewed workspace review", [&] { return a.upload.ready(); });
+    assert(a.dialogue.start("Summarize this example", &a.upload));
+    wait("one-use workspace dialogue", [&] { return !a.dialogue.waiting(); });
+    assert(!a.upload.busy() && !a.dialogue.reply.empty());
+    a.dialogue.displayed();
+    assert(!a.dialogue.start("Stale attempt", &a.upload));
     a.conversation.resume();
     wait("conversation resume", [&] { return a.conversation.ready() && !a.conversation.paused(); });
     assert(a.dialogue.start("Hello Eva"));
@@ -97,6 +126,12 @@ void exercise() {
         return b.conversation.ready() && a.conversation.ready() && a.conversation.paused() &&
                b.conversation.paused() && conversation_id(b) == original && conversation_id(a) != original;
     });
+    assert(!a.conversation.history_available());
+    assert(b.conversation.history_available() && !b.replies.contains("dialogue_history"));
+    assert(b.conversation.load_history());
+    wait("moved history", [&] { return !b.conversation.history_loading(); });
+    assert(field(b.replies.at("dialogue_history").get(), "status") == "ok");
+    fprintf(stderr, "History %s\n", b.conversation.history_status().c_str());
     a.conversation.claim(code);
     wait("consumed transfer code", [&] { return a.conversation.ready(); });
     assert(field(a.replies.at("conversation_transfer").get(), "status") == "transfer_unavailable");
@@ -113,15 +148,16 @@ void exercise() {
     assert(field(a.replies.at("conversation_transfer").get(), "status") == "transfer_unavailable");
     b.conversation.reset();
     wait("clear working context", [&] { return b.conversation.ready() && conversation_id(b) != original; });
+    assert(!b.conversation.history_available() && b.conversation.history_text().empty());
     a.conversation.close();
     b.conversation.close();
 
     a.send(
-        "memory_propose",
-        R"({"change":{"operation":"put","scope":{"kind":"project","id":"test-project"},"key":"sample","value":"offline fixture","expected_revision":null,"expires_at":null,"source_event_id":"test-event"}})");
-    wait("memory review", [&] { return a.replies.contains("memory_review"); });
-    auto *m = a.replies.at("memory_review").get();
-    assert(a.context.matches(m));
+        "memory_propose_typed",
+        R"({"kind":"procedure","change":{"operation":"put","scope":{"kind":"project","id":"test-project"},"key":"sample","value":"offline fixture","expected_revision":null,"expires_at":null,"source_event_id":"test-event"}})");
+    wait("memory review", [&] { return a.replies.contains("memory_typed_review"); });
+    auto *m = a.replies.at("memory_typed_review").get();
+    assert(a.context.matches(m) && field(m, "kind") == "procedure");
     auto *review = json_object_get_object_member(m, "review");
     auto *change = json_object_get_object_member(review, "change");
     assert(field(change, "key") == "sample" && field(change, "value") == "offline fixture");
@@ -133,14 +169,75 @@ void exercise() {
     assert(a.channel->send(approval));
     wait("memory commit", [&] { return a.replies.contains("memory_result"); });
     assert(field(a.replies.at("memory_result").get(), "status") == "committed");
-    b.send("memory_list",
-           R"({"scope":{"kind":"project","id":"test-project"},"query":"sample","before_id":null})");
-    wait("project memory", [&] { return b.replies.contains("memory_list"); });
-    auto *list = b.replies.at("memory_list").get();
+    constexpr auto list_sample =
+        R"({"scope":{"kind":"project","id":"test-project"},"query":"sample","before_id":null})";
+    b.send("memory_list", list_sample);
+    wait("project memory", [&] { return b.replies.contains("memory_list_with_metadata"); });
+    auto *list = b.replies.at("memory_list_with_metadata").get();
     assert(b.context.matches(list));
     auto *entries = json_object_get_array_member(list, "entries");
     assert(json_array_get_length(entries) == 1);
-    assert(field(json_array_get_object_element(entries, 0), "value") == "offline fixture");
+    auto *item = json_array_get_object_element(entries, 0);
+    auto *entry = json_object_get_object_member(item, "entry");
+    auto *metadata = json_object_get_object_member(item, "metadata");
+    assert(field(entry, "value") == "offline fixture");
+    assert(field(metadata, "kind") == "procedure" && field(metadata, "origin") == "user");
+    assert(!json_object_has_member(metadata, "confidence"));
+
+    // Scope discovery lists persisted names without a context or a model grant.
+    auto *discover = json_object_new();
+    json_object_set_string_member(discover, "type", "memory_scopes");
+    json_object_set_null_member(discover, "after");
+    assert(b.channel->send(discover));
+    wait("persisted memory scopes", [&] { return b.replies.contains("memory_scopes"); });
+    auto *scopes = json_object_get_array_member(b.replies.at("memory_scopes").get(), "scopes");
+    bool found = false;
+    for (unsigned i = 0; i < json_array_get_length(scopes); ++i) {
+        auto *scope = json_array_get_object_element(scopes, i);
+        if (field(scope, "kind") == "project" && field(scope, "id") == b.context.project_id)
+            found = true;
+    }
+    assert(found);
+
+    // The second host must see the exact revision it assessed before it can
+    // approve or cancel. Review alone must not change the stored procedure.
+    g_autoptr(JsonObject) assessment = json_object_new();
+    json_object_set_string_member(assessment, "operation", "set_confidence");
+    json_object_set_int_member(assessment, "id", json_object_get_int_member(entry, "id"));
+    json_object_set_int_member(assessment, "expected_revision",
+                               json_object_get_int_member(entry, "revision"));
+    json_object_set_int_member(assessment, "confidence_permille", 750);
+    json_object_set_int_member(assessment, "half_life_ms", 86400000);
+    auto *propose = json_object_new();
+    json_object_set_string_member(propose, "type", "memory_propose");
+    json_object_set_object_member(propose, "context", b.context.encode());
+    json_object_set_object_member(propose, "change", json_object_ref(assessment));
+    assert(b.channel->send(propose));
+    wait("confidence review", [&] { return b.replies.contains("memory_review"); });
+    auto *response = b.replies.at("memory_review").get();
+    assert(b.context.matches(response));
+    auto *confidence = json_object_get_object_member(response, "review");
+    auto review_id = json_object_get_int_member(confidence, "id");
+    assert(review_id > 0 && field(confidence, "digest").size() == 64);
+    assert(json_object_equal(assessment, json_object_get_object_member(confidence, "change")));
+    assert(json_object_equal(entry, json_object_get_object_member(confidence, "target")));
+    auto *cancel = json_object_new();
+    json_object_set_string_member(cancel, "type", "memory_cancel");
+    json_object_set_int_member(cancel, "review_id", review_id);
+    b.replies.erase("memory_result");
+    assert(b.channel->send(cancel));
+    wait("confidence cancellation", [&] { return b.replies.contains("memory_result"); });
+    auto *result = b.replies.at("memory_result").get();
+    assert(field(result, "status") == "cancelled" &&
+           json_object_get_int_member(result, "review_id") == review_id);
+    a.send("memory_list", list_sample);
+    wait("unchanged memory after cancellation",
+         [&] { return a.replies.contains("memory_list_with_metadata"); });
+    auto *again = a.replies.at("memory_list_with_metadata").get();
+    assert(a.context.matches(again));
+    auto *unchanged = json_object_get_array_member(again, "entries");
+    assert(json_array_get_length(unchanged) == 1 &&
+           json_object_equal(item, json_array_get_object_element(unchanged, 0)));
 
     a.plans.refresh();
     b.plans.refresh();
@@ -158,6 +255,40 @@ void exercise() {
     assert(b.plans.catalog()[0].id == id);
     a.plans.refresh();
     wait("original host released", [&] { return a.plans.loaded() && a.plans.catalog().empty(); });
+    // A recovery code can outlive the original host. It cannot take control
+    // from a live owner, and a cancelled or consumed code has no authority.
+    auto issue = [&] {
+        b.plans.review(id);
+        wait("review after transfer", [&] { return !b.plans.busy() && b.plans.reviewed() == id; });
+        b.plans.export_recovery();
+        wait("recovery code", [&] { return !b.plans.busy(); });
+        assert(b.plans.recovery_code().size() == 32);
+        return b.plans.recovery_code();
+    };
+    const auto cancelled = issue();
+    b.plans.cancel_recovery();
+    wait("cancel recovery", [&] { return !b.plans.busy(); });
+    assert(b.plans.recovery_code().empty());
+    assert(field(b.replies.at("plan_recovery_result").get(), "status") == "plan_recovery_cancelled");
+    const auto recovery_code = issue();
+    assert(cancelled != recovery_code);
+    auto recover = [&](const string &token, const char *expected) {
+        a.plans.refresh();
+        wait("recovery catalog", [&] { return !a.plans.busy() && a.plans.loaded(); });
+        a.replies.erase("plan_recovery_result");
+        a.plans.claim_recovery(token);
+        wait("recovery result",
+             [&] { return !a.plans.busy() && a.replies.contains("plan_recovery_result"); });
+        assert(field(a.replies.at("plan_recovery_result").get(), "status") == expected);
+    };
+    recover(recovery_code, "plan_recovery_owner_connected");
+    b.link.withdraw();
+    wait("owner withdrawal", [&] { return b.link.cleared_to_close(); });
+    other.reset();
+    recover(cancelled, "plan_recovery_unavailable");
+    recover(recovery_code, "plan_recovered");
+    assert(a.plans.loaded() && a.plans.catalog().size() == 1 && a.plans.catalog().front().id == id);
+    recover(recovery_code, "plan_recovery_unavailable");
     // A watch binds only an opaque ID and two explicit status observations.
     // Neither a command string nor any output appears on this path.
     a.context.task_id = "shell-test";
@@ -188,11 +319,10 @@ void exercise() {
     a.send("goal_list");
     wait("completed watch", [&] { return goals(0); });
     a.link.withdraw();
-    b.link.withdraw();
-    wait("withdrawals", [&] { return a.link.cleared_to_close() && b.link.cleared_to_close(); });
-    puts("jcompaniond offline dialogue, conversation move and revocation, shared project memory, two-host "
-         "plan transfer, goal watch and "
-         "withdrawal passed");
+    wait("withdrawal", [&] { return a.link.cleared_to_close(); });
+    puts("jcompaniond offline dialogue, one-use workspace materials, conversation transfer, history and "
+         "revocation, typed project memory, scope discovery, confidence review and cancellation, "
+         "two-host plan transfer, offline plan recovery, goal watch and withdrawal passed");
 }
 } // namespace
 int main(int argc, char **argv) {

@@ -1,4 +1,5 @@
 #pragma once
+#include "card_enter.hpp"
 #include "terminal.hpp"
 #include "ui.hpp"
 #include <filesystem>
@@ -45,6 +46,7 @@ class Window {
     GtkApplication *app{};
     std::vector<std::unique_ptr<Tab>> groups;
     std::vector<Command> commands;
+    CardEnter card_enter;
     std::map<std::pair<guint, guint>, ui::Action> shortcuts;
     Tab *current{}, *previous{};
     std::string tab_query, preview_theme;
@@ -93,12 +95,16 @@ class Window {
     void extend_selection(Pane *, int direction);
     void copy_selected(bool output_only);
     void reinput_selected();
+    void insert_record(Pane *, int index);
+    bool toggle_pin(Pane *, int index);
     void jump_block(std::string filter, int delta);
     void browse(Pane *, int selected);
+    void review_records(Pane *, std::vector<std::uint64_t> ids, int action);
+    void setup_block_menu(Pane *, GtkWidget *card = nullptr);
     void place_card(Pane *);
     void layout(Pane *);
     void setup_commands();
-    bool key(guint keyval, GdkModifierType state);
+    bool key(guint keyval, guint code, GdkModifierType state);
     void palette(std::string query = {});
     void settings();
     void search();

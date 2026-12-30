@@ -269,8 +269,9 @@ string task_text(const Task &task) {
 }
 } // namespace
 
-Session::Session(EvaContext source, function<bool(JsonObject *)> transmit)
-    : context(move(source)), send(move(transmit)) {
+Session::Session(EvaContext source, function<bool(JsonObject *)> transmit, bool recovery_supported)
+    : context(move(source)), send(move(transmit)),
+      recovery_enabled(recovery_supported && identifier(context.project_id)) {
 }
 
 string Session::address() const {
@@ -286,6 +287,9 @@ void Session::discard() {
     receiver.clear();
     expected_code.clear();
     transfer.clear();
+    ticket.clear();
+    request_id.clear();
+    recovered.clear();
     expires = offset = 0;
     ++generation;
 }
@@ -353,6 +357,82 @@ void Session::claim(const string &code) {
     put(body, "code", code);
     message = "Claiming plan control…";
     request("plan_transfer_claim", body);
+}
+void Session::export_recovery() {
+    recovery_request("plan_recovery_export");
+}
+void Session::cancel_recovery() {
+    recovery_request("plan_recovery_cancel");
+}
+void Session::claim_recovery(const string &code) {
+    require(hex(code, 32), "Enter a 32-character lowercase hexadecimal recovery code.");
+    recovery_request("plan_recovery_claim", code);
+}
+void Session::recovery_request(const char *type, const string &code) {
+    require(recovery_enabled, "This connection does not support project recovery.");
+    require(ready && !busy(), "Wait for the project catalog to load.");
+    require(!code.empty() || !selected.empty(), "Review a plan before managing its recovery code.");
+    g_autofree char *id = g_uuid_string_random();
+    request_id = id;
+    auto *body = json_object_new();
+    put(body, "request_id", request_id);
+    if (code.empty()) {
+        // The coordinator stores only the digest. A fresh review can revoke
+        // a lost ticket without requiring its plaintext or a receiving pane.
+        ticket.clear();
+        put(body, "plan_id", selected);
+        put(body, "evidence_digest", digest);
+        message = "Updating the recovery code…";
+    } else {
+        put(body, "code", code);
+        message = "Requesting plan control…";
+    }
+    request(type, body);
+}
+bool Session::recovery_reply(JsonObject *reply, const string &type) {
+    if (!recovery_enabled || !pending.starts_with("plan_recovery_") || request_id.empty() ||
+        optional_text(reply, "request_id") != request_id)
+        return false;
+    auto action = pending.substr(sizeof("plan_recovery_") - 1);
+    auto plan = optional_text(reply, "plan_id");
+    if (action != "claim" && plan != selected)
+        return false;
+    if (type == "plan_recovery_offer") {
+        if (action != "export")
+            return false;
+        auto code = field(reply, "code");
+        require(json_object_get_size(reply) == 5 && hex(code, 32));
+        ticket = code;
+        message = "Recovery code created. Save it privately before leaving this review.";
+    } else {
+        if (optional_text(reply, "action") != action)
+            return false;
+        auto status = field(reply, "status");
+        require(identifier(status));
+        if (status == "plan_recovered") {
+            require(action == "claim" && identifier(plan));
+            fail("Plan recovered. Refreshing the catalog…");
+            recovered = plan;
+            request("plan_catalog");
+            return true;
+        }
+        if (status == "plan_recovery_cancelled") {
+            require(action == "cancel");
+            message = "Recovery code revoked.";
+        } else if (status == "plan_recovery_owner_connected")
+            message = "The original host is still connected. Close it and try again.";
+        else if (status == "plan_recovery_unavailable")
+            message = "Recovery unavailable. Check the project and use an unused recovery code.";
+        else if (status == "desktop_locked_or_unknown")
+            message = "Unlock the desktop and try again.";
+        else {
+            fail("Recovery request failed · " + status + ". Refresh and review the plan again.");
+            return true;
+        }
+    }
+    pending.clear();
+    request_id.clear();
+    return true;
 }
 void Session::proof() {
     auto *body = json_object_new();
@@ -432,7 +512,10 @@ bool Session::observe(JsonObject *reply) try {
     auto status = optional_text(reply, "status");
     if (!status.empty())
         require(identifier(status));
-    if (type == "plan_control_transferred") {
+    if (type == "plan_recovery_offer" || type == "plan_recovery_result") {
+        if (!recovery_reply(reply, type))
+            return false;
+    } else if (type == "plan_control_transferred") {
         auto id = field(reply, "plan_id");
         if (ranges::find(entries, id, &Entry::id) == entries.end())
             return false;
@@ -443,6 +526,12 @@ bool Session::observe(JsonObject *reply) try {
         ready = true;
         pending.clear();
         message = entries.empty() ? "No plans in this pane." : "Select a plan to review its tasks.";
+        if (!recovered.empty()) {
+            message = ranges::find(entries, recovered, &Entry::id) == entries.end()
+                          ? "Recovered plan missing from this catalog. Refresh to check again."
+                          : "Recovered plan " + recovered + ". Review it in Plans.";
+            recovered.clear();
+        }
     } else if (pending == "plan_catalog" && type == "plan_catalog_result")
         fail("Catalog unavailable · " + status);
     else if (pending == "plan_create" && type == "plan_result") {
@@ -501,6 +590,13 @@ GtkWidget *field_entry(GtkWidget *parent, const char *hint) {
     gtk_entry_set_placeholder_text(GTK_ENTRY(w), hint);
     return w;
 }
+GtkWidget *note(GtkWidget *parent, const string &message) {
+    auto *w = add(parent, label(message, "muted"));
+    gtk_label_set_ellipsize(GTK_LABEL(w), PANGO_ELLIPSIZE_NONE);
+    gtk_label_set_wrap(GTK_LABEL(w), true);
+    gtk_label_set_wrap_mode(GTK_LABEL(w), PANGO_WRAP_WORD_CHAR);
+    return w;
+}
 GtkWidget *reader(GtkWidget *parent, const string &text = {}) {
     auto *view = gtk_text_view_new();
     gtk_text_view_set_editable(GTK_TEXT_VIEW(view), false);
@@ -515,6 +611,7 @@ struct Panel : enable_shared_from_this<Panel> {
     GtkWindow *window{};
     GtkWidget *list{}, *detail{}, *draft{}, *save{}, *status{}, *refresh{}, *offer{}, *receiver{}, *code{},
         *claim{}, *claim_button{}, *plan_name{};
+    GtkWidget *recovery_plan{}, *issue{}, *revoke{}, *saved{}, *recovery_input{}, *recover{};
     bool closed = false;
     struct Row {
         GtkWidget *box, *id, *role, *description, *deps;
@@ -522,7 +619,9 @@ struct Panel : enable_shared_from_this<Panel> {
     vector<Row> rows;
 
     explicit Panel(shared_ptr<EvaChannel> channel)
-        : session(channel->context(), [channel](JsonObject *body) { return channel->send(body); }) {}
+        : session(
+              channel->context(), [channel](JsonObject *body) { return channel->send(body); },
+              channel->extended()) {}
 
     void say(const string &s) { gtk_label_set_text(GTK_LABEL(status), s.c_str()); }
     void attempt(Action fn) {
@@ -547,6 +646,18 @@ struct Panel : enable_shared_from_this<Panel> {
                                                  : "Transfer plan " + session.reviewed();
         gtk_label_set_text(GTK_LABEL(plan_name), target.c_str());
         gtk_label_set_text(GTK_LABEL(code), session.code().c_str());
+        if (session.recovery_supported()) {
+            auto plan = session.reviewed();
+            gtk_label_set_text(GTK_LABEL(recovery_plan),
+                               plan.empty() ? "Review a plan in Plans to create or revoke its code."
+                                            : ("Reviewed plan · " + plan).c_str());
+            gtk_widget_set_sensitive(issue, ready && !plan.empty());
+            gtk_widget_set_sensitive(revoke, ready && !plan.empty());
+            gtk_label_set_text(GTK_LABEL(saved), session.recovery_code().c_str());
+            visible(saved, !session.recovery_code().empty());
+            gtk_widget_set_sensitive(recovery_input, ready);
+            gtk_widget_set_sensitive(recover, ready && hex(entry_text(recovery_input), 32));
+        }
         gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(detail)),
                                  session.reviewed().empty() ? "" : session.detail().c_str(), -1);
         clear(list);
@@ -601,13 +712,25 @@ struct Panel : enable_shared_from_this<Panel> {
     }
 
     void confirm(const string &title, const string &body, const string &action, Action submit) {
+        if (closed || session.busy())
+            return;
         auto *box = pad(column(10), 14);
         auto *prompt = dialog(window, title.c_str(), 610, 420, box);
+        // A queued button activation can outlive a dismissed confirmation.
+        auto open = make_shared<bool>(true);
+        connect(GTK_WIDGET(prompt), "unmap", [open] { *open = false; });
         reader(box, body);
         add(box, label("No tasks will start. This action only changes plan metadata.", "muted"));
         auto *buttons = add(box, row());
-        auto *cancel = add(buttons, button("Cancel", [prompt] { gtk_window_destroy(prompt); }));
-        add(buttons, button(action, [self = shared_from_this(), version = session.version(), prompt, submit] {
+        auto *cancel = add(buttons, button("Cancel", [prompt, open] {
+                               if (*open)
+                                   gtk_window_destroy(prompt);
+                           }));
+        add(buttons,
+            button(action, [self = shared_from_this(), version = session.version(), prompt, open, submit] {
+                if (!*open || self->closed)
+                    return;
+                *open = false;
                 gtk_window_destroy(prompt);
                 if (self->closed)
                     return;
@@ -617,6 +740,60 @@ struct Panel : enable_shared_from_this<Panel> {
             }));
         gtk_window_present(prompt);
         gtk_widget_grab_focus(cancel);
+    }
+
+    void build_recovery(GtkWidget *page) {
+        auto self = shared_from_this();
+        add(page, label("Keep access after disconnecting", "heading"));
+        recovery_plan = note(page, "");
+        note(page, "Save the one-use code privately. It survives restarts, but Temper only shows it "
+                   "during this review. Creating another code replaces the old one.");
+        auto *buttons = add(page, row());
+        issue =
+            add(buttons, button("Create recovery code", [self] {
+                    self->confirm("Create a recovery code?",
+                                  "Plan " + self->session.reviewed() + "\n\n" + self->session.address() +
+                                      "\n\nAnyone with this code in the same project can take control after "
+                                      "this host disconnects. Creating a code invalidates the previous one.",
+                                  "Issue code", [self] { self->session.export_recovery(); });
+                }));
+        revoke = add(buttons, button("Revoke recovery code", [self] {
+                         self->confirm("Revoke the recovery code?",
+                                       "Plan " + self->session.reviewed() + "\n\n" + self->session.address() +
+                                           "\n\nAny saved recovery code for this plan will stop working.",
+                                       "Revoke code", [self] { self->session.cancel_recovery(); });
+                     }));
+        saved = add(page, label("", "monospace"));
+        gtk_label_set_selectable(GTK_LABEL(saved), true);
+        add(page, gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+        add(page, label("Recover a plan in this pane", "heading"));
+        note(page, "Use the 32-character lowercase hexadecimal code after the original host disconnects. "
+                   "Both panes must belong to the same project.");
+        auto *form = add(page, row());
+        recovery_input = field_entry(form, "Recovery code");
+        gtk_entry_set_visibility(GTK_ENTRY(recovery_input), false);
+        recover = add(form, button("Recover plan", [self] {
+                          if (self->closed)
+                              return;
+                          auto token = entry_text(self->recovery_input);
+                          if (!hex(token, 32))
+                              return self->say("Enter a 32-character lowercase hexadecimal recovery code.");
+                          self->confirm("Recover plan control?",
+                                        "Use this code once to move control to the following pane. "
+                                        "The coordinator will invalidate any pending transfer.\n\n" +
+                                            self->session.address(),
+                                        "Take control", [self, token] {
+                                            require(entry_text(self->recovery_input) == token,
+                                                    "The code changed. Review again.");
+                                            gtk_editable_set_text(GTK_EDITABLE(self->recovery_input), "");
+                                            self->session.claim_recovery(token);
+                                        });
+                      }));
+        connect(recovery_input, "changed", [self] {
+            if (!self->closed)
+                gtk_widget_set_sensitive(self->recover, self->session.loaded() && !self->session.busy() &&
+                                                            hex(entry_text(self->recovery_input), 32));
+        });
     }
 
     void build(GtkWindow *parent) {
@@ -718,7 +895,9 @@ struct Panel : enable_shared_from_this<Panel> {
                     }));
         code = add(transfer, label(""));
         gtk_label_set_selectable(GTK_LABEL(code), true);
-        status = add(body, label("", "muted"));
+        if (session.recovery_supported())
+            build_recovery(page("Recovery"));
+        status = note(body, "");
         connect(GTK_WIDGET(window), "unrealize", [self] { self->closed = true; });
         gtk_window_present(window);
     }

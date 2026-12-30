@@ -456,7 +456,7 @@ void Window::setup_commands() {
             shortcuts[binding(cmd.keys)] = cmd.run;
         }
 }
-bool Window::key(guint keyval, GdkModifierType state) {
+bool Window::key(guint keyval, guint code, GdkModifierType state) {
     if (closing)
         return true;
     if (!active())
@@ -505,8 +505,8 @@ bool Window::key(guint keyval, GdkModifierType state) {
                     navigate(pane, max(0, pane->index + direction));
                 return true;
             }
-            if ((!mods || mods == GDK_CONTROL_MASK) &&
-                (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter || keyval == GDK_KEY_ISO_Enter)) {
+            if ((!mods || mods == GDK_CONTROL_MASK) && CardEnter::matches(keyval)) {
+                card_enter.claim(keyval, code);
                 // History text isn't a verified copy of the shell's original input.
                 // Never let a replay chord submit an unrelated prompt draft.
                 if (mods)

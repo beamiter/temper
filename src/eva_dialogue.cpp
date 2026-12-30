@@ -1,5 +1,6 @@
 #include "eva_dialogue.hpp"
 #include "eva_conversation.hpp"
+#include "eva_materials_ui.hpp"
 #include "ui.hpp"
 #include <algorithm>
 #include <cstring>
@@ -146,11 +147,15 @@ optional<string> entry_text(JsonObject *entry, const EvaContext &ctx, const stri
 } // namespace
 
 namespace eva_dialogue_detail {
+std::optional<std::string> history_entry_text(JsonObject *entry, const EvaContext &ctx,
+                                              const std::string &scope) {
+    return entry_text(entry, ctx, scope);
+}
 Dialogue::Dialogue(EvaContext context, std::function<bool(JsonObject *)> send)
     : context(std::move(context)), send(std::move(send)) {
 }
 
-bool Dialogue::start(const string &text) {
+bool Dialogue::start(const string &text, materials::Upload *upload) {
     if (waiting())
         return false;
     if (text.size() > text_limit || !g_utf8_validate(text.data(), text.size(), nullptr)) {
@@ -168,7 +173,13 @@ bool Dialogue::start(const string &text) {
     auto *body = request("dialogue_start", id);
     json_object_set_object_member(body, "context", context.encode());
     json_object_set_string_member(body, "text", text.c_str());
-    json_object_set_null_member(body, "approved_selection");
+    if (!upload)
+        json_object_set_null_member(body, "approved_selection");
+    else if (!upload->authorize(body, context)) {
+        json_object_unref(body);
+        status = "Review the project materials again before sending.";
+        return false;
+    }
     if (!send(body)) {
         status = "Eva is unavailable. Your message was not sent.";
         return false;
@@ -316,6 +327,8 @@ Dialogue::Change Dialogue::observe(JsonObject *o) {
         status = "Reply stopped.";
     else if (state == "stale_context" || state == "generated_for_previous_context")
         status = "This reply belongs to an earlier context.";
+    else if (state.starts_with("workspace_context_"))
+        status = "Eva did not accept the review. Check the support and review the materials again.";
     else if (state == "provider_Busy")
         status = "Eva is busy. Try again shortly.";
     else if (state == "provider_Timeout")
@@ -372,6 +385,8 @@ GtkWidget *description(GtkWidget *box, const string &value = {}, const char *sty
 
 struct View : enable_shared_from_this<View> {
     Dialogue model;
+    shared_ptr<materials::Editor> materials_editor;
+    GtkNotebook *pages{};
     Conversation session;
     Choice choice = Choice::None;
     GtkWidget *mode{}, *state{}, *pause{}, *resume{}, *reset{}, *sources{}, *review{}, *count{}, *question{},
@@ -393,6 +408,8 @@ struct View : enable_shared_from_this<View> {
                                : "Continuous dialogue · Eva may send earlier exchanges to its provider.");
         gtk_label_set_text(GTK_LABEL(state), session.status().c_str());
         gtk_widget_set_sensitive(send, available());
+        if (materials_editor)
+            materials_editor->enable(available(), session.paused());
         gtk_widget_set_sensitive(controls, available());
         visible(pause, !session.paused());
         visible(resume, session.paused());
@@ -493,7 +510,11 @@ struct View : enable_shared_from_this<View> {
         auto selected = gtk_drop_down_get_selected(GTK_DROP_DOWN(scope));
         if (selected >= scopes.size())
             return;
-        model.load(scopes[selected], more);
+        if (scopes[selected] == "context" && session.history_available()) {
+            model.clear_history();
+            model.history_status = "Open Moved history to read this pane and its transferred exchanges.";
+        } else
+            model.load(scopes[selected], more);
         if (!more)
             replace(history, model.history);
         update_page();
@@ -513,7 +534,18 @@ struct View : enable_shared_from_this<View> {
         }
         update_turn();
     }
+    bool ask_materials(const string &text, materials::Upload &upload) {
+        if (closed || !available() || !model.start(text, &upload))
+            return false;
+        replace(reply, {});
+        session.forget_sources();
+        gtk_notebook_set_current_page(pages, 0);
+        update_turn();
+        return true;
+    }
     void receive(JsonObject *o) {
+        if (materials_editor)
+            materials_editor->receive(o);
         auto generation = session.generation();
         bool had_code = !session.code().empty();
         if (session.observe(o, model.current_turn())) {
@@ -521,6 +553,9 @@ struct View : enable_shared_from_this<View> {
                 choice = Choice::None;
                 gtk_editable_set_text(GTK_EDITABLE(entry), "");
                 model.clear_card();
+                replace(draft, {});
+                if (materials_editor)
+                    materials_editor->reset();
                 replace(reply, {});
                 replace(history, {});
                 update_page();
@@ -530,6 +565,8 @@ struct View : enable_shared_from_this<View> {
             update_turn();
         }
         auto change = model.observe(o);
+        if (change == Dialogue::Change::Withdrawn && materials_editor)
+            materials_editor->reset();
         if (change == Dialogue::Change::None)
             return;
         if (change == Dialogue::Change::Page || change == Dialogue::Change::Withdrawn) {
@@ -565,6 +602,7 @@ void eva_dialogue(GtkWindow *parent, shared_ptr<EvaChannel> channel, string draf
     auto v = make_shared<View>(channel);
     auto *book = gtk_notebook_new();
     auto *d = dialog(parent, "Ask Eva", 640, 620, book);
+    v->pages = GTK_NOTEBOOK(book);
     g_object_set_data(G_OBJECT(d), dialog_key, GINT_TO_POINTER(1));
     auto *chat = pad(column(10), 16);
     gtk_notebook_append_page(GTK_NOTEBOOK(book), chat, gtk_label_new("Ask Eva"));
@@ -680,6 +718,17 @@ void eva_dialogue(GtkWindow *parent, shared_ptr<EvaChannel> channel, string draf
                         v->update_session();
                     }));
     v->sources = text_view(panel, false, "Earlier exchanges sent with the latest request");
+    gtk_notebook_append_page(GTK_NOTEBOOK(book), v->session.history_widget(), gtk_label_new("Moved history"));
+    if (channel->extended() && !context.project_id.empty()) {
+        v->materials_editor = materials::materials_page(
+            buffer(v->draft), channel,
+            [weak = weak_ptr(v)](const string &question, materials::Upload &upload) {
+                auto view = weak.lock();
+                return view && view->ask_materials(question, upload);
+            });
+        gtk_notebook_append_page(GTK_NOTEBOOK(book), v->materials_editor->widget(),
+                                 gtk_label_new("Materials"));
+    }
     connect(GTK_WIDGET(d), "unrealize", [v] {
         v->closed = true;
         v->model.cancel();

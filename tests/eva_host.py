@@ -110,7 +110,9 @@ class Coordinator:
 
 FEATURES = ["withdrawal_resume_v1", "dialogue_history_v1", "voice_text_v1", "cognition_notice_v1",
             "cognition_proposal_v1", "cognition_delegation_v1", "conversation_context_v1",
-            "conversation_transfer_v1", "provider_controls_v1", "conversation_sources_v1"]
+            "conversation_transfer_v1", "provider_controls_v1", "conversation_sources_v1",
+            "memory_management_metadata_v1", "memory_confidence_v1", "workspace_context_v1",
+            "memory_typed_v1", "plan_recovery_v1", "transferred_dialogue_history_v1"]
 
 
 class Workspace(Coordinator):
@@ -148,7 +150,7 @@ class Workspace(Coordinator):
             assert set(ctx) == {"host_id", "pane_id", "project_id", "task_id", "revision"}
             assert ctx["host_id"] == self.host
             if ctx["task_id"] is not None:
-                assert ctx["task_id"].startswith("shell-") and ctx["revision"] == 3
+                assert ctx["task_id"].startswith("shell-") and ctx["revision"] == 4
             assert ctx["pane_id"].startswith("pane-") and ctx["project_id"] in {None, "temper-demo"}
             assert ctx["revision"] == self.last.get("context_observed", {}).get(
                 "context", {}).get("revision", 0) + 1
@@ -212,9 +214,19 @@ def workspace(server, proc, window, home):
     server.wait("dialogue_displayed", turn_id=turn)
     xdo("key", "Escape")
     time.sleep(.15)
-    open_panel(proc, window, "F8", "Project plans$")
+    panel = open_panel(proc, window, "F8", "Project plans$")
     server.wait("plan_catalog", context=updated)
+    # Losing access must tear down pending work and rotate the context even
+    # when the terminal, project and daemon connection have not changed.
+    server.send("dialogue_history_withdrawn", reason="desktop_locked_or_unknown")
+    fresh = dict(updated, revision=3)
+    server.wait("context_observed", context=fresh)
+    visible = xdo("search", "--all", "--onlyvisible", "--pid", str(proc.pid), "--name", ".")
+    assert panel not in visible.splitlines()
     server.send("plan_catalog", context=updated, plans=[])
+    open_panel(proc, window, "F8", "Project plans$")
+    server.wait("plan_catalog", context=fresh)
+    server.send("plan_catalog", context=fresh, plans=[])
     xdo("key", "Escape")
     time.sleep(.15)
     xdo("windowfocus", "--sync", window)
@@ -229,7 +241,7 @@ def workspace(server, proc, window, home):
     xdo("key", "Tab", "Return")
     server.wait("watch_task")
     bound = server.last["watch_task"]["context"]
-    assert bound == dict(updated, revision=3, task_id=server.last["task_observation"]["task_id"])
+    assert bound == dict(updated, revision=4, task_id=server.last["task_observation"]["task_id"])
     server.send("cognition_proposal_result", proposal_id=None, status="goal_active")
     (home / "done").touch()
     server.wait("task_observation", status="succeeded")

@@ -283,6 +283,7 @@ struct SharedResident {
                     eva_inbox_observe(current, message);
                     if (g_str_equal(json_object_get_string_member(message, "type"), "agent_handoff"))
                         eva_handoff(win, current, message, task_dir());
+                    eva_memory_observe(current, message);
                     eva_conversation_observe(current, message);
                     current->receive(message);
                 }
@@ -443,7 +444,7 @@ struct SharedResident {
     }
     bool matches_pane() const {
         auto *vte = work_target();
-        if (!channel || !vte)
+        if (!channel || !channel->active() || !vte)
             return false;
         auto &pane = workspace_pane(vte);
         auto &context = channel->context();
@@ -478,9 +479,10 @@ struct SharedResident {
         json_object_set_string_member(message, "type", "context_observed");
         json_object_set_object_member(message, "context", context.encode());
         if (link.send_workspace(message) && vte) {
-            channel = std::make_shared<EvaChannel>(std::move(context), [this](JsonObject *o) {
-                return !closing && matches_pane() && link.send_workspace(o);
-            });
+            channel = std::make_shared<EvaChannel>(
+                std::move(context),
+                [this](JsonObject *o) { return !closing && matches_pane() && link.send_workspace(o); },
+                link.extended_workspace());
         }
     }
     bool observe(const WorkspacePane &pane, const char *status, uint64_t revision) {

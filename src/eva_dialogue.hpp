@@ -2,19 +2,25 @@
 #include "eva_channel.hpp"
 #include <functional>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 
 namespace temper {
+namespace materials {
+class Upload;
+}
 void eva_dialogue(GtkWindow *parent, std::shared_ptr<EvaChannel> channel, std::string draft = {});
 
 namespace eva_dialogue_detail {
+std::optional<std::string> history_entry_text(JsonObject *entry, const EvaContext &ctx,
+                                              const std::string &scope);
 // Independent of the widget tree so that tests can supply a private in-memory
 // message sink. The sink takes ownership even when it rejects a request.
 class Dialogue {
   public:
     Dialogue(EvaContext context, std::function<bool(JsonObject *)> send);
-    bool start(const std::string &text);
+    bool start(const std::string &text, materials::Upload *upload = nullptr);
     void cancel();
     void clear_card();
     const std::string &current_turn() const { return turn; }

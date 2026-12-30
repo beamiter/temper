@@ -1,6 +1,7 @@
 #include "eva_plans.hpp"
 #include <cassert>
 #include <stdexcept>
+#include <string_view>
 
 using namespace std;
 using namespace temper;
@@ -152,6 +153,106 @@ void protocol() {
     assert(receive(result) && sent.back() == "plan_catalog");
 }
 
+void recovery() {
+    vector<shared_ptr<JsonObject>> sent;
+    auto send = [&](JsonObject *o) {
+        sent.emplace_back(o, json_object_unref);
+        return true;
+    };
+    Session legacy(source, send);
+    assert(!legacy.recovery_supported());
+    rejects([&] { legacy.claim_recovery(ticket); });
+    auto unscoped = source;
+    unscoped.project_id.clear();
+    assert(!Session(unscoped, send, true).recovery_supported());
+
+    Session plans(source, send, true);
+    auto receive = [&](JsonObject *o) {
+        g_autoptr(JsonObject) owned = o;
+        return plans.observe(o);
+    };
+    auto request = [&](const char *type) {
+        auto *o = sent.back().get();
+        assert(source.matches(o) && text(o, "type") == type);
+        if (string_view(type) == "plan_recovery_claim")
+            assert(json_object_get_size(o) == 4 && text(o, "code") == ticket);
+        else
+            assert(json_object_get_size(o) == 5 && text(o, "evidence_digest") == digest &&
+                   text(o, "plan_id") == "p");
+        auto id = text(o, "request_id");
+        assert(g_uuid_string_is_valid(id.c_str()));
+        return id;
+    };
+    auto offered = [&](const string &request_id, const EvaContext &ctx = source) {
+        auto *o = packet("plan_recovery_offer", R"({"plan_id":"p"})", ctx);
+        json_object_set_string_member(o, "request_id", request_id.c_str());
+        json_object_set_string_member(o, "code", ticket.c_str());
+        return o;
+    };
+    auto result = [](const string &key, const char *action, const char *status, const char *plan_id = "p") {
+        auto *o = packet("plan_recovery_result");
+        json_object_set_string_member(o, "request_id", key.c_str());
+        json_object_set_string_member(o, "action", action);
+        json_object_set_string_member(o, "status", status);
+        if (plan_id)
+            json_object_set_string_member(o, "plan_id", plan_id);
+        else
+            json_object_set_null_member(o, "plan_id");
+        return o;
+    };
+    assert(sent.empty() && plans.recovery_supported());
+    plans.refresh();
+    assert(receive(catalog()));
+    rejects([&] { plans.export_recovery(); });
+    rejects([&] { plans.cancel_recovery(); });
+    plans.review("p");
+    assert(receive(view()) && receive(page(0)));
+    rejects([&] { plans.export_recovery(); });
+    assert(receive(page(1)));
+    plans.export_recovery();
+    auto create = request("plan_recovery_export");
+    rejects([&] { plans.cancel_recovery(); });
+    assert(!receive(offered(create, receiver)) && !receive(offered("stale")));
+    auto *other = offered(create);
+    json_object_set_string_member(other, "plan_id", "other");
+    assert(!receive(other) && plans.busy() && plans.recovery_code().empty());
+    assert(receive(offered(create)) && plans.recovery_code() == ticket && plans.code().empty());
+
+    // A transfer's short lifetime must not expire the durable recovery code.
+    Session destination(receiver, send, true);
+    plans.offer(destination.address());
+    assert(receive(offer(1)));
+    g_usleep(3000);
+    assert(plans.tick() && plans.code().empty() && plans.recovery_code() == ticket);
+    plans.cancel_recovery();
+    auto revoke = request("plan_recovery_cancel");
+    assert(revoke != create && !receive(offered(create)));
+    assert(!receive(result(revoke, "export", "plan_recovery_cancelled")));
+    assert(!receive(result(revoke, "cancel", "plan_recovery_cancelled", "other")) && plans.busy());
+    assert(receive(result(revoke, "cancel", "plan_recovery_cancelled")));
+    assert(!plans.busy() && plans.recovery_code().empty() && plans.reviewed() == "p");
+    rejects([&] { plans.claim_recovery(string(32, 'B')); });
+    rejects([&] { plans.claim_recovery(ticket + "0"); });
+    plans.claim_recovery(ticket);
+    auto claim = request("plan_recovery_claim");
+    assert(receive(result(claim, "claim", "plan_recovery_owner_connected", nullptr)));
+    assert(plans.loaded() && !plans.busy() && plans.status().find("connected") != string::npos);
+    plans.claim_recovery(ticket);
+    auto retry = request("plan_recovery_claim");
+    assert(retry != claim && !receive(result(claim, "claim", "plan_recovered")));
+    assert(receive(result(retry, "claim", "plan_recovered")));
+    assert(text(sent.back().get(), "type") == "plan_catalog" && plans.reviewed().empty());
+    assert(receive(catalog()) && plans.loaded() && !plans.busy() && plans.catalog().size() == 1);
+    assert(!receive(result(retry, "claim", "plan_recovered")));
+
+    plans.review("p");
+    assert(receive(view()) && receive(page(0)) && receive(page(1)));
+    plans.export_recovery();
+    auto *bad = offered(request("plan_recovery_export"));
+    json_object_set_string_member(bad, "code", "bad");
+    assert(receive(bad) && plans.recovery_code().empty() && !plans.loaded());
+}
+
 GtkWidget *find(GtkWidget *root, const char *name) {
     if ((GTK_IS_BUTTON(root) && g_strcmp0(gtk_button_get_label(GTK_BUTTON(root)), name) == 0) ||
         (GTK_IS_ENTRY(root) && g_strcmp0(gtk_entry_get_placeholder_text(GTK_ENTRY(root)), name) == 0))
@@ -201,6 +302,89 @@ void gui() {
     assert(sent.size() == 2 && sent.back() == "plan_create");
     channel->invalidate();
     assert(!child(parent));
+
+    string request;
+    auto transmit = [&](JsonObject *o) {
+        sent.push_back(text(o, "type"));
+        if (json_object_has_member(o, "request_id"))
+            request = text(o, "request_id");
+        return true;
+    };
+    auto legacy = make_shared<EvaChannel>(source, transmit, false);
+    eva_plans(parent, legacy);
+    assert(!find(GTK_WIDGET(child(parent)), "Recover plan"));
+    legacy->invalidate();
+    auto modern = make_shared<EvaChannel>(source, transmit, true);
+    eva_plans(parent, modern);
+    panel = child(parent);
+    w = GTK_WIDGET(panel);
+    auto reply = [&](JsonObject *o) {
+        g_autoptr(JsonObject) owned = o;
+        modern->receive(o);
+    };
+    auto click = [](GtkWidget *root, const char *title) {
+        auto *button = find(root, title);
+        assert(button && gtk_widget_is_sensitive(button));
+        g_signal_emit_by_name(button, "clicked");
+    };
+    reply(catalog());
+    assert(!gtk_widget_is_sensitive(find(w, "Create recovery code")));
+    click(w, "Review");
+    reply(view());
+    reply(page(0));
+    reply(page(1));
+    auto count = sent.size();
+    click(w, "Create recovery code");
+    auto *late = find(GTK_WIDGET(child(panel)), "Issue code");
+    g_object_ref(late);
+    click(GTK_WIDGET(child(panel)), "Cancel");
+    g_signal_emit_by_name(late, "clicked");
+    g_object_unref(late);
+    assert(sent.size() == count);
+    click(w, "Create recovery code");
+    click(GTK_WIDGET(child(panel)), "Issue code");
+    assert(sent.back() == "plan_recovery_export");
+    auto *issued = packet("plan_recovery_offer", R"({"plan_id":"p"})");
+    json_object_set_string_member(issued, "request_id", request.c_str());
+    json_object_set_string_member(issued, "code", ticket.c_str());
+    reply(issued);
+    click(w, "Revoke recovery code");
+    assert(sent.size() == count + 1);
+    click(GTK_WIDGET(child(panel)), "Revoke code");
+    assert(sent.back() == "plan_recovery_cancel");
+    auto *revoked = packet("plan_recovery_result",
+                           R"({"plan_id":"p","action":"cancel","status":"plan_recovery_cancelled"})");
+    json_object_set_string_member(revoked, "request_id", request.c_str());
+    reply(revoked);
+    auto *input = GTK_EDITABLE(find(w, "Recovery code"));
+    assert(!gtk_widget_is_sensitive(find(w, "Recover plan")));
+    gtk_editable_set_text(input, ticket.c_str());
+    click(w, "Recover plan");
+    gtk_editable_set_text(input, string(32, 'e').c_str());
+    click(GTK_WIDGET(child(panel)), "Take control");
+    assert(sent.size() == count + 2);
+    click(w, "Recover plan");
+    click(GTK_WIDGET(child(panel)), "Take control");
+    assert(sent.back() == "plan_recovery_claim" && !*gtk_editable_get_text(input));
+    // The coordinator withdraws all sensitive surfaces together on lock.
+    // A queued confirmation must not revive an operation from this revision.
+    auto *denied = packet("plan_recovery_result",
+                          R"({"plan_id":null,"action":"claim","status":"plan_recovery_owner_connected"})");
+    json_object_set_string_member(denied, "request_id", request.c_str());
+    reply(denied);
+    gtk_editable_set_text(input, ticket.c_str());
+    click(w, "Recover plan");
+    auto *held = find(GTK_WIDGET(child(panel)), "Take control");
+    g_object_ref(held);
+    auto total = sent.size();
+    auto *withdrawal = json_object_new();
+    json_object_set_string_member(withdrawal, "type", "dialogue_history_withdrawn");
+    json_object_set_string_member(withdrawal, "reason", "desktop_locked_or_unknown");
+    reply(withdrawal);
+    assert(!modern->active() && !child(parent) && !gtk_widget_get_mapped(held));
+    g_signal_emit_by_name(held, "clicked");
+    g_object_unref(held);
+    assert(sent.size() == total);
     gtk_window_destroy(parent);
 }
 } // namespace
@@ -248,5 +432,6 @@ int main() {
             R"({"schema_version":1,"tasks":[],"tasks":[{"id":"a","role":"coding","description":"hi","dependencies":[]}]})");
     });
     protocol();
+    recovery();
     gui();
 }

@@ -53,8 +53,8 @@ struct EvaChannel::Slot {
     std::function<void(JsonObject *)> callback;
 };
 
-EvaChannel::EvaChannel(EvaContext context, std::function<bool(JsonObject *)> transmit)
-    : context_(std::move(context)), transmit_(std::move(transmit)) {
+EvaChannel::EvaChannel(EvaContext context, std::function<bool(JsonObject *)> transmit, bool extended)
+    : context_(std::move(context)), extended_(extended), transmit_(std::move(transmit)) {
 }
 EvaChannel::~EvaChannel() {
     invalidate();
@@ -91,6 +91,13 @@ void EvaChannel::listen(GtkWindow *dialog, std::function<void(JsonObject *)> on_
 void EvaChannel::receive(JsonObject *message) {
     if (!message || !active() || (json_object_has_member(message, "context") && !context_.matches(message)))
         return;
+    // A desktop withdrawal also revokes pending reviews and local snapshots.
+    // Retire all work dialogs together, including any transient confirmations.
+    // The host binds a fresh revision before accepting further requests.
+    if (equal_string(message, "type", "dialogue_history_withdrawn")) {
+        invalidate();
+        return;
+    }
     auto listeners = listeners_;
     for (auto &weak : listeners)
         if (auto slot = weak.lock(); active() && slot && slot->window && slot->callback)

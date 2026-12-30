@@ -46,7 +46,7 @@ deb: all
 # Optional two-host test. The daemon runs with a disposable profile.
 build/test-live.o: tests/live/eva.cpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
-build/eva-live: build/test-live.o build/eva_link.o build/eva_channel.o build/eva_plans.o build/eva_dialogue.o build/eva_conversation.o
+build/eva-live: build/test-live.o build/eva_link.o build/eva_channel.o build/eva_plans.o build/eva_dialogue.o build/eva_conversation.o build/eva_materials.o build/eva_materials_ui.o
 	$(CXX) $(LDFLAGS) $(filter %.o,$^) $(LDLIBS) -o $@
 check-eva-live: build/eva-live
 	bash tests/live/eva.sh "$(JCOMPANIOND)"

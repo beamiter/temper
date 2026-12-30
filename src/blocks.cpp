@@ -1,4 +1,5 @@
 #include "block_filter.hpp"
+#include "block_menu.hpp"
 #include "eva_ui.hpp"
 #include "phone.hpp"
 #include "review.hpp"
@@ -79,7 +80,9 @@ void show_pin(GtkWidget *button, bool pinned) {
     gtk_widget_set_tooltip_text(button, pinned ? "Unpin command" : "Pin command");
 }
 
-bool toggle_pin(Pane *p, int index) {
+} // namespace
+
+bool Window::toggle_pin(Pane *p, int index) {
     auto &block = p->blocks[index];
     block.pinned = !block.pinned;
     if (cards(p)) {
@@ -93,6 +96,7 @@ bool toggle_pin(Pane *p, int index) {
     return block.pinned;
 }
 
+namespace {
 // Reserve room for the latest completion, then prefer pins, newest first.
 // Compact in chronological order so retained cards keep their existing widgets.
 bool trim(Pane *p, size_t limit) {
@@ -306,6 +310,16 @@ void jump(Pane *p) {
 
 } // namespace
 
+ReviewIds block_menu::range_ids(Pane *p, std::uint64_t member) {
+    // A checked set in Review can differ from the visible keyboard or pointer
+    // selection. Only the latter owns the card menu's range actions.
+    auto *r = range(p);
+    if (!r || r->anchor >= 0 || r->ids.size() < 2 || r->start() < 0 ||
+        std::ranges::find(r->ids, member) == r->ids.end())
+        return {};
+    return r->ids;
+}
+
 ReviewIds selected_block_ids(Pane *p) {
     if (!p)
         return {};
@@ -476,10 +490,14 @@ void Window::reinput_selected() {
     auto *p = active();
     if (auto *r = range(p); r && !r->ids.empty())
         return notify("Choose one command to insert, or use Review for multiple commands");
-    if (p->index < 0 || p->index >= int(p->blocks.size()) || p->external || !p->term->alive() ||
-        p->term->busy() || !safe_history_text(p->blocks[p->index].command))
+    insert_record(p, p->index);
+}
+
+void Window::insert_record(Pane *p, int index) {
+    if (!has(p) || index < 0 || index >= int(p->blocks.size()) || p->external || !p->term->alive() ||
+        p->running || p->term->busy() || !block_menu::usable(p->blocks[index].command))
         return notify("Select a single-line command in an idle pane");
-    auto command = p->blocks[p->index].command;
+    auto command = p->blocks[index].command;
     navigate(p, -1);
     p->term->paste(command);
 }
@@ -491,8 +509,7 @@ void Window::browse(Pane *p, int selected) {
         notify("No finished commands in this pane");
         return;
     }
-    const bool privacy = p->tab->privacy;
-    if (privacy)
+    if (p->tab->privacy)
         forget_review(p);
     ReviewIds ids;
     if (selected == -2) {
@@ -510,6 +527,11 @@ void Window::browse(Pane *p, int selected) {
     else
         ids = picks(p);
 
+    review_records(p, std::move(ids), selected);
+}
+
+void Window::review_records(Pane *p, ReviewIds ids, int action) {
+    const bool privacy = p->tab->privacy;
     auto weak = std::weak_ptr(p->term);
     auto source = [this, p, weak, privacy]() -> const std::vector<Block> * {
         auto owner = weak.lock();
@@ -525,7 +547,8 @@ void Window::browse(Pane *p, int selected) {
         }
     };
     auto paste = [this, p, source](string command) {
-        if (!source() || active() != p || p->term->busy() || !safe_history_text(command)) {
+        if (!source() || active() != p || p->external || p->running || !p->term->alive() || p->term->busy() ||
+            !block_menu::usable(command)) {
             notify("Return to an idle shell to reinput a command");
             return;
         }
@@ -535,7 +558,7 @@ void Window::browse(Pane *p, int selected) {
     review(win,
            {source, remember, paste, [this](string message) { notify(std::move(message)); },
             shortcuts.contains({GDK_KEY_r, GDK_ALT_MASK}), shortcuts.contains({GDK_KEY_b, GDK_ALT_MASK})},
-           std::move(ids), selected);
+           std::move(ids), action);
 }
 
 void Window::place_card(Pane *p) {
@@ -543,6 +566,7 @@ void Window::place_card(Pane *p) {
     const bool chat = p->mode == "chat";
     auto *card = add(p->list, styled(column(4), "card"));
     auto *head = add(card, row(4));
+    setup_block_menu(p, card);
     // Resolve IDs on demand because retention may renumber the list.
     auto find = [this, p, id = b.id, weak = std::weak_ptr(p->term)]() -> int {
         auto owner = weak.lock();
@@ -584,16 +608,8 @@ void Window::place_card(Pane *p) {
                 copy(p->root, p->blocks[i].command);
         }));
     add(head, icon("edit-redo-symbolic", "Reinput without executing", [this, p, find] {
-            int i = find();
-            if (i < 0)
-                return;
-            const auto &cmd = p->blocks[i].command;
-            if (p->term->busy() || !safe_history_text(cmd)) {
-                notify("Only single-line commands can be inserted into an idle shell");
-                return;
-            }
-            navigate(p, -1);
-            p->term->paste(cmd);
+            if (int i = find(); i >= 0)
+                insert_record(p, i);
         }));
     add(head, icon("document-open-symbolic", "Review, compare and export", [this, p, find] {
             if (int i = find(); i >= 0) {

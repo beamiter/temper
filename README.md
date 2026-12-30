@@ -4,7 +4,7 @@ Temper 是用 C++20、GTK 4 和 VTE 写的 Linux 桌面终端，参考 [Anvil](h
 
 ![Temper 中的命令卡片、Git 状态与 Winter 壁纸](docs/temper.png)
 
-当前版本为 0.7.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Eva 的文件上下文和计划恢复、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
+当前版本为 0.8.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Eva 的跨应用材料同步和计划修复、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
 
 ## 构建与安装
 
@@ -42,7 +42,7 @@ make -j4
 | 筛选输出行、折叠或展开卡片 | Alt+Shift+F、Alt+Shift+O |
 | 切换书签、跳到上一个或下一个书签 | Ctrl+Shift+B、Ctrl+,、Ctrl+. |
 | 在跨块审阅中设置对比基准、比较运行结果 | Alt+B、Alt+R |
-| 为选中命令添加或取消书签、快速提取路径和网址 | Ctrl+Shift+B、Ctrl+Shift+Space |
+| 快速提取路径和网址 | Ctrl+Shift+Space |
 | Vim 工具栏、打开文件或目录 | Ctrl+Alt+I、`temper --ide PATH` |
 | SSH、工作流 | Ctrl+Shift+S、Ctrl+Shift+M |
 | Shell Agent、本地任务队列 | Ctrl+Alt+G、Ctrl+Alt+Shift+G |
@@ -50,7 +50,9 @@ make -j4
 
 在 Block 或 Chat 视图中，从一条命令的标题拖到另一条命令的标题，可按显示顺序复制或审阅多条记录。按 Alt+Shift+F 筛选当前卡片的输出行。未选中时使用最新卡片，Esc 返回提示符。按 Ctrl+Shift+G 打开审阅，单选一条记录后按 Alt+R，对比同目录下同一命令的上一次运行。也可用 Alt+B 固定基准，调整筛选后再选择另一条命令比较。
 
-卡片选中后，按 Enter 会把单条命令插入空闲 Shell。核对编辑后，再按 Enter 才运行。多选时请先打开审阅。命令文本来自 Shell 历史，可能与实际输入有差异，Ctrl+Enter 不直接运行。复制时，当前高亮的文字优先于整张卡片。
+在 Block 和 Chat 中右键点击卡片，可以复制命令或输出、切换书签、审阅、与上一次运行比较，或选择 **Insert at prompt** 回填。Unified 在可以确认命令位置的行上提供同样的操作。
+
+卡片选中后，按 Enter 会把单条命令插入空闲 Shell。长按回车只回填一次。核对编辑后，松开再按 Enter 才运行。多选时请先打开审阅。命令文本来自 Shell 历史，可能与实际输入有差异，Ctrl+Enter 不直接运行。复制时，当前高亮的文字优先于整张卡片。
 
 查找窗口的 **Preview** 可以逐处高亮打开查找时已完成的命令和输出，保留终端选区。按住 Ctrl 滚动鼠标滚轮可以独立调整顶部栏与侧栏、终端内容的字号。
 
@@ -70,7 +72,7 @@ make -j4
 
 共享模式需要图形会话的 `XDG_SESSION_ID`，只连接本机同一用户的私有套接字。交互通过 **Follow me**、**Stay here**、**Hide** 和 **Recall** 控制。**Follow mouse in this window** 让角色在当前窗口跟随鼠标。输入、选择文本或阅读历史期间会让出终端区域。窗口关闭时会等协调器确认撤回，有过授权时还需窗口系统提供已显示清空帧的时间戳。协调器离线或桌面不提供时间戳时，关闭可能一直等待。
 
-启用共享工作区后，在 **Eva → Project** 中手动设置项目 ID。在 **Ask Eva** 中发送问题。默认不带入之前的问答，在 **Conversation** 页可启用连续问答、查看本轮引用的对话或将会话移交给同项目的另一窗口。用 **Memory** 审阅记忆变更，在 **Plans** 创建依赖计划和移交控制权。运行命令时可单独授权共享该条命令的结果。**Needs you** 可查看通知和审阅任务提案。详见[共享工作区与隐私说明](docs/shared-eva.zh-CN.md)。
+启用共享工作区后，在 **Eva → Project** 中手动设置项目 ID。在 **Ask Eva** 中发送问题。默认不带入之前的问答，在 **Conversation** 页可启用连续问答、查看本轮引用的对话或将会话移交给同项目的另一窗口。要附带文件片段，在 **Materials** 页核对快照，点 **Prepare locally** 后再点 **Send once**。可在 **Memory** 管理项目、任务或全局记忆，在 **Plans** 创建依赖计划、移交控制权或签发恢复码。运行命令时可单独授权共享该条命令的结果。**Needs you** 可查看通知和审阅任务提案。详见[共享工作区与隐私说明](docs/shared-eva.zh-CN.md)。
 
 在空闲的本地 Block 窗格中按 Ctrl+Alt+G 打开 **Shell Agent**。发送前可审阅整段提示。服务返回的命令可编辑、拒绝、复制或只回填。执行时先点 **Approve & Run**，再核对命令与目录，点 **Run once**。每条命令使用当前目录中的独立 `/bin/sh`，有当前用户的文件与网络权限。它不会继承交互 Shell 的临时变量或修改当前输入行。输出上限 64 KiB，运行时限 60 秒，每项任务最多 16 轮。不会自动把结果交给模型。
 
@@ -123,6 +125,7 @@ temper --jterm-reattach --pick --filter demo
 - 默认在 `$XDG_STATE_HOME/temper` 或 `~/.local/state/temper` 下保存命令元数据与窗口布局。历史索引不保存终端输出。以空格开头或包含常见凭据标记的命令会跳过。规则可能漏掉敏感信息，需要时请设置 `command_history_enabled = false`。
 - 输出快照有大小限制。快速连续命令、全屏程序、终端重新排版或自定义提示符都可能影响捕获。导出文件可包含原始输出，分享前请检查内容。
 - AI 对话支持 OpenAI、Anthropic 与 Ollama。默认服务分别读取 `OPENAI_API_KEY` 或 `ANTHROPIC_API_KEY`，自定义地址可用 `TEMPER_AI_API_KEY`。点击 Send 后才会发送草稿和最近最多八轮对话。默认不附加命令上下文，开启 `ai_share_command_context` 后可手动加入并审阅。**Save locally** 会在本机以明文保存已完成的对话，便于搜索、归档和恢复。手动附加了命令块的对话仅保留在内存中。
+- Shared Eva 的普通发送不会附带材料。材料编辑页和问题框共用提问草稿。只有点击 **Save locally** 后，材料才以明文保存到本机 `$XDG_DATA_HOME/temper/materials` 或 `~/.local/share/temper/materials`，保存的材料不会自动载入。
 - SSH 使用系统 OpenSSH，遵循用户已有的主机配置。文件预览、笔记本和任务队列都在本机运行。
 
 ## 测试

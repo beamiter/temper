@@ -22,6 +22,7 @@ class EvaLink {
     // Enable before the first tick. Messages are borrowed during calls.
     void enable_workspace(std::function<void(JsonObject *)> receiver);
     bool workspace_ready() const;
+    bool extended_workspace() const;
     uint64_t connection_serial() const;
     const std::string &host_id() const;
     bool send_workspace(JsonObject *body);
