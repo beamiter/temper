@@ -50,6 +50,8 @@ fi
 
 Terminal::Terminal() : vte(VTE_TERMINAL(g_object_ref_sink(vte_terminal_new()))) {
     vte_terminal_set_allow_hyperlink(vte, true);
+    if (vte_get_feature_flags() & VTE_FEATURE_FLAG_SIXEL)
+        vte_terminal_set_enable_sixel(vte, true);
     vte_terminal_set_scroll_on_keystroke(vte, true);
     vte_terminal_set_scroll_on_output(vte, false);
     vte_terminal_set_mouse_autohide(vte, true);

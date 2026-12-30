@@ -45,7 +45,8 @@ void update_info(Pane *p) {
     string info = reading(p) ? "Reading history" : "Live";
     if (p->index >= 0 && p->index < int(p->blocks.size())) {
         const auto &b = p->blocks[p->index];
-        info += "   " + to_string(p->index + 1) + "/" + to_string(p->blocks.size()) + "   " + b.command;
+        info += "   " + to_string(p->index + 1) + "/" + to_string(p->blocks.size()) +
+                (b.pinned ? "   ★ " : "   ") + b.command;
     } else if (p->running) {
         info += "   Running";
     } else if (!p->blocks.empty()) {
@@ -56,6 +57,72 @@ void update_info(Pane *p) {
     if (info != gtk_label_get_text(GTK_LABEL(p->info)))
         gtk_label_set_text(GTK_LABEL(p->info), info.c_str());
     gtk_widget_set_tooltip_text(p->live, "Return to live");
+}
+
+void show_pin(GtkWidget *button, bool pinned) {
+    gtk_button_set_icon_name(GTK_BUTTON(button), pinned ? "starred-symbolic" : "non-starred-symbolic");
+    gtk_widget_set_tooltip_text(button, pinned ? "Unpin command" : "Pin command");
+}
+
+bool toggle_pin(Pane *p, int index) {
+    auto &block = p->blocks[index];
+    block.pinned = !block.pinned;
+    if (cards(p)) {
+        auto *card = gtk_widget_get_first_child(p->list);
+        for (int i = 0; card && i < index; ++i)
+            card = gtk_widget_get_next_sibling(card);
+        if (card)
+            show_pin(GTK_WIDGET(g_object_get_data(G_OBJECT(card), "temper-pin")), block.pinned);
+    }
+    update_info(p);
+    return block.pinned;
+}
+
+// Reserve room for the latest completion, then prefer pins, newest first.
+// Compact in chronological order so retained cards keep their existing widgets.
+bool trim(Pane *p, size_t limit) {
+    constexpr size_t max_bytes = 16 * 1024 * 1024;
+    auto size = [](const Block &b) { return b.command.size() + b.cwd.size() + b.output.size(); };
+    size_t count = p->blocks.size(), bytes = 0;
+    for (const auto &b : p->blocks)
+        bytes += size(b);
+    if (count <= limit && bytes <= max_bytes)
+        return false;
+
+    std::vector<bool> drop(count);
+    for (bool pinned : {false, true}) {
+        for (size_t i = 0; i + 1 < p->blocks.size() && (count > limit || bytes > max_bytes); ++i) {
+            if (p->blocks[i].pinned != pinned)
+                continue;
+            bytes -= size(p->blocks[i]);
+            --count;
+            drop[i] = true;
+        }
+    }
+
+    int selection = -1;
+    size_t dest = 0;
+    auto *card = gtk_widget_get_first_child(p->list);
+    for (size_t i = 0; i < drop.size(); ++i) {
+        auto *next = card ? gtk_widget_get_next_sibling(card) : nullptr;
+        if (drop[i]) {
+            if (card)
+                gtk_box_remove(GTK_BOX(p->list), card);
+        } else {
+            if (p->index == int(i))
+                selection = int(dest);
+            if (i != dest) {
+                p->blocks[dest] = std::move(p->blocks[i]);
+                p->rows[dest] = p->rows[i];
+            }
+            ++dest;
+        }
+        card = next;
+    }
+    p->blocks.resize(dest);
+    p->rows.resize(dest);
+    p->index = selection;
+    return true;
 }
 
 void mark_selection(Pane *p) {
@@ -132,29 +199,7 @@ void Window::complete(Pane *p, Block b, long first) {
 
     p->blocks.push_back(std::move(b));
     p->rows.push_back(first);
-    // Bound widgets and output separately. Long outputs must not multiply
-    // into hundreds of megabytes per pane, even with a large custom count.
-    constexpr size_t max_bytes = 16 * 1024 * 1024;
-    const size_t count_limit = std::clamp(cfg.max_visible_blocks, 1, 1024);
-    size_t keep = 0, bytes = 0;
-    for (auto i = p->blocks.rbegin(); i != p->blocks.rend() && keep < count_limit; ++i) {
-        bytes += i->command.size() + i->cwd.size() + i->output.size();
-        if (keep && bytes > max_bytes)
-            break;
-        ++keep;
-    }
-    size_t remove = p->blocks.size() - keep;
-    if (remove) {
-        p->blocks.erase(p->blocks.begin(), p->blocks.begin() + remove);
-        p->rows.erase(p->rows.begin(), p->rows.begin() + remove);
-        p->index = std::max(-1, p->index - int(remove));
-        for (size_t i = 0; i < remove; ++i) {
-            auto *card = gtk_widget_get_first_child(p->list);
-            if (!card)
-                break;
-            gtk_box_remove(GTK_BOX(p->list), card);
-        }
-    }
+    bool remove = trim(p, std::clamp(cfg.max_visible_blocks, 1, 1024));
     if (cards(p))
         place_card(p);
     layout(p);
@@ -172,6 +217,27 @@ void Window::complete(Pane *p, Block b, long first) {
     }
     if (active() == p)
         status_line();
+}
+
+void Window::jump_block(std::string filter, int delta) {
+    auto *p = active();
+    if (!p || p->blocks.empty())
+        return notify("No finished commands in this pane");
+    const int n = int(p->blocks.size());
+    if (filter == "toggle") {
+        const int i = p->index < 0 ? n - 1 : p->index;
+        return notify(toggle_pin(p, i) ? "Command pinned" : "Command unpinned");
+    }
+    const int step = delta < 0 ? -1 : 1;
+    const int first = delta == 0 ? 0 : p->index < 0 ? (step < 0 ? n - 1 : 0) : p->index + step;
+    for (int offset = 0; offset < n; ++offset) {
+        const int i = (first + step * offset + n) % n;
+        const auto &b = p->blocks[i];
+        if ((filter == "failed" && is_failure(b.status)) || (filter == "slow" && b.duration_ms >= 1000) ||
+            (filter == "pinned" && b.pinned))
+            return navigate(p, i);
+    }
+    notify("No " + filter + " commands in this pane");
 }
 
 void Window::navigate(Pane *p, int index) {
@@ -225,6 +291,14 @@ void Window::place_card(Pane *p) {
             std::find_if(p->blocks.begin(), p->blocks.end(), [id](const Block &x) { return x.id == id; });
         return it == p->blocks.end() ? -1 : int(it - p->blocks.begin());
     };
+    auto *pin = add(head, icon("non-starred-symbolic", "Pin command", [this, p, find] {
+                        if (int i = find(); i >= 0) {
+                            focus(p);
+                            toggle_pin(p, i);
+                        }
+                    }));
+    g_object_set_data(G_OBJECT(card), "temper-pin", pin);
+    show_pin(pin, b.pinned);
     auto *title = add(head, expand(styled(button(
                                               "",
                                               [this, p, find] {

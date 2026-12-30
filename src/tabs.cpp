@@ -1,4 +1,5 @@
 #include "files.hpp"
+#include "ide.hpp"
 #include "links.hpp"
 #include "tab_filter.hpp"
 #include "window.hpp"
@@ -97,6 +98,8 @@ Pane *Window::make_pane(Tab *tab, string mode, string dir, Strings args) {
     gtk_paned_set_resize_end_child(GTK_PANED(p->divider), false);
     gtk_paned_set_shrink_end_child(GTK_PANED(p->divider), false);
     p->term = make_shared<Terminal>();
+    if (!launch.safe && !args.empty() && args.front() == "vim")
+        gtk_box_insert_child_after(GTK_BOX(p->root), ide_toolbar(p->term, win), p->nav);
     auto *v = expand(p->term->widget(), true);
     // Draw the theme background behind the VTE glyph layer. Keeping it
     // separate leaves selected cells and applications' ANSI colors opaque.

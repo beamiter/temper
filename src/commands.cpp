@@ -1,6 +1,7 @@
 #include "diagnostics.hpp"
 #include "notebook.hpp"
 #include "quick.hpp"
+#include "remote.hpp"
 #include "tasks.hpp"
 #include "wallpaper.hpp"
 #include "window.hpp"
@@ -172,16 +173,16 @@ void Window::setup_commands() {
     });
     bind("clear_block_filter", "Go to oldest command · 最早记录", "Ctrl+Shift+N",
          [this] { navigate(active(), 0); });
-    bind("jump_to_next_failed", "Next failed command · 下一失败命令", "Ctrl+Shift+X", [this] {
-        auto *p = active();
-        int n = p->blocks.size();
-        for (int i = 1; i <= n; ++i) {
-            int idx = (p->index + i) % n;
-            if (is_failure(p->blocks[idx].status))
-                return navigate(p, idx);
-        }
-        notify("No failed commands");
-    });
+    bind("toggle_block_pinned", "Pin or unpin selected block · 书签", "Ctrl+Shift+B",
+         [this] { jump_block("toggle", 0); });
+    for (string filter : {"pinned", "slow", "failed"}) {
+        bind("filter_" + filter + "_blocks", "Oldest " + filter + " command", "",
+             [this, filter] { jump_block(filter, 0); });
+        bind("jump_to_next_" + filter, "Next " + filter + " command",
+             filter == "failed" ? "Ctrl+Shift+X" : "", [this, filter] { jump_block(filter, 1); });
+        bind("jump_to_prev_" + filter, "Previous " + filter + " command", "",
+             [this, filter] { jump_block(filter, -1); });
+    }
     bind("copy_selected_output", "Copy selected output · 复制输出", "Ctrl+Alt+Shift+C", [this] {
         auto *p = active();
         if (p->index >= 0 && p->blocks[p->index].output_available)
@@ -211,6 +212,7 @@ void Window::setup_commands() {
         bind("quick_select", "Quick Select · 快速提取", "Ctrl+Shift+Space", [this] {
             quick_select(win, active()->term->text(), active()->external || current->privacy ? "" : cwd());
         });
+        bind("remote_desktop", "Remote desktop · 远程桌面", "", [this] { remote_desktop(win); });
         bind("show_remote_picker", "Connect over SSH · 远程主机", "Ctrl+Shift+S", [this] { ssh(); });
         bind("open_workflows", "Workflows · 工作流", "Ctrl+Shift+M", [this] {
             if (current->privacy)
@@ -295,11 +297,9 @@ bool Window::key(guint keyval, GdkModifierType state) {
         return false;
     auto mods = state & gtk_accelerator_get_default_mod_mask();
     if (welcome && (keyval < GDK_KEY_Shift_L || keyval > GDK_KEY_Hyper_R)) {
-        gtk_overlay_remove_overlay(GTK_OVERLAY(workspace), welcome);
-        welcome = nullptr;
-        gtk_widget_set_opacity(stack, 1.0);
-        gtk_widget_queue_draw(wall);
-        gtk_widget_grab_focus(active()->term->widget());
+        if (!mods && welcome_key(keyval))
+            return true;
+        dismiss_welcome();
         if (keyval == GDK_KEY_Escape)
             return true;
     }

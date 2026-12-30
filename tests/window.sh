@@ -46,6 +46,9 @@ wait_for 'export TEMPER_PTY_CHECK' "$history"
 key ctrl+shift+e
 command_line 'false'
 wait_for '"exit_code":1' "$history"
+key ctrl+shift+x
+key ctrl+shift+b
+key ctrl+shift+b
 key ctrl+shift+d
 wait_for '[Node 5]' "$state"
 key ctrl+shift+z
@@ -67,5 +70,34 @@ wait_for 'restored' proof
 key ctrl+shift+w
 wait "$pid"
 pid=
+# A preview is transient until the user confirms the theme. Moving the
+# pointer aside prevents an accidental hover from changing the preview.
+settings="$XDG_CONFIG_HOME/temper/config.toml"
+printf 'show_welcome_on_startup = true\nwelcome_theme = "winter"\nwallpaper_animation = false\n' > "$settings"
+xdotool mousemove 1 1
+start --no-restore
+key Right
+key Escape
+grep -q 'winter' "$settings"
+key Right
+key Return
+wait_for 'christmas' "$settings"
+key Escape
+command_line 'echo welcome > proof'
+wait_for 'welcome' proof
+key ctrl+shift+w
+wait "$pid"
+pid=
+if command -v vim >/dev/null; then
+    printf 'sample text\n' > 'test file'
+    start --ide 'test file'
+    key i
+    xdotool type --delay 35 -- 'edited '
+    key Escape
+    command_line ':wq'
+    wait_for 'edited sample text' 'test file'
+    wait "$pid"
+    pid=
+fi
 if grep -E 'CRITICAL|assertion.*failed' "$log"; then exit 1; fi
 echo 'GTK window, nested splits, PTY preservation and shell launch passed'

@@ -4,6 +4,7 @@
 #include <array>
 #include <cerrno>
 #include <fcntl.h>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <sys/mman.h>
@@ -90,6 +91,7 @@ struct Cell {
     GPid child = 0;
     guint timer = 0;
     static inline int running = 0;
+    std::function<void(bool, bool)> on_finish{};
 
     void report(const string &value) { gtk_label_set_text(GTK_LABEL(status), value.c_str()); }
 
@@ -147,6 +149,8 @@ struct Cell {
                 close(fd);
             fd = -1;
         }
+        if (update && on_finish)
+            on_finish(!cancelled && waited > 0 && WIFEXITED(result) && WEXITSTATUS(result) == 0, cancelled);
     }
     ~Cell() { finish(true, false); }
 
@@ -214,14 +218,14 @@ struct Cell {
     }
 };
 
-void show_segment(GtkWidget *list, const NotebookSegment &s, const string &cwd, const string &shell) {
+Cell *show_segment(GtkWidget *list, const NotebookSegment &s, const string &cwd, const string &shell) {
     if (!s.code) {
         auto *title = add(list, label(s.text));
         gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_NONE);
         gtk_label_set_wrap(GTK_LABEL(title), true);
         gtk_label_set_wrap_mode(GTK_LABEL(title), PANGO_WRAP_WORD_CHAR);
         gtk_label_set_selectable(GTK_LABEL(title), true);
-        return;
+        return nullptr;
     }
     auto *box = add(list, styled(column(6), "card"));
     auto *head = add(box, row());
@@ -231,7 +235,7 @@ void show_segment(GtkWidget *list, const NotebookSegment &s, const string &cwd, 
     add(box, text_box(s.text));
     if (!s.runnable) {
         add(head, label("Display only"));
-        return;
+        return nullptr;
     }
     auto *c = new Cell{s.text, cwd, interpreter};
     g_object_set_data_full(G_OBJECT(box), "cell", c, [](gpointer p) { delete static_cast<Cell *>(p); });
@@ -247,7 +251,112 @@ void show_segment(GtkWidget *list, const NotebookSegment &s, const string &cwd, 
         c->views[i] = add(side, text_box(""));
         visible(c->views[i], false);
     }
+    return c;
 }
+
+// A batch references only the frozen cells shown for review. No re-read of
+// the file or inference of the next command from output takes place.
+struct Batch : std::enable_shared_from_this<Batch> {
+    std::vector<Cell *> cells;
+    GtkWidget *run{}, *status{};
+    bool active = false, stop_on_failure = false;
+    size_t index = 0, failures = 0;
+
+    void report(const string &message) { gtk_label_set_text(GTK_LABEL(status), message.c_str()); }
+
+    void busy(bool value) {
+        active = value;
+        gtk_widget_set_sensitive(run, !active);
+        for (auto *c : cells)
+            gtk_widget_set_sensitive(c->run, !active && !c->child);
+    }
+
+    void stop_all() {
+        active = false;
+        for (auto *c : cells)
+            c->finish(true);
+        busy(false);
+        report("Stopped");
+    }
+
+    void next() {
+        while (index < cells.size()) {
+            auto *c = cells[index];
+            report("Cell " + std::to_string(index + 1) + " of " + std::to_string(cells.size()));
+            c->start();
+            if (c->child)
+                return;
+            ++failures;
+            if (stop_on_failure) {
+                busy(false);
+                return report("Could not start cell " + std::to_string(index + 1));
+            }
+            ++index;
+        }
+        busy(false);
+        report(failures ? "Finished · " + std::to_string(failures) + " failed" : "All cells completed");
+    }
+
+    void finished(Cell *c, bool ok, bool cancelled) {
+        if (!active || cells[index] != c)
+            return;
+        if (cancelled || (!ok && stop_on_failure)) {
+            busy(false);
+            return report(string(cancelled ? "Stopped at cell " : "Failed at cell ") +
+                          std::to_string(index + 1));
+        }
+        if (!ok)
+            ++failures;
+        // Cell::finish re-enables its individual Run button.
+        gtk_widget_set_sensitive(c->run, false);
+        ++index;
+        next();
+    }
+
+    bool idle() const {
+        return !active && !cells.empty() &&
+               std::none_of(cells.begin(), cells.end(), [](Cell *c) { return c->child != 0; });
+    }
+
+    void review(GtkWindow *parent) {
+        if (!idle())
+            return report("Wait for running cells or stop them first");
+        auto *body = pad(column(10), 18);
+        auto *confirm = dialog(parent, "Review notebook commands", 680, 560, body);
+        add(body, label("Cells run in order. By default, later cells still run if a command fails."));
+        auto *list = column(10);
+        add(body, scroll(list));
+        add(list, label("Working directory", "caption"));
+        add(list, text_box(cells.front()->cwd));
+        size_t number = 0;
+        for (auto *c : cells) {
+            auto *title = add(list, label("Cell " + std::to_string(++number) + " · " + c->interpreter));
+            gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_NONE);
+            gtk_label_set_wrap(GTK_LABEL(title), true);
+            gtk_label_set_wrap_mode(GTK_LABEL(title), PANGO_WRAP_WORD_CHAR);
+            add(list, text_box(c->script));
+        }
+        auto *stop = add(body, gtk_check_button_new_with_label("Stop on first failure"));
+        auto *actions = add(body, row());
+        gtk_widget_set_halign(actions, GTK_ALIGN_END);
+        auto *cancel = add(actions, button("Cancel", [confirm] { gtk_window_destroy(confirm); }));
+        add(actions, styled(button("Run reviewed cells",
+                                   [weak = weak_from_this(), confirm, stop] {
+                                       bool halt = gtk_check_button_get_active(GTK_CHECK_BUTTON(stop));
+                                       gtk_window_destroy(confirm);
+                                       auto batch = weak.lock();
+                                       if (!batch || !batch->idle())
+                                           return;
+                                       batch->busy(true);
+                                       batch->stop_on_failure = halt;
+                                       batch->index = batch->failures = 0;
+                                       batch->next();
+                                   }),
+                            "suggested-action"));
+        gtk_window_set_focus(confirm, cancel);
+        gtk_window_present(confirm);
+    }
+};
 } // namespace
 
 std::vector<NotebookSegment> parse_notebook(const std::string &markdown) {
@@ -336,17 +445,38 @@ void notebook(GtkWindow *parent, std::string cwd, std::string file, std::string 
         return;
     }
     auto *list = pad(column(12), 18);
-    auto *d = dialog(parent, "Temper · Notebook", 760, 640, scroll(list));
+    auto *body = column(0);
+    auto *d = dialog(parent, "Temper · Notebook", 760, 640, body);
+    auto *toolbar = add(body, pad(row(), 12));
+    add(body, scroll(list));
+    auto batch = std::make_shared<Batch>();
+    batch->status = add(toolbar, expand(label("", "caption")));
+    batch->run = add(toolbar, button("Run All", [d, batch] { batch->review(d); }));
+    add(toolbar, button("Stop All", [batch] { batch->stop_all(); }));
+    connect(GTK_WIDGET(d), "unmap", [batch] {
+        batch->active = false;
+        for (auto *c : batch->cells)
+            c->finish(true, false);
+        batch->cells.clear();
+    });
     add(list, label("Review each cell before running it. Commands run locally in " + cwd, "caption"));
     try {
         auto items = parse_notebook(read_file(file));
         if (items.empty())
             add(list, label("Empty notebook"));
-        for (auto &item : items)
-            show_segment(list, item, cwd, shell);
+        for (auto &item : items) {
+            if (auto *cell = show_segment(list, item, cwd, shell)) {
+                batch->cells.push_back(cell);
+                cell->on_finish = [cell, weak = std::weak_ptr(batch)](bool ok, bool cancelled) {
+                    if (auto b = weak.lock())
+                        b->finished(cell, ok, cancelled);
+                };
+            }
+        }
     } catch (const std::exception &e) {
         add(list, label(e.what(), "bad"));
     }
+    visible(toolbar, !batch->cells.empty());
     gtk_window_present(d);
 }
 } // namespace temper

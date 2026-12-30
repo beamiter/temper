@@ -25,7 +25,7 @@ jobs:
             ca-certificates git build-essential pkg-config \
             libgtk-4-dev libvte-2.91-gtk4-dev libtomlplusplus-dev \
             libjson-glib-dev libyaml-dev libcurl4-openssl-dev libgit2-dev libpcre2-dev \
-            xvfb xauth xdotool dbus-x11 fonts-dejavu-core fonts-noto-cjk adwaita-icon-theme
+            vim xvfb xauth xdotool dbus-x11 fonts-dejavu-core fonts-noto-cjk adwaita-icon-theme
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -44,3 +44,14 @@ jobs:
           test -s "$stage/usr/share/icons/hicolor/scalable/apps/io.github.beamiter.Temper.svg"
           test -s "$stage/usr/share/metainfo/io.github.beamiter.Temper.metainfo.xml"
           test -s "$stage/usr/share/temper/workflows/find-large-files.yaml"
+      - name: Package and test installation
+        run: |
+          make deb
+          apt-get install -y --no-install-recommends ./build/temper_*.deb
+          /usr/bin/temper --version
+          /usr/bin/temper --doctor --json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: temper-debian-13-amd64
+          path: build/temper_*.deb
+          if-no-files-found: error

@@ -47,7 +47,8 @@ class Window {
     std::vector<Command> commands;
     std::map<std::pair<guint, guint>, ui::Action> shortcuts;
     Tab *current{}, *previous{};
-    std::string tab_query;
+    std::string tab_query, preview_theme;
+    GtkWidget *preview_title{};
     bool closing = false, dirty = false;
     guint timer{}, motion{};
     gint64 notice_until{}, last_tick{};
@@ -82,6 +83,7 @@ class Window {
     void confirm(std::string text, ui::Action callback);
     void complete(Pane *, Block, long);
     void navigate(Pane *, int index);
+    void jump_block(std::string filter, int delta);
     void browse(Pane *, int selected);
     void place_card(Pane *);
     void layout(Pane *);
@@ -93,6 +95,9 @@ class Window {
     void ssh();
     void ai(std::string query = {});
     void show_welcome();
+    void dismiss_welcome();
+    void preview_wallpaper(std::string);
+    bool welcome_key(guint keyval);
     void show_eva();
     void save_session();
     bool restore();

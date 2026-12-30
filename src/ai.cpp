@@ -1,3 +1,4 @@
+#include "ai_library.hpp"
 #include "window.hpp"
 #include <curl/curl.h>
 #include <json-glib/json-glib.h>
@@ -10,45 +11,10 @@
 namespace temper {
 namespace {
 using namespace ui;
+using chats::Messages;
+using chats::redact;
 using std::runtime_error;
 using std::string;
-using Messages = std::vector<std::pair<string, string>>;
-
-// Exclude whole lines rather than trying to infer where a credential ends.
-// This is a heuristic. The user can edit the exact prompt before sending it.
-string redact(const string &input) {
-    std::istringstream lines(input);
-    string result, line;
-    bool key = false, first = true;
-    while (std::getline(lines, line)) {
-        auto lower = take(g_ascii_strdown(line.c_str(), -1));
-        if (lower.find("-----begin") != string::npos && lower.find("private key") != string::npos)
-            key = true;
-        auto compact = lower;
-        std::erase_if(compact, [](char ch) { return ch == ' ' || ch == '\t' || ch == '"' || ch == '\''; });
-        bool hide = key || (line.find("://") != string::npos && line.find('@') != string::npos);
-        for (auto hint :
-             {"password=", "passwd=",     "password:",         "secret=", "secret:",        "token=",
-              "token:",    "api_key",     "api-key",           "apikey",  "authorization:", "bearer ",
-              "ghp_",      "github_pat_", "sk-proj-",          "sk-ant-", "aws_access_key", "sshpass ",
-              "curl -u ",  "cookie:",     "-----begin private"})
-            if (lower.find(hint) != string::npos || compact.find(hint) != string::npos)
-                hide = true;
-        auto prefix = lower.find("sk-");
-        if (prefix != string::npos && (prefix == 0 || !g_ascii_isalnum(lower[prefix - 1])) &&
-            lower.size() - prefix >= 18)
-            hide = true;
-        if (!first)
-            result.push_back('\n');
-        first = false;
-        result += hide ? "[redacted]" : line;
-        if (lower.find("-----end") != string::npos)
-            key = false;
-    }
-    if (input.ends_with('\n'))
-        result.push_back('\n');
-    return result;
-}
 
 struct Endpoint {
     bool anthropic = false, official = false;
@@ -149,11 +115,29 @@ struct Endpoint {
 struct Dialog {
     GtkWindow *window{};
     GtkWidget *log{}, *prompt{}, *candidate{}, *send{}, *status{};
-    Messages messages;
+    GtkWidget *navigation{}, *title{}, *cancel{}, *attach{};
+    chats::Chat chat;
+    bool attached = false;
+    std::function<bool()> valid;
+    struct Unsaved {
+        chats::Chat chat;
+        string draft;
+        bool attached, dirty = false;
+    };
+    std::vector<Unsaved> drafts;
     GCancellable *stop = g_cancellable_new();
     ~Dialog() {
         g_cancellable_cancel(stop);
         g_object_unref(stop);
+    }
+    void busy(bool active) {
+        gtk_widget_set_sensitive(navigation, !active);
+        gtk_widget_set_sensitive(prompt, !active);
+        if (attach)
+            gtk_widget_set_sensitive(attach, !active);
+        visible(cancel, active);
+        visible(send, !active);
+        gtk_widget_set_sensitive(send, !active);
     }
     void say(const string &text) { gtk_label_set_text(GTK_LABEL(status), text.c_str()); }
     void show(const string &text) {
@@ -173,7 +157,152 @@ struct Dialog {
         gtk_text_buffer_get_bounds(b, &begin, &end);
         return take(gtk_text_buffer_get_text(b, &begin, &end, false));
     }
+    void render() {
+        gtk_editable_set_text(GTK_EDITABLE(title), chat.title.c_str());
+        gtk_editable_set_text(GTK_EDITABLE(candidate), "");
+        auto *b = gtk_text_view_get_buffer(GTK_TEXT_VIEW(log));
+        gtk_text_buffer_set_text(b, "", 0);
+        for (const auto &[role, content] : chat.messages)
+            show((role == "user" ? "You\n" : "Assistant\n") + content + "\n\n");
+    }
+    void switch_to(Unsaved next) {
+        if (!valid()) {
+            say("Source unavailable");
+            return;
+        }
+        const string current = read();
+        if ((!chat.messages.empty() && chat.id.empty()) || !current.empty() || dirty) {
+            if (drafts.size() >= 50) {
+                say("Close an unsaved conversation first.");
+                return;
+            }
+            chat.title = gtk_editable_get_text(GTK_EDITABLE(title));
+            drafts.push_back({std::move(chat), current, attached, dirty});
+        }
+        chat = std::move(next.chat);
+        attached = next.attached;
+        dirty = next.dirty;
+        render();
+        draft(next.draft);
+        say(attached ? "Block context · in memory only" : "Only Save locally writes to disk.");
+    }
+    bool dirty = false;
 };
+
+void browse_chats(const std::shared_ptr<Dialog> &d) try {
+    if (!d->valid())
+        return;
+    auto saved = std::make_shared<std::vector<chats::Chat>>(chats::list());
+    auto *panel = pad(column(8), 14);
+    auto *w = dialog(d->window, "Temper · Chats", 650, 460, panel);
+    auto *head = add(panel, row());
+    auto *filter = add(head, expand(gtk_entry_new()));
+    gtk_entry_set_placeholder_text(GTK_ENTRY(filter), "Find in titles and messages");
+    auto *archived = add(head, gtk_check_button_new_with_label("Archived"));
+    auto *rows = column(6);
+    add(panel, scroll(rows));
+    auto *status = add(panel, label("Open a conversation to read it or continue chatting.", "muted"));
+    auto render = [=] {
+        clear(rows);
+        const string query = gtk_editable_get_text(GTK_EDITABLE(filter));
+        const bool archive = gtk_check_button_get_active(GTK_CHECK_BUTTON(archived));
+        if (!archive)
+            for (size_t i = 0; i < d->drafts.size(); ++i) {
+                auto &chat = d->drafts[i].chat;
+                if (!chat.matches(query))
+                    continue;
+                auto *r = add(rows, row());
+                add(r, expand(label(chat.title.empty() ? chats::initial_title(chat.messages) : chat.title)));
+                add(r, label("In memory", "muted"));
+                add(r, button("Resume", [=] {
+                        if (!d->valid())
+                            return;
+                        auto target = std::move(d->drafts.at(i));
+                        d->drafts.erase(d->drafts.begin() + i);
+                        d->switch_to(std::move(target));
+                        gtk_window_destroy(w);
+                    }));
+            }
+        for (auto &entry : *saved) {
+            if (entry.archived != archive || !entry.matches(query))
+                continue;
+            auto *chat = &entry;
+            auto *r = add(rows, row(4));
+            add(r, expand(label(chat->title)));
+            add(r, label(std::to_string(chat->messages.size() / 2) + " exchanges", "muted"));
+            if (!archive)
+                add(r, button("Open", [=] {
+                        d->switch_to({*chat, {}, false});
+                        gtk_window_destroy(w);
+                    }));
+            add(r, button(archive ? "Restore" : "Archive", [=] {
+                    if (!d->valid())
+                        return;
+                    try {
+                        auto copy = *chat;
+                        copy.archived = !copy.archived;
+                        chats::save(copy);
+                        if (d->chat.id == copy.id) {
+                            d->chat.archived = copy.archived;
+                            d->chat.modified = copy.modified;
+                            d->say(archive ? "Chat restored"
+                                           : "Restore the chat before saving more messages.");
+                        }
+                        for (auto &draft : d->drafts) {
+                            if (draft.chat.id == copy.id && draft.chat.modified == chat->modified) {
+                                draft.chat.archived = copy.archived;
+                                draft.chat.modified = copy.modified;
+                            }
+                        }
+                        gtk_window_destroy(w);
+                    } catch (const std::exception &e) {
+                        gtk_label_set_text(GTK_LABEL(status), e.what());
+                    }
+                }));
+            add(r, button("Delete", [=] {
+                    auto *confirm = pad(column(12), 16);
+                    auto *prompt = dialog(w, "Delete saved chat?", 400, 120, confirm);
+                    add(confirm, label(chat->title));
+                    add(confirm, label("This deletes the saved copy from this computer.", "muted"));
+                    auto *actions = add(confirm, row());
+                    add(actions, button("Cancel", [prompt] { gtk_window_destroy(prompt); }));
+                    add(actions, styled(button("Delete permanently",
+                                               [=] {
+                                                   if (!d->valid())
+                                                       return;
+                                                   try {
+                                                       chats::erase(*chat);
+                                                       if (d->chat.id == chat->id) {
+                                                           d->chat = {};
+                                                           d->dirty = d->attached = false;
+                                                           d->render();
+                                                           d->draft("");
+                                                           d->say("Saved chat deleted");
+                                                       }
+                                                       std::erase_if(d->drafts, [chat](const auto &draft) {
+                                                           return draft.chat.id == chat->id;
+                                                       });
+                                                       gtk_window_destroy(w);
+                                                   } catch (const std::exception &e) {
+                                                       gtk_window_destroy(prompt);
+                                                       gtk_label_set_text(GTK_LABEL(status), e.what());
+                                                   }
+                                               }),
+                                        "destructive-action"));
+                    gtk_window_present(prompt);
+                }));
+        }
+        if (!gtk_widget_get_first_child(rows))
+            add(rows, pad(label("No matching conversations", "muted"), 12));
+    };
+    connect(filter, "changed", render);
+    connect(archived, "toggled", render);
+    render();
+    gtk_window_present(w);
+    gtk_widget_grab_focus(filter);
+} catch (const std::exception &e) {
+    d->say(e.what());
+}
 
 struct Request {
     std::weak_ptr<Dialog> dialog;
@@ -224,6 +353,8 @@ struct Request {
         if (code < 200 || code >= 300)
             throw runtime_error("Provider returned HTTP " + std::to_string(code));
         reply = endpoint.parse(buffer);
+        if (!key.empty() && reply.find(key) != string::npos)
+            reply = "[redacted]";
         if (reply.empty())
             throw runtime_error("No text in provider response.");
     }
@@ -241,17 +372,28 @@ struct Request {
         auto d = req->dialog.lock();
         if (!d)
             return;
-        gtk_widget_set_sensitive(d->send, true);
-        gtk_widget_set_sensitive(d->prompt, true);
+        d->busy(false);
+        if (g_cancellable_is_cancelled(d->stop)) {
+            g_cancellable_reset(d->stop);
+            d->say("Stopped. Edit the draft or press Send to retry.");
+            return;
+        }
+        if (!d->valid()) {
+            d->say("Source unavailable");
+            return;
+        }
         if (!req->error.empty()) {
             d->say(req->error);
             return;
         }
         d->show("You\n" + req->question + "\n\nAssistant\n" + req->reply + "\n\n");
-        d->messages.emplace_back("user", req->question);
-        d->messages.emplace_back("assistant", redact(req->reply));
-        if (d->messages.size() > 16)
-            d->messages.erase(d->messages.begin(), d->messages.begin() + 2);
+        d->chat.messages.emplace_back("user", req->question);
+        d->chat.messages.emplace_back("assistant", redact(req->reply));
+        d->dirty = true;
+        if (!*gtk_editable_get_text(GTK_EDITABLE(d->title))) {
+            d->chat.title = chats::initial_title(d->chat.messages);
+            gtk_editable_set_text(GTK_EDITABLE(d->title), d->chat.title.c_str());
+        }
         d->draft("");
         gtk_widget_grab_focus(d->prompt);
         d->say("Review before inserting. No command has run.");
@@ -274,13 +416,47 @@ void Window::ai(std::string query) try {
         return !closing && original && active() && active()->term == original && !current->privacy &&
                cfg.ai_enabled && !launch.safe;
     };
+    d->valid = valid;
+    d->navigation = add(content, row());
+    add(d->navigation, button("New chat", [d] { d->switch_to({}); }));
+    add(d->navigation, button("Chats", [d] { browse_chats(d); }));
+    d->title = add(d->navigation, expand(gtk_entry_new()));
+    gtk_entry_set_placeholder_text(GTK_ENTRY(d->title), "Conversation title");
+    gtk_entry_set_max_length(GTK_ENTRY(d->title), 100);
+    add(d->navigation,
+        button(
+            "Save locally",
+            [d] {
+                if (!d->valid())
+                    return;
+                if (d->attached) {
+                    d->say("Block context stays in memory. Start a new chat to save.");
+                    return;
+                }
+                if (d->chat.archived) {
+                    d->say("Restore this archived chat first.");
+                    return;
+                }
+                try {
+                    d->chat.title = gtk_editable_get_text(GTK_EDITABLE(d->title));
+                    chats::save(d->chat);
+                    gtk_editable_set_text(GTK_EDITABLE(d->title), d->chat.title.c_str());
+                    d->dirty = false;
+                    d->say("Saved locally. Drafts stay in memory.");
+                } catch (const std::exception &e) {
+                    d->say(e.what());
+                }
+            },
+            "Save completed exchanges on this computer. Drafts and block context are excluded."));
     add(content, label(endpoint.model + "   ·   " + endpoint.url, "caption"));
+    add(content,
+        label("Send shares your draft and up to 8 recent exchanges. Unsaved chats close with this window.",
+              "muted"));
     d->log = gtk_text_view_new();
     gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(d->log), GTK_WRAP_WORD_CHAR);
     gtk_text_view_set_editable(GTK_TEXT_VIEW(d->log), false);
     add(content, scroll(d->log));
-    d->show("Send shares your draft and the last 8 exchanges with this provider.\n"
-            "The conversation is discarded when you close this window.\n\n");
+
     d->prompt = gtk_text_view_new();
     gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(d->prompt), GTK_WRAP_WORD_CHAR);
     auto *edit = add(content, scroll(d->prompt));
@@ -292,12 +468,20 @@ void Window::ai(std::string query) try {
         const auto &block =
             active()->blocks[active()->index < 0 ? active()->blocks.size() - 1 : active()->index];
         auto context = redact(block.command + "\n" + block.output.substr(0, 8192));
-        add(actions, button("Add block to draft", [this, d, context, valid] {
-                if (valid() && cfg.ai_share_command_context)
-                    d->draft(d->read() + "\n\n" + take(g_utf8_make_valid(context.c_str(), -1)));
-            }));
+        d->attach = add(actions, button("Add block to draft", [this, d, context, valid] {
+                            if (valid() && cfg.ai_share_command_context) {
+                                d->attached = true;
+                                d->draft(d->read() + "\n\n" + take(g_utf8_make_valid(context.c_str(), -1)));
+                                d->say("Block context · in memory only");
+                            }
+                        }));
     }
     d->status = add(actions, expand(label("Review your draft for sensitive data", "muted")));
+    d->cancel = add(actions, button("Stop", [d] {
+                        g_cancellable_cancel(d->stop);
+                        d->say("Stopping…");
+                    }));
+    visible(d->cancel, false);
     d->send =
         add(actions,
             styled(button("Send",
@@ -333,13 +517,22 @@ void Window::ai(std::string query) try {
                                   d->say("Invalid key format");
                                   return;
                               }
-                              Messages messages = d->messages;
+                              const auto &history = d->chat.messages;
+                              if (history.size() >= 100) {
+                                  d->say("50 exchanges reached. Start a new chat.");
+                                  return;
+                              }
+                              if (value && *value && draft.find(value) != string::npos) {
+                                  d->say("Remove the API key before sending.");
+                                  return;
+                              }
+                              Messages messages(history.end() - std::min<size_t>(history.size(), 16),
+                                                history.end());
                               messages.emplace_back("user", draft);
                               auto *request = new Request{
                                   d, endpoint, draft, endpoint.payload(messages), value ? value : "", {}, {}};
                               d->say("Waiting for response…");
-                              gtk_widget_set_sensitive(d->send, false);
-                              gtk_widget_set_sensitive(d->prompt, false);
+                              d->busy(true);
                               auto *task = g_task_new(nullptr, d->stop, Request::finish, nullptr);
                               g_task_set_task_data(task, request,
                                                    [](void *p) { delete static_cast<Request *>(p); });

@@ -38,3 +38,7 @@ clean:
 check-gui: all
 	xvfb-run -a tests/window.sh
 .PHONY: check-gui
+
+deb: all
+	bash packaging/debian.sh
+.PHONY: deb

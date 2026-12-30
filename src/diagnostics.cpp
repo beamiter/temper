@@ -79,6 +79,7 @@ void diagnostics(GtkWindow *win, const std::vector<std::unique_ptr<Tab>> &groups
                to_string(vte_terminal_get_char_width(vte)) + " × " +
                    to_string(vte_terminal_get_char_height(vte)) + " px");
         metric(focus, "Unread blocks", to_string(active->unread));
+        metric(focus, "SIXEL", vte_terminal_get_enable_sixel(vte) ? "Enabled" : "Unavailable");
     }
     auto *process = section("Process");
     metric(process, "GTK",

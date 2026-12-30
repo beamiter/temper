@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Build an installable package for Debian 13 from the same files as make install.
+set -euo pipefail
+umask 022
+cd "$(dirname "$0")/.."
+version=$(build/temper --version | cut -d ' ' -f2)
+arch=$(dpkg --print-architecture)
+staging=$(mktemp -d)
+trap 'rm -rf -- "$staging"' EXIT
+chmod 755 "$staging"
+make -s install PREFIX=/usr DESTDIR="$staging"
+strip --strip-unneeded "$staging/usr/bin/temper"
+docs="$staging/usr/share/doc/temper"
+install -d "$staging/DEBIAN" "$docs/examples"
+install -m644 README.md docs/parity.zh-CN.md "$docs/"
+install -m644 config.toml.example examples/welcome.jtnb.md "$docs/examples/"
+cat LICENSE-MIT LICENSE-APACHE > "$docs/copyright"
+cat > "$staging/DEBIAN/control" <<CONTROL
+Package: temper
+Version: $version
+Architecture: $arch
+Section: x11
+Priority: optional
+Maintainer: beamiter <beamiter@users.noreply.github.com>
+Homepage: https://github.com/beamiter/temper
+Depends: bash, adwaita-icon-theme, libgtk-4-1 (>= 4.18), libvte-2.91-gtk4-0 (>= 0.80), libpango-1.0-0, libgdk-pixbuf-2.0-0, libcairo2, libtomlplusplus3t64, libjson-glib-1.0-0, libglib2.0-0t64 (>= 2.84), libyaml-0-2, libcurl4t64, libgit2-1.9, libstdc++6 (>= 14), libgcc-s1, libc6 (>= 2.41)
+Suggests: vim, tmux, openssh-client, gvfs-backends, fonts-noto-cjk
+Description: GTK terminal with split panes and command history
+ Compare and export command output, work in multiple shells, preview
+ files, and run notebooks from one window.
+CONTROL
+dpkg-deb --root-owner-group --build "$staging" "build/temper_${version}_${arch}.deb"

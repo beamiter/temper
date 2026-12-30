@@ -12,6 +12,7 @@ struct Block {
     std::int64_t end_ms = 0, duration_ms = 0;
     std::uint64_t id = 0;
     bool output_available = true, output_truncated = false;
+    bool pinned = false;
 };
 
 bool is_interrupted(int status);

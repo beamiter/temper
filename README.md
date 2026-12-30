@@ -4,7 +4,7 @@ Temper 是用 C++20、GTK 4 和 VTE 写的 Linux 桌面终端，参考 [Anvil](h
 
 ![Temper 中的命令卡片、Git 状态与 Winter 壁纸](docs/temper.png)
 
-当前版本为 0.1.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。Shared Eva、JWM 远控、原生 Vim9 GUI 和跨应用任务协议仍有差距。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
+当前版本为 0.1.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Shared Eva、JWM 手机配对、原生 Vim9 GUI、跨应用任务协议和终端多媒体。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
 
 ## 构建与安装
 
@@ -18,11 +18,13 @@ make -j4
 ./build/temper --mode block --no-restore
 ```
 
-用 `make install PREFIX="$HOME/.local"` 安装到用户目录。桌面入口、图标、AppStream 元数据和三个示例工作流会一起安装。使用 SSH、托管会话和终端 Vim 时分别需要 `openssh-client`、`tmux`、`vim`。
+在 Debian 13 上执行 `make deb` 可在 `build/` 下生成安装包。也可以从 [GitHub Actions](https://github.com/beamiter/temper/actions/workflows/ci.yml) 中下载构建成功的 `temper-debian-13-amd64` 压缩包，解压后执行 `sudo apt install ./temper_*.deb`。
+
+用 `make install PREFIX="$HOME/.local"` 安装到用户目录。桌面入口、图标、AppStream 元数据和三个示例工作流会一起安装。使用 SSH、托管会话和终端 Vim 时分别需要 `openssh-client`、`tmux`、`vim`。只读 SFTP 浏览依赖 `gvfs-backends`，远程桌面需要带 `session` 子命令的 `jwm-remote`。
 
 ## 第一次使用
 
-打开窗口后直接输入命令。顶栏的 Shell、Unified、Block 和 Chat 按钮会在当前目录新开标签。Shell 提供普通终端，Unified 在连续滚屏中显示命令导航，Block 使用命令卡片，Chat 把命令与结果分开排列。
+打开窗口后直接输入命令。欢迎页上可以用方向键或鼠标悬停预览壁纸，按 Enter 或点击保存，按 Esc 取消预览。顶栏的 Shell、Unified、Block 和 Chat 按钮会在当前目录新开标签。Shell 提供普通终端，Unified 在连续滚屏中显示命令导航，Block 使用命令卡片，Chat 把命令与结果分开排列。
 
 | 操作 | 快捷键 |
 | --- | --- |
@@ -33,13 +35,18 @@ make -j4
 | 切换标签、上次访问的标签 | Ctrl+Tab、Ctrl+Alt+P |
 | 命令面板、历史、筛选标签 | Ctrl+Shift+P、Ctrl+Shift+H、Ctrl+Shift+L |
 | 查找、跨块审阅和导出、下一个失败命令 | Ctrl+Shift+F、Ctrl+Shift+G、Ctrl+Shift+X |
-| 快速提取路径、网址和标识符 | Ctrl+Shift+Space |
+| 为选中命令添加或取消书签、快速提取路径和网址 | Ctrl+Shift+B、Ctrl+Shift+Space |
+| Vim 工具栏、打开文件或目录 | Ctrl+Alt+I、`temper --ide PATH` |
 | SSH、工作流、本地任务队列 | Ctrl+Shift+S、Ctrl+Shift+M、Ctrl+Alt+G |
 | 设置、重新加载、诊断 | Ctrl+Shift+O、Ctrl+Shift+R、F12 |
 
 在命令面板中试试 `@within:24h exit:1`、`壁纸：极光`、`Open notebook` 和 `Review and compare command output`。历史与工作流会回填命令，按回车后才执行。标签筛选支持 `panes:2+ -is:active`、`状态：标记` 等条件。按住 Ctrl 点击终端输出中的本地路径，确认后可按行列预览文件。
 
-用 `Open notebook` 打开 [示例笔记本](examples/welcome.jtnb.md)。在本地任务队列中可以给命令添加验证步骤。逐条审阅并批准后点击启动。草稿与日志只保留到本次窗口关闭。
+用 `Open notebook` 打开[示例笔记本](examples/welcome.jtnb.md)。可以逐单元运行，也可以点击 **Run All** 核对目录和脚本后按顺序执行。默认遇到错误继续运行，勾选 **Stop on first failure** 可在第一次失败时停止。
+
+在本地任务队列中给命令添加验证步骤，逐条审阅并批准后点击启动。**Save list** 按工作目录把命令和验证步骤以明文保存到本机。重新载入后需要再次批准，运行日志与批准状态不会保存。
+
+按 Ctrl+Shift+S 选择主机，可连接交互终端或通过 **Browse files via SFTP** 浏览目录和预览文本。打开命令面板搜索 `Remote desktop` 可启动 JWM 独立查看器。默认只读，剪贴板共享关闭。关闭控制面板会断开查看器。
 
 ## 配置和诊断
 
@@ -75,7 +82,7 @@ temper --jterm-reattach --pick --filter demo
 
 - 默认在 `$XDG_STATE_HOME/temper` 或 `~/.local/state/temper` 下保存命令元数据与窗口布局。历史索引不保存终端输出。以空格开头或包含常见凭据标记的命令会跳过。规则可能漏掉敏感信息，需要时请设置 `command_history_enabled = false`。
 - 输出快照有大小限制。快速连续命令、全屏程序、终端重新排版或自定义提示符都可能影响捕获。导出文件可包含原始输出，分享前请检查内容。
-- AI 对话支持 OpenAI、Anthropic 与 Ollama。默认服务分别读取 `OPENAI_API_KEY` 或 `ANTHROPIC_API_KEY`，自定义地址可用 `TEMPER_AI_API_KEY`。点击 Send 后才会发送草稿和最近最多八轮对话。默认不附加命令上下文，开启 `ai_share_command_context` 后可手动加入并审阅。
+- AI 对话支持 OpenAI、Anthropic 与 Ollama。默认服务分别读取 `OPENAI_API_KEY` 或 `ANTHROPIC_API_KEY`，自定义地址可用 `TEMPER_AI_API_KEY`。点击 Send 后才会发送草稿和最近最多八轮对话。默认不附加命令上下文，开启 `ai_share_command_context` 后可手动加入并审阅。**Save locally** 会在本机以明文保存已完成的对话，便于搜索、归档和恢复。手动附加了命令块的对话仅保留在内存中。
 - SSH 使用系统 OpenSSH，遵循用户已有的主机配置。文件预览、笔记本和任务队列都在本机运行。
 
 ## 测试
@@ -86,7 +93,7 @@ xvfb-run -a make -j4 check
 make check-gui
 ```
 
-测试包含真实交互式 Bash、命令历史、配置与恢复、四种 Shell 补全入口、查找与提取、输出比较和导出、笔记本、工作流、壁纸及嵌套分屏。图形测试使用独立的用户目录。
+测试包含真实交互式 Bash、命令历史、配置与恢复、四种 Shell 补全入口、查找与提取、输出比较和导出、笔记本、工作流、壁纸、嵌套分屏、对话库和任务列表。SFTP 使用本地文件样例，JWM 使用模拟查看器。图形测试使用独立的用户目录。
 
 ## 许可证
 

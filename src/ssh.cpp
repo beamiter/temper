@@ -1,7 +1,6 @@
+#include "sftp.hpp"
 #include "window.hpp"
 #include <algorithm>
-#include <arpa/inet.h>
-#include <charconv>
 #include <fstream>
 #include <sstream>
 #include <toml++/toml.h>
@@ -10,36 +9,6 @@ namespace temper {
 namespace {
 using namespace ui;
 using std::string;
-using std::string_view;
-
-bool valid_port(const string &port) {
-    if (port.empty())
-        return true;
-    unsigned value = 0;
-    auto result = std::from_chars(port.data(), port.data() + port.size(), value);
-    return result.ec == std::errc{} && result.ptr == port.data() + port.size() && value && value <= 65535;
-}
-
-bool valid_target(string_view text) {
-    auto token = [](string_view s) {
-        return !s.empty() && s.front() != '-' && std::ranges::all_of(s, [](unsigned char c) {
-            return g_ascii_isalnum(c) || c == '_' || c == '-' || c == '.';
-        });
-    };
-    if (text.size() > 512 || text.find(char{}) != string_view::npos)
-        return false;
-    const auto at = text.find('@');
-    if (at != string_view::npos) {
-        if (!token(text.substr(0, at)))
-            return false;
-        text.remove_prefix(at + 1);
-    }
-    if (text.find(':') == string_view::npos)
-        return token(text);
-    in6_addr addr{};
-    return inet_pton(AF_INET6, string(text).c_str(), &addr) == 1;
-}
-
 struct Host {
     string name, target, port;
 };
@@ -70,17 +39,18 @@ std::vector<Host> hosts(const string &path) {
                     auto name = profile["name"].value_or(target);
                     if (!user.empty())
                         target = user + "@" + target;
-                    if (!valid_target(target) || !safe_history_text(name))
+                    if (!safe_history_text(name))
                         continue;
                     string port;
                     if (auto *args = profile["ssh_args"].as_array(); args && !args->empty()) {
                         if (args->size() != 2 || (*args)[0].value_or(string{}) != "-p")
                             continue;
                         port = (*args)[1].value_or(string{});
-                        if (port.empty() || !valid_port(port))
+                        if (port.empty())
                             continue;
                     }
-                    entries.push_back({name, target, port});
+                    if (sftp::root_uri(target, port))
+                        entries.push_back({name, target, port});
                 }
             }
         } catch (const toml::parse_error &) {
@@ -103,7 +73,7 @@ std::vector<Host> hosts(const string &path) {
         while (entries.size() < 512 && input >> alias) {
             if (alias.size() > 1 && alias.front() == '"' && alias.back() == '"')
                 alias = alias.substr(1, alias.size() - 2);
-            if (valid_target(alias) && alias.find('@') == string::npos && unique.insert(alias).second)
+            if (sftp::root_uri(alias, {}) && alias.find('@') == string::npos && unique.insert(alias).second)
                 entries.push_back({alias, alias, {}});
         }
     }
@@ -157,13 +127,19 @@ void Window::ssh() {
             visible(w, take(g_utf8_casefold(title, -1)).find(query) != string::npos);
         }
     });
-    auto accept = [this, d, target, port, hint] {
+    auto open = [this, d, target, port, hint](bool files) {
         string address = gtk_editable_get_text(GTK_EDITABLE(target));
         string number = gtk_editable_get_text(GTK_EDITABLE(port));
-        if (!valid_target(address))
+        if (!sftp::root_uri(address, {}))
             return gtk_label_set_text(GTK_LABEL(hint), "Enter [user@]host, an alias, or an IPv6 address.");
-        if (!valid_port(number))
+        if (!sftp::root_uri(address, number))
             return gtk_label_set_text(GTK_LABEL(hint), "Enter a port from 1 to 65535 or leave it blank.");
+        if (files) {
+            if (!g_strv_contains(g_vfs_get_supported_uri_schemes(g_vfs_get_default()), "sftp"))
+                return gtk_label_set_text(GTK_LABEL(hint),
+                                          "SFTP needs the GVfs SFTP backend (gvfs-backends).");
+            return sftp::browse(d, address, number);
+        }
         auto ssh_path = take(g_find_program_in_path("ssh"));
         if (ssh_path.empty())
             return gtk_label_set_text(GTK_LABEL(hint), "Install the OpenSSH client to connect.");
@@ -175,9 +151,14 @@ void Window::ssh() {
         if (!closing && active())
             new_tab("shell", cwd(), std::move(args));
     };
+    auto accept = [open] { open(false); };
     connect(target, "activate", accept);
     connect(port, "activate", accept);
-    add(body, styled(button("Connect in new tab", accept), "suggested-action"));
+    auto *actions = add(body, row());
+    add(actions, expand(button(
+                     "Browse files via SFTP", [open] { open(true); },
+                     "Read-only access via the system file manager")));
+    add(actions, expand(styled(button("Connect in new tab", accept), "suggested-action")));
     gtk_window_present(d);
     gtk_widget_grab_focus(target);
 }

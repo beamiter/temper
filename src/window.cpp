@@ -371,7 +371,8 @@ void Window::background() {
         [](GtkDrawingArea *, cairo_t *cr, int w, int h, gpointer user) {
             auto &self = *static_cast<Window *>(user);
             if (self.cfg.workspace_wallpaper || self.welcome)
-                draw_wallpaper(cr, self.cfg.welcome_theme, w, h, self.seconds, self.mouse_x, self.mouse_y);
+                draw_wallpaper(cr, self.preview_theme.empty() ? self.cfg.welcome_theme : self.preview_theme,
+                               w, h, self.seconds, self.mouse_x, self.mouse_y);
         },
         this, nullptr);
     auto *move = gtk_event_controller_motion_new();
