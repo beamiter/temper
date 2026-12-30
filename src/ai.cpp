@@ -621,14 +621,17 @@ void Window::ai(std::string query, bool shell_agent) try {
     if (cfg.ai_share_command_context && !active()->blocks.empty() && !active()->external) {
         const auto &block =
             active()->blocks[active()->index < 0 ? active()->blocks.size() - 1 : active()->index];
-        auto context = redact(block.command + "\n" + block.output.substr(0, 8192));
-        d->attach = add(actions, button("Add block to draft", [this, d, context, valid] {
-                            if (valid() && cfg.ai_share_command_context) {
-                                d->attached = true;
-                                d->draft(d->read() + "\n\n" + take(g_utf8_make_valid(context.c_str(), -1)));
-                                d->say("Block context · in memory only");
-                            }
-                        }));
+        if (!block.private_record) {
+            auto context = redact(block.command + "\n" + block.output.substr(0, 8192));
+            d->attach =
+                add(actions, button("Add block to draft", [this, d, context, valid] {
+                        if (valid() && cfg.ai_share_command_context) {
+                            d->attached = true;
+                            d->draft(d->read() + "\n\n" + take(g_utf8_make_valid(context.c_str(), -1)));
+                            d->say("Block context · in memory only");
+                        }
+                    }));
+        }
     }
     d->status = add(actions, expand(label("Review your draft for sensitive data", "muted")));
     d->cancel = add(actions, button("Stop", [d] {

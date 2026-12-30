@@ -4,7 +4,7 @@ Temper 是用 C++20、GTK 4 和 VTE 写的 Linux 桌面终端，参考 [Anvil](h
 
 ![Temper 中的命令卡片、Git 状态与 Winter 壁纸](docs/temper.png)
 
-当前版本为 0.8.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Eva 的跨应用材料同步和计划修复、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
+当前版本为 0.9.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Eva 的跨应用材料同步和计划修复、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
 
 ## 构建与安装
 
@@ -39,6 +39,7 @@ make -j4
 | 在选中卡片后移动或扩选 | ↑、↓ 移动，Shift+↑、Shift+↓ 扩选或缩回 |
 | 复制选中文字或卡片、只复制卡片输出 | Ctrl+Shift+C、Ctrl+Alt+Shift+C |
 | 将选中的单条命令放入提示符、返回实时输入 | Enter、Esc |
+| 从空闲窗格删除高亮的卡片、撤销最近一次删除 | Delete、命令面板中的 Undo clear |
 | 筛选输出行、折叠或展开卡片 | Alt+Shift+F、Alt+Shift+O |
 | 切换书签、跳到上一个或下一个书签 | Ctrl+Shift+B、Ctrl+,、Ctrl+. |
 | 在跨块审阅中设置对比基准、比较运行结果 | Alt+B、Alt+R |
@@ -54,9 +55,15 @@ make -j4
 
 卡片选中后，按 Enter 会把单条命令插入空闲 Shell。长按回车只回填一次。核对编辑后，松开再按 Enter 才运行。多选时请先打开审阅。命令文本来自 Shell 历史，可能与实际输入有差异，Ctrl+Enter 不直接运行。复制时，当前高亮的文字优先于整张卡片。
 
-查找窗口的 **Preview** 可以逐处高亮打开查找时已完成的命令和输出，保留终端选区。按住 Ctrl 滚动鼠标滚轮可以独立调整顶部栏与侧栏、终端内容的字号。
+按 Ctrl+Shift+F 并选择 **Preview** 可查找打开窗口时已完成的命令和输出。预览保留终端原有选区。在搜索框没有选中文字时，按 Ctrl+Shift+C 复制当前匹配所在的整行。按 Alt+M 复制所有命中行，同一行的多处匹配只复制一次。按 Alt+K 查看同一段命令或输出中前后各两行，Alt+C 复制上下文，Esc 返回。私密标签禁用这些复制操作。
 
-命令面板可交换、均分窗格，也可以移动标签、折叠输出和撤销清除。**Undo clear** 只保留本窗格最近一次清除或删除，完成下一条命令、切换私密状态或关闭窗格时失效。审阅面板保留非私密窗格中的勾选，选中两条可直接比较。支持导出所选记录或当前窗格的全部保留记录，单个文件上限 8 MiB。
+按 Ctrl+Shift+H 打开历史，或在命令面板里输入 `@`。当前窗格的命令优先，随后是后台读入的本地历史。同一命令只显示一次。每页最多 120 条，按 Alt+Page Down 查看更早的记录，Alt+Page Up 返回较新的记录。
+
+按住 Ctrl 滚动鼠标滚轮可以独立调整顶部栏与侧栏、终端内容的字号。
+
+在空闲的 Block 和 Chat 窗格中，按 Delete 或从右键菜单删除高亮卡片。多选后可一次删除和撤销。该操作仅移除窗格中的卡片，本地历史文件仍然保留。**Undo clear** 只保留本窗格最近一次清除或删除，完成下一条命令、切换私密状态或关闭窗格时失效。审阅面板保留非私密窗格中的勾选，选中两条可直接比较。支持导出所选记录或当前窗格的全部保留记录，单个文件上限 8 MiB。
+
+**分享前先预览。** 在 Ctrl+Shift+G 的审阅窗口中勾选 1 至 64 条记录，点击 **Preview export…**，选择 Markdown 或 JSON。默认 **Redacted** 会遮盖工作目录和常见敏感信息。**Commands** 只保留经过脱敏的命令和退出码。**Original** 显示原文，允许保存，禁用报告复制。脱敏可能有遗漏，分享前请逐页核对。直接点击 **Export Markdown**、**Export JSON** 或导出整个窗格都会写入原文。
 
 用 `temper --ide PATH` 或 Ctrl+Alt+I 打开 Vim 9 时，GTK/Pango 会绘制普通缓冲区的文本、语法颜色和光标。输入和保存仍交给 Vim。可绘制水平和垂直分屏、折叠行、水平滚动及可视模式选区。遇到弹窗或不支持的窗口设置，整个编辑区自动切回 VTE。在 Shell 手动运行 `vim` 不会启用这层绘制。
 
@@ -64,7 +71,7 @@ make -j4
 
 在命令面板中试试 `@within:24h exit:1`、`壁纸：极光`、`Open notebook` 和 `Review and compare command output`。历史与工作流会回填命令，按回车后才执行。若原窗格已关闭、切换或忙碌，工作流会保留已填参数并显示原因。标签筛选支持 `panes:2+ -is:active`、`状态：标记` 等条件。按住 Ctrl 点击终端输出中的本地路径，确认后可按行列预览文件。
 
-在本地 Shell 中从文件树点击 `.jtnb.md` 文件（后缀不区分大小写），也可用 `Open notebook` 打开[示例笔记本](examples/welcome.jtnb.md)。每个单元都在笔记本所在目录单独运行。可以逐单元运行，也可以点击 **Run All** 核对目录和脚本后按顺序执行。默认遇到错误继续运行，勾选 **Stop on first failure** 可在第一次失败时停止。
+在本地 Shell 中从文件树点击 `.jtnb.md` 文件（后缀不区分大小写），也可用 `Open notebook` 打开[示例笔记本](examples/welcome.jtnb.md)。Shell 代码块可用至少三个反引号或波浪号包围，结尾要使用同种符号且长度不少于开头。每个单元都在笔记本所在目录单独运行。可以逐单元运行，也可以点击 **Run All** 核对目录和脚本后按顺序执行。默认遇到错误继续运行，勾选 **Stop on first failure** 可在第一次失败时停止。
 
 在命令面板搜索 **Saved windows**，可查看未被其他窗口占用的 Temper 布局并在新窗口恢复。要导入已有窗口，按 Ctrl+Shift+P 搜索 `Import Anvil` 或 `导入窗口布局`，选择快照后点击 **Preview**。核对标签、分屏和目录，点 **Open local tabs** 追加到当前窗口。原始快照保持不变。导入只启动新的本地 Shell，远程会话和正在运行的程序不会一同迁移。
 
@@ -123,6 +130,7 @@ temper --jterm-reattach --pick --filter demo
 ## 数据与隐私
 
 - 默认在 `$XDG_STATE_HOME/temper` 或 `~/.local/state/temper` 下保存命令元数据与窗口布局。历史索引不保存终端输出。以空格开头或包含常见凭据标记的命令会跳过。规则可能漏掉敏感信息，需要时请设置 `command_history_enabled = false`。
+- 命令面板中的 **Toggle private title** 隐藏标签标题和页脚路径。执行期间处于私密状态的命令不写入 Temper 历史，取消私密后仍从 `@` 历史排除。审阅中标有 **Private** 的记录不能导出。整个窗格含有私密记录时，可仅勾选普通记录导出。Shell 自身的历史文件和终端滚屏仍由 Shell 和终端管理，显式复制文本也会进入系统剪贴板。
 - 输出快照有大小限制。快速连续命令、全屏程序、终端重新排版或自定义提示符都可能影响捕获。导出文件可包含原始输出，分享前请检查内容。
 - AI 对话支持 OpenAI、Anthropic 与 Ollama。默认服务分别读取 `OPENAI_API_KEY` 或 `ANTHROPIC_API_KEY`，自定义地址可用 `TEMPER_AI_API_KEY`。点击 Send 后才会发送草稿和最近最多八轮对话。默认不附加命令上下文，开启 `ai_share_command_context` 后可手动加入并审阅。**Save locally** 会在本机以明文保存已完成的对话，便于搜索、归档和恢复。手动附加了命令块的对话仅保留在内存中。
 - Shared Eva 的普通发送不会附带材料。材料编辑页和问题框共用提问草稿。只有点击 **Save locally** 后，材料才以明文保存到本机 `$XDG_DATA_HOME/temper/materials` 或 `~/.local/share/temper/materials`，保存的材料不会自动载入。

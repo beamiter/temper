@@ -7,26 +7,46 @@
 namespace temper {
 namespace {
 using namespace ui;
+using Slice = SearchPreview::Slice;
 
 struct Find {
     std::weak_ptr<Terminal> source;
+    std::function<bool()> available;
     GtkWidget *entry{}, *sensitive{}, *wrap{}, *message{}, *badge{};
     guint timeout = 0;
     std::string count;
     SearchPreview snapshot;
     GtkWidget *preview{}, *preview_box{}, *location{};
+    GtkWidget *actions{}, *context_button{}, *copy_context{}, *hint{};
     GtkTextView *view{};
     GtkTextTag *highlight{};
     GtkTextMark *mark{};
     std::size_t current = 0;
     std::size_t shown = std::string::npos;
-    bool native_search = false;
+    bool native_search = false, context = false, closed = false, private_tab = false;
+    bool copy_key{}, all_key{}, context_key{}, excerpt_key{};
 
     explicit Find(const std::vector<Block> &blocks) : snapshot(blocks) {}
+    ~Find() {
+        if (!closed)
+            close();
+    }
 
     bool previewing() const { return gtk_check_button_get_active(GTK_CHECK_BUTTON(preview)); }
-    void clear_preview() {
+    void advise(const std::string &text) {
+        gtk_label_set_text(GTK_LABEL(hint), text.c_str());
+        gtk_widget_set_tooltip_text(hint, text.c_str());
+    }
+    void set_context(bool enabled) {
+        context = enabled;
+        visible(copy_context, enabled);
+        gtk_button_set_label(GTK_BUTTON(context_button), enabled ? "Back" : "Context");
         shown = std::string::npos;
+    }
+    void clear_preview() {
+        set_context(false);
+        gtk_widget_set_sensitive(actions, false);
+        advise("");
         current = 0;
         gtk_text_buffer_set_text(gtk_text_view_get_buffer(view), "", 0);
         gtk_label_set_text(GTK_LABEL(location), "");
@@ -36,31 +56,109 @@ struct Find {
         const auto &hit = hits[current];
         const auto &document = snapshot.documents()[hit.document];
         auto *buffer = gtk_text_view_get_buffer(view);
-        if (shown != hit.document) {
-            gtk_text_buffer_set_text(buffer, document.text.data(), document.text.size());
-            shown = hit.document;
+        SearchPreview::Excerpt excerpt;
+        if (context) {
+            excerpt = snapshot.extract(current, Slice::context);
+            if (!excerpt.error.empty())
+                set_context(false);
         }
+        if (context)
+            gtk_text_buffer_set_text(buffer, excerpt.text.c_str(), -1);
+        else if (shown != hit.document)
+            gtk_text_buffer_set_text(buffer, document.text.data(), document.text.size());
+        shown = hit.document;
         GtkTextIter first, last;
         gtk_text_buffer_get_bounds(buffer, &first, &last);
         gtk_text_buffer_remove_tag(buffer, highlight, &first, &last);
-        gtk_text_buffer_get_iter_at_offset(buffer, &first, hit.begin);
-        gtk_text_buffer_get_iter_at_offset(buffer, &last, hit.end);
+        if (context) {
+            gtk_text_buffer_get_iter_at_line(buffer, &first, excerpt.before);
+            last = first;
+            gtk_text_iter_forward_to_line_end(&last);
+        } else {
+            gtk_text_buffer_get_iter_at_offset(buffer, &first, hit.begin);
+            gtk_text_buffer_get_iter_at_offset(buffer, &last, hit.end);
+        }
         gtk_text_buffer_apply_tag(buffer, highlight, &first, &last);
         gtk_text_buffer_move_mark(buffer, mark, &first);
         gtk_text_view_scroll_to_mark(view, mark, 0.1, false, 0, 0);
         auto description = "Record #" + std::to_string(document.id) +
                            (document.output ? "   ·   Output" : "   ·   Command") +
                            (document.truncated ? " (truncated)" : "") + "   ·   Line " +
-                           std::to_string(gtk_text_iter_get_line(&first) + 1) + "   ·   Frozen snapshot";
+                           std::to_string(hit.line + 1) +
+                           (context ? "   ·   Context" : "   ·   Frozen snapshot");
         if (snapshot.missing())
             description += "   ·   " + std::to_string(snapshot.missing()) + " outputs unavailable";
         gtk_label_set_text(GTK_LABEL(location), description.c_str());
+        gtk_widget_set_tooltip_text(location, description.c_str());
+        gtk_widget_set_sensitive(actions, true);
+        if (!excerpt.error.empty())
+            advise(excerpt.error);
+        else if (private_tab || document.private_record)
+            advise("Clipboard actions are disabled for private records.");
+        else if (excerpt.omitted)
+            advise("Incomplete edge lines omitted. Text is unredacted.");
+        else
+            advise(context ? "Unredacted context · Esc to return"
+                           : "Unredacted text · Copy up to 500 retained lines and 64 KiB");
         report("Preview: " + std::to_string(current + 1) + " of " + std::to_string(hits.size()));
     }
 
-    ~Find() {
+    bool ready() {
+        if (closed || !previewing() || timeout || shown == std::string::npos)
+            return false;
+        if (!available()) {
+            clear_preview();
+            advise("The original pane is no longer available.");
+            return false;
+        }
+        return true;
+    }
+    void toggle_context() {
+        if (ready()) {
+            set_context(!context);
+            paint();
+        }
+    }
+    void copy_lines(Slice slice) {
+        if (!ready() || private_tab || (slice == Slice::context && !context))
+            return;
+        if (snapshot.documents()[shown].private_record)
+            return advise("Clipboard actions are disabled for private records.");
+        auto part = snapshot.extract(current, slice);
+        if (!part.error.empty())
+            return advise(part.error);
+        copy(hint, part.text);
+        advise("Copied " + std::to_string(part.lines) +
+               (part.lines == 1 ? " retained line" : " retained lines") + " · Unredacted");
+    }
+    bool action_key(guint key, GdkModifierType mods) {
+        if (closed || !previewing())
+            return false;
+        key = gdk_keyval_to_lower(key);
+        auto mask = mods & gtk_accelerator_get_default_mod_mask();
+        if ((!mask && key == GDK_KEY_Escape && context) ||
+            (mask == GDK_ALT_MASK && key == GDK_KEY_k && context_key))
+            toggle_context();
+        else if (mask == GDK_ALT_MASK && key == GDK_KEY_m && all_key)
+            copy_lines(Slice::matches);
+        else if (mask == GDK_ALT_MASK && key == GDK_KEY_c && excerpt_key && context)
+            copy_lines(Slice::context);
+        else if (mask == (GDK_CONTROL_MASK | GDK_SHIFT_MASK) && key == GDK_KEY_c && copy_key) {
+            int start, end;
+            if (gtk_editable_get_selection_bounds(GTK_EDITABLE(entry), &start, &end)) {
+                if (!private_tab && available())
+                    copy(entry, take(gtk_editable_get_chars(GTK_EDITABLE(entry), start, end)));
+            } else
+                copy_lines(context ? Slice::context : Slice::line);
+        } else
+            return false;
+        return true;
+    }
+    void close() {
+        closed = true;
         if (timeout)
             g_source_remove(timeout);
+        timeout = 0;
         if (native_search) {
             if (auto terminal = source.lock())
                 vte_terminal_search_set_regex(terminal->vte, nullptr, 0);
@@ -73,6 +171,8 @@ struct Find {
     }
 
     void changed() {
+        if (closed)
+            return;
         if (previewing()) {
             clear_preview();
             report("Searching…");
@@ -91,13 +191,17 @@ struct Find {
     }
 
     void prepare() {
+        if (closed)
+            return;
         if (timeout) {
             g_source_remove(timeout);
             timeout = 0;
         }
         auto terminal = source.lock();
-        if (!terminal)
-            return report("The source pane closed");
+        if (!terminal || !available()) {
+            clear_preview();
+            return report("The source pane is unavailable");
+        }
         std::string input = gtk_editable_get_text(GTK_EDITABLE(entry));
         bool regex = input.size() >= 2 && input.front() == '/' && input.back() == '/';
         visible(badge, regex);
@@ -165,16 +269,22 @@ struct Find {
     }
 
     void step(bool previous) {
+        if (closed)
+            return;
         if (timeout) {
             prepare();
             if (!previous)
                 return;
         }
         auto terminal = source.lock();
-        if (!terminal)
-            return report("The source pane closed");
+        if (!terminal || !available()) {
+            clear_preview();
+            return report("The source pane is unavailable");
+        }
         bool loop = gtk_check_button_get_active(GTK_CHECK_BUTTON(wrap));
         if (previewing()) {
+            if (!ready())
+                return;
             auto n = snapshot.hits().size();
             if (n == 0)
                 return;
@@ -195,12 +305,29 @@ struct Find {
 
 void Window::search() {
     using namespace ui;
+    auto *pane = active();
+    if (!has(pane))
+        return;
     auto *body = pad(column(10), 14);
     auto *d = dialog(win, "Find in terminal", 520, -1, body);
-    auto *state = new Find(active()->blocks);
-    state->source = active()->term;
-    g_object_set_data_full(G_OBJECT(d), "temper-find", state,
-                           [](gpointer data) { delete static_cast<Find *>(data); });
+    auto state = std::make_shared<Find>(pane->blocks);
+    state->source = pane->term;
+    state->private_tab = pane->tab->privacy;
+    state->available = [this, pane, weak = state->source, privacy = state->private_tab] {
+        auto owner = weak.lock();
+        return owner && has(pane) && active() == pane && pane->term == owner && pane->tab->privacy == privacy;
+    };
+    // The Copy command has its own lambda. Compare with the effective binding
+    // so assigning Ctrl+Shift+C to another command also releases it here.
+    auto binding = shortcuts.find({GDK_KEY_c, GDK_CONTROL_MASK | GDK_SHIFT_MASK});
+    if (binding != shortcuts.end())
+        for (const auto &command : commands)
+            if (command.id == "copy")
+                state->copy_key = binding->second.target_type() == command.run.target_type();
+    state->all_key = !shortcuts.contains({GDK_KEY_m, GDK_ALT_MASK});
+    state->context_key = !shortcuts.contains({GDK_KEY_k, GDK_ALT_MASK});
+    state->excerpt_key = !shortcuts.contains({GDK_KEY_c, GDK_ALT_MASK});
+    connect(GTK_WIDGET(d), "unrealize", [state] { state->close(); });
     auto *line = add(body, row());
     auto *e = state->entry = add(line, expand(gtk_entry_new()));
     gtk_entry_set_placeholder_text(GTK_ENTRY(e), "Find text or /pattern/");
@@ -235,13 +362,36 @@ void Window::search() {
     state->mark = gtk_text_buffer_create_mark(buffer, nullptr, &start, true);
     auto *area = add(state->preview_box, scroll(GTK_WIDGET(state->view)));
     gtk_widget_set_size_request(area, -1, 220);
+    auto *actions = state->actions = add(state->preview_box, row());
+    auto *one = add(actions, button(
+                                 "Copy match", [state] { state->copy_lines(Slice::line); },
+                                 state->copy_key ? "Copy this line · Ctrl+Shift+C" : "Copy this line"));
+    auto *all = add(actions, button(
+                                 "Copy matches", [state] { state->copy_lines(Slice::matches); },
+                                 state->all_key ? "Copy each matching line once · Alt+M"
+                                                : "Copy each matching line once"));
+    state->context_button =
+        add(actions, button(
+                         "Context", [state] { state->toggle_context(); },
+                         state->context_key ? "Show nearby lines · Alt+K" : "Show nearby lines"));
+    state->copy_context =
+        add(actions, button(
+                         "Copy context", [state] { state->copy_lines(Slice::context); },
+                         state->excerpt_key ? "Copy displayed lines · Alt+C" : "Copy displayed lines"));
+    for (auto *item : {one, all, state->copy_context})
+        gtk_widget_set_sensitive(item, !state->private_tab);
+    state->hint = add(state->preview_box, label("", "caption"));
+    state->clear_preview();
     visible(state->preview_box, false);
     connect(state->preview, "toggled", [state, d] {
+        if (state->closed)
+            return;
         visible(state->preview_box, state->previewing());
-        gtk_window_set_default_size(d, 520, state->previewing() ? 380 : -1);
+        gtk_window_set_default_size(d, 520, state->previewing() ? 460 : -1);
         state->prepare();
-        gtk_widget_grab_focus(state->entry);
-        gtk_editable_set_position(GTK_EDITABLE(state->entry), -1);
+        // Auto-selecting the query can take ownership of the terminal's
+        // primary selection. Leave any deliberate query selection intact.
+        gtk_entry_grab_focus_without_selecting(GTK_ENTRY(state->entry));
     });
     connect(e, "changed", [state] { state->changed(); });
     connect(e, "activate", [state] { state->step(false); });
@@ -251,6 +401,8 @@ void Window::search() {
     g_signal_connect(keys, "key-pressed",
                      G_CALLBACK(+[](GtkEventControllerKey *, guint key, guint, GdkModifierType mods,
                                     Find *state) -> gboolean {
+                         if (state->action_key(key, mods))
+                             return true;
                          bool previous = mods & GDK_SHIFT_MASK;
                          if (key == GDK_KEY_F3 ||
                              (previous && (key == GDK_KEY_Return || key == GDK_KEY_KP_Enter))) {
@@ -259,7 +411,7 @@ void Window::search() {
                          }
                          return false;
                      }),
-                     state);
+                     state.get());
     gtk_widget_add_controller(GTK_WIDGET(d), keys);
     gtk_window_present(d);
     gtk_widget_grab_focus(e);

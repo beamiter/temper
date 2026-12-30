@@ -254,7 +254,6 @@ void Window::setup_block_menu(Pane *p, GtkWidget *card) {
                      return notify("Previous run no longer available");
                  review_records(p, {earlier, id}, review_compare);
              });
-        item("insert", "Insert at prompt", safe, [this, p](int i) { insert_record(p, i); });
         if (auto ids = block_menu::range_ids(p, id); !ids.empty()) {
             auto chosen = [p, id, ids]() -> int {
                 if (block_menu::range_ids(p, id) != ids || resolve_selection(&p->blocks, ids).empty())
@@ -276,6 +275,26 @@ void Window::setup_block_menu(Pane *p, GtkWidget *card) {
                 review_records(p, ids, -1);
             });
         }
+        if (card_id) {
+            auto ids = block_menu::deletion_targets(p, id);
+            if (!ids.empty()) {
+                auto title =
+                    ids.size() == 1 ? "Delete block" : "Delete " + std::to_string(ids.size()) + " blocks";
+                item("delete", title.c_str(), true, [this, p, id, ids, resolve](int) {
+                    // Let GTK finish closing the menu before removing its host.
+                    later([this, p, id, ids, resolve] {
+                        if (resolve() < 0)
+                            return;
+                        if (block_menu::deletion_targets(p, id) != ids || !block_menu::remove_records(p, ids))
+                            return notify("Selection changed. Nothing deleted.");
+                        layout(p);
+                        gtk_widget_grab_focus(p->term->widget());
+                        notify(block_menu::undo_hint);
+                    });
+                });
+            }
+        }
+        item("insert", "Insert at prompt", safe, [this, p](int i) { insert_record(p, i); });
         gtk_widget_insert_action_group(host, "temper-record", G_ACTION_GROUP(actions));
         return menu;
     });

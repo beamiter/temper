@@ -1,4 +1,5 @@
 #include "block_filter.hpp"
+#include "block_menu.hpp"
 #include "review.hpp"
 #include "window.hpp"
 #include <algorithm>
@@ -24,7 +25,58 @@ ReviewIds record_ids(Pane *pane) {
         ids.push_back(b.id);
     return ids;
 }
+void save_folds(Pane *p, Removed &undo) {
+    auto *card = gtk_widget_get_first_child(p->list);
+    for (auto &block : p->blocks) {
+        if (!card)
+            break;
+        if (auto state = block_filter_state(card))
+            undo.filters[block.id] = std::move(*state);
+        else
+            undo.filters.erase(block.id);
+        auto *label = gtk_widget_get_last_child(card);
+        if (label && GTK_IS_LABEL(label) && !gtk_widget_get_visible(label))
+            undo.collapsed.insert(block.id);
+        else
+            undo.collapsed.erase(block.id);
+        card = gtk_widget_get_next_sibling(card);
+    }
+}
 } // namespace
+
+bool block_menu::remove_records(Pane *p, const ReviewIds &ids) {
+    if (!p || ids.empty() || p->blocks.size() != p->rows.size() || resolve_selection(&p->blocks, ids).empty())
+        return false;
+    unordered_set<uint64_t> selected(ids.begin(), ids.end());
+    clear_block_selection(p);
+    // One undo snapshot covers the entire removal. Keep surviving widgets
+    // in place, including any open filters and their text selections.
+    auto undo = make_unique<Removed>();
+    undo->privacy = p->tab->privacy;
+    save_folds(p, *undo);
+    undo->blocks = move(p->blocks);
+    undo->rows = move(p->rows);
+    p->blocks.clear();
+    p->rows.clear();
+    auto *card = gtk_widget_get_first_child(p->list);
+    for (size_t i = 0; i < undo->blocks.size(); ++i) {
+        auto *next = card ? gtk_widget_get_next_sibling(card) : nullptr;
+        const auto &b = undo->blocks[i];
+        if (selected.contains(b.id)) {
+            if (card)
+                gtk_box_remove(GTK_BOX(p->list), card);
+        } else {
+            p->blocks.push_back(b);
+            p->rows.push_back(undo->rows[i]);
+        }
+        card = next;
+    }
+    p->unread = 0;
+    undo->remaining = record_ids(p);
+    g_object_set_data_full(G_OBJECT(p->root), undo_key, undo.release(),
+                           [](gpointer ptr) { delete static_cast<Removed *>(ptr); });
+    return true;
+}
 
 void Window::edit_blocks(const string &action) {
     auto *p = active();
@@ -32,23 +84,6 @@ void Window::edit_blocks(const string &action) {
         return;
     bool cards = p->mode == "block" || p->mode == "chat";
     auto *owner = G_OBJECT(p->root);
-    auto save_folds = [p](Removed &undo) {
-        auto *card = gtk_widget_get_first_child(p->list);
-        for (auto &block : p->blocks) {
-            if (!card)
-                break;
-            if (auto state = block_filter_state(card))
-                undo.filters[block.id] = std::move(*state);
-            else
-                undo.filters.erase(block.id);
-            auto *label = gtk_widget_get_last_child(card);
-            if (label && GTK_IS_LABEL(label) && !gtk_widget_get_visible(label))
-                undo.collapsed.insert(block.id);
-            else
-                undo.collapsed.erase(block.id);
-            card = gtk_widget_get_next_sibling(card);
-        }
-    };
     auto restore_card = [this, p, cards](const Removed &undo) {
         if (!cards)
             return;
@@ -66,7 +101,7 @@ void Window::edit_blocks(const string &action) {
         if (!undo || undo->privacy != current->privacy || record_ids(p) != undo->remaining)
             return notify("No recent clear to undo in this pane");
         clear_block_selection(p);
-        save_folds(*undo);
+        save_folds(p, *undo);
         clear(p->list);
         p->blocks.clear();
         p->rows = move(undo->rows);
@@ -88,36 +123,10 @@ void Window::edit_blocks(const string &action) {
     if (!all && selected.empty())
         return notify("Select a command or check records in Review");
     if (action == "clear_blocks" || action == "delete_selected_blocks") {
-        if (p->blocks.size() != p->rows.size())
-            return;
-        clear_block_selection(p);
-        // A single undo record belongs to this pane. It never resurrects
-        // evicted history after another command has finished.
-        auto undo = make_unique<Removed>();
-        undo->privacy = current->privacy;
-        save_folds(*undo);
-        undo->blocks = move(p->blocks);
-        undo->rows = move(p->rows);
-        p->blocks.clear();
-        p->rows.clear();
-        clear(p->list);
-        if (!all) {
-            for (size_t i = 0; i < undo->blocks.size(); ++i) {
-                const auto &b = undo->blocks[i];
-                if (selected.contains(b.id))
-                    continue;
-                p->blocks.push_back(b);
-                p->rows.push_back(undo->rows[i]);
-                restore_card(*undo);
-            }
-        }
-        p->unread = 0;
-        undo->remaining = record_ids(p);
-        g_object_set_data_full(owner, undo_key, undo.release(),
-                               [](gpointer ptr) { delete static_cast<Removed *>(ptr); });
+        if (!block_menu::remove_records(p, all ? record_ids(p) : ids))
+            return notify("Selection no longer available");
         layout(p);
-        notify("Cleared from this pane · Undo clear is available until the next command");
-        return;
+        return notify(block_menu::undo_hint);
     }
     if (!cards)
         return notify("Output folding requires Block or Chat mode");

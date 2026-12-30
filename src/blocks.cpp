@@ -320,6 +320,55 @@ ReviewIds block_menu::range_ids(Pane *p, std::uint64_t member) {
     return r->ids;
 }
 
+ReviewIds block_menu::deletion_targets(const std::vector<Block> &records, int active, const ReviewIds &range,
+                                       std::uint64_t clicked) {
+    if (clicked && retained(records, clicked) < 0)
+        return {};
+    if (range.empty()) {
+        if (clicked)
+            return {clicked};
+        if (active < 0 || active >= int(records.size()) || retained(records, records[active].id) != active)
+            return {};
+        return {records[active].id};
+    }
+    // A stale range must never silently turn into a single-card deletion.
+    auto items = resolve_selection(&records, range);
+    if (items.size() < 2 || !range.front())
+        return {};
+    auto first = items.front() - records.data();
+    if (active != first && active != first + int(items.size()) - 1)
+        return {};
+    for (size_t i = 0; i < items.size(); ++i)
+        if (!range[i] || items[i] != items.front() + i || items[i]->id != range[i])
+            return {};
+    if (clicked && std::ranges::find(range, clicked) == range.end())
+        return {clicked};
+    return range;
+}
+
+ReviewIds block_menu::deletion_targets(Pane *p, std::uint64_t clicked) {
+    if (!p || !cards(p) || p->running || p->external || !p->term->alive() || p->term->busy() ||
+        !gtk_widget_get_mapped(p->feed))
+        return {};
+    auto *r = range(p);
+    if (!r || r->anchor >= 0)
+        return {};
+    if (!clicked) {
+        // A hidden or scrolled-away highlight must not steal Delete from VTE.
+        if (p->index < 0 || vte_terminal_get_has_selection(p->term->vte))
+            return {};
+        auto *card = gtk_widget_get_first_child(p->list);
+        for (int i = 0; card && i < p->index; ++i)
+            card = gtk_widget_get_next_sibling(card);
+        graphene_rect_t bounds;
+        if (!card || !gtk_widget_get_mapped(card) || !gtk_widget_has_css_class(card, "selected") ||
+            !gtk_widget_compute_bounds(card, p->feed, &bounds) || bounds.origin.y + bounds.size.height <= 0 ||
+            bounds.origin.y >= gtk_widget_get_height(p->feed))
+            return {};
+    }
+    return deletion_targets(p->blocks, p->index, r->ids, clicked);
+}
+
 ReviewIds selected_block_ids(Pane *p) {
     if (!p)
         return {};
@@ -345,9 +394,10 @@ void Window::complete(Pane *p, Block b, long first) {
     if (!has(p))
         return;
     p->running = p->term->busy();
+    b.private_record |= p->tab->privacy;
     eva_command_finished(workspace, p->term->widget(), b.id, b.status,
                          !closing && !launch.safe && cfg.eva_companion_enabled && cfg.ai_enabled &&
-                             !p->external && !p->tab->privacy);
+                             !p->external && !b.private_record);
     if (b.command.empty()) {
         layout(p);
         return;
@@ -357,7 +407,7 @@ void Window::complete(Pane *p, Block b, long first) {
         ++p->unread;
     else
         p->unread = 0;
-    if (cfg.command_history_enabled && !launch.safe && !p->tab->privacy)
+    if (cfg.command_history_enabled && !launch.safe && !b.private_record)
         History(cfg.command_history_path).append(b);
     if (cfg.notify_long_blocks && b.duration_ms >= cfg.notify_long_block_threshold_ms &&
         (!gtk_window_is_active(win) || active() != p) && !launch.safe &&
@@ -370,7 +420,8 @@ void Window::complete(Pane *p, Block b, long first) {
     }
 
     g_object_set_data(G_OBJECT(p->root), "temper-last-clear", nullptr);
-    phone_completed(win, p->term.get(), b);
+    if (!b.private_record)
+        phone_completed(win, p->term.get(), b);
     p->blocks.push_back(std::move(b));
     p->rows.push_back(first);
     bool remove = trim(p, std::clamp(cfg.max_visible_blocks, 1, 1024));
@@ -557,7 +608,8 @@ void Window::review_records(Pane *p, ReviewIds ids, int action) {
     };
     review(win,
            {source, remember, paste, [this](string message) { notify(std::move(message)); },
-            shortcuts.contains({GDK_KEY_r, GDK_ALT_MASK}), shortcuts.contains({GDK_KEY_b, GDK_ALT_MASK})},
+            shortcuts.contains({GDK_KEY_r, GDK_ALT_MASK}), shortcuts.contains({GDK_KEY_b, GDK_ALT_MASK}),
+            privacy},
            std::move(ids), action);
 }
 

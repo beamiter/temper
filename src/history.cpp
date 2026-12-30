@@ -1,4 +1,5 @@
 #include "history.hpp"
+#include "history_page.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -451,11 +452,57 @@ void update(const string &path, string_view record) {
 }
 } // namespace
 
+HistoryPage::HistoryPage(const std::vector<Block> &pane) {
+    std::unordered_set<string_view> seen;
+    for (auto i = pane.rbegin(); i != pane.rend(); ++i) {
+        if (i->private_record || private_command(i->command) || !seen.insert(i->command).second)
+            continue;
+        auto cwd = i->cwd.size() <= 16384 && safe_history_text(i->cwd) ? i->cwd : string{};
+        records.push_back({i->command, {}, std::move(cwd), i->status, i->end_ms});
+    }
+}
+void HistoryPage::append(std::vector<Block> persisted) {
+    std::unordered_set<string_view> seen;
+    for (auto &row : records)
+        seen.insert(row.command);
+    // History::load already returns one metadata record per distinct command.
+    for (auto &row : persisted)
+        if (!seen.contains(row.command))
+            records.push_back(std::move(row));
+}
+std::vector<const Block *> HistoryPage::matches(string_view query, int64_t now) {
+    std::vector<const Block *> result;
+    next = 0;
+    for (size_t index = starts.back(); index < records.size(); ++index) {
+        if (!match_history(records[index], query, now))
+            continue;
+        if (result.size() == page_size) {
+            next = index;
+            break;
+        }
+        result.push_back(&records[index]);
+    }
+    return result;
+}
+bool HistoryPage::move(bool older) {
+    if (older) {
+        if (!next)
+            return false;
+        starts.push_back(next);
+    } else {
+        if (starts.size() == 1)
+            return false;
+        starts.pop_back();
+    }
+    next = 0;
+    return true;
+}
+
 History::History(string path) : path_(std::move(path)) {
 }
 
 void History::append(const Block &b) {
-    if (!path_.empty() && !private_command(b.command))
+    if (!path_.empty() && !b.private_record && !private_command(b.command))
         update(path_, serialize(b));
 }
 

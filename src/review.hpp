@@ -29,6 +29,7 @@ struct ReviewContext {
     std::function<void(ReviewIds)> remember;
     std::function<void(std::string)> paste, notify;
     bool compare_key_bound = false, baseline_key_bound = false;
+    bool private_tab = false;
 };
 
 std::string compare_outputs(const Block &before, const Block &after);

@@ -40,6 +40,10 @@ int main() {
     check(mkdtemp(scratch.data()), "mkdtemp");
     auto path = scratch + "/history.jsonl";
     History h(path);
+    auto secret = b;
+    secret.private_record = true;
+    h.append(secret);
+    check(!fs::exists(path), "private records stay in memory");
     h.append(b);
     Block other{"echo \"工作\\\\目录\"", "hidden", "/tmp", 0, now, 1};
     h.append(other);

@@ -1,3 +1,4 @@
+#include "history_page.hpp"
 #include "wallpaper.hpp"
 #include "window.hpp"
 #include "workflows.hpp"
@@ -75,12 +76,64 @@ string wallpaper_action(string_view key) {
 struct Picker {
     GtkWindow *dialog{};
     GtkWidget *entry{}, *list{}, *scroller{}, *hint{}, *copy_controls{};
-    std::optional<std::vector<Block>> history;
+    std::optional<HistoryPage> history;
+    GtkWidget *newer{}, *older{};
+    bool loading = false, browsing = false;
     std::vector<Hit> hits;
-    std::function<bool()> valid_source;
+    std::function<bool()> valid_source, history_allowed;
     std::function<void()> populate;
     bool alt_d = true, copy_key = true;
 
+    void load_history(const std::vector<Block> &blocks, const string &path) {
+        history.emplace(blocks);
+        if (path.empty())
+            return;
+        struct Read {
+            GWeakRef dialog{};
+            string path;
+            std::vector<Block> rows;
+            ~Read() { g_weak_ref_clear(&dialog); }
+        };
+        loading = true;
+        auto *job = new Read;
+        g_weak_ref_init(&job->dialog, dialog);
+        job->path = path;
+        g_autoptr(GTask) task = g_task_new(
+            nullptr, nullptr,
+            [](GObject *, GAsyncResult *result, gpointer) {
+                auto *job = static_cast<Read *>(g_task_get_task_data(G_TASK(result)));
+                g_autoptr(GtkWindow) win = GTK_WINDOW(g_weak_ref_get(&job->dialog));
+                if (!win || !gtk_widget_get_realized(GTK_WIDGET(win)))
+                    return;
+                auto *picker = static_cast<Picker *>(g_object_get_data(G_OBJECT(win), "temper-picker"));
+                if (!picker)
+                    return;
+                picker->loading = false;
+                if (!picker->history_allowed()) {
+                    if (picker->browsing)
+                        picker->render();
+                    return;
+                }
+                auto *row = gtk_list_box_get_selected_row(GTK_LIST_BOX(picker->list));
+                int index = row ? gtk_list_box_row_get_index(row) : 0;
+                picker->history->append(std::move(job->rows));
+                if (picker->browsing)
+                    picker->render(index);
+            },
+            nullptr);
+        g_task_set_task_data(task, job, [](gpointer data) { delete static_cast<Read *>(data); });
+        g_task_run_in_thread(task, [](GTask *task, gpointer, gpointer data, GCancellable *) {
+            auto *job = static_cast<Read *>(data);
+            job->rows = History(job->path).load(10000);
+            g_task_return_boolean(task, true);
+        });
+    }
+    void change_page(bool forward) {
+        if (!browsing)
+            return;
+        if (!history_allowed() || (history && history->move(forward)))
+            render();
+    }
     const Hit *selected() const {
         auto *row = gtk_list_box_get_selected_row(GTK_LIST_BOX(list));
         if (!row)
@@ -95,8 +148,8 @@ struct Picker {
         const auto *hit = selected();
         if (!hit || !hit->block)
             return;
-        if (!valid_source())
-            return message("Source unavailable or private");
+        if (!history_allowed())
+            return render();
         auto &text = directory ? hit->block->cwd : hit->block->command;
         if (!safe_history_text(text) || (directory && !g_path_is_absolute(text.c_str())))
             return message("No usable directory for this command");
@@ -110,10 +163,16 @@ struct Picker {
         const size_t index = gtk_list_box_row_get_index(row);
         if (index >= hits.size() || !hits[index].run)
             return;
-        // Destroying the dialog also frees this picker.
+        // A shell can exit while the palette is open. Never redirect an
+        // already rendered action to the pane that replaced it.
+        auto allowed = hits[index].block ? history_allowed : valid_source;
+        if (!allowed())
+            return render();
+        // Destroying the dialog frees this picker and may move focus.
         auto action = hits[index].run;
         gtk_window_destroy(dialog);
-        action();
+        if (allowed())
+            action();
     }
 
     void select(int index) {
@@ -130,6 +189,10 @@ struct Picker {
 
     gboolean key(guint key, GdkModifierType state) {
         const auto mods = state & gtk_accelerator_get_default_mod_mask();
+        if (browsing && mods == GDK_ALT_MASK && (key == GDK_KEY_Page_Up || key == GDK_KEY_Page_Down)) {
+            change_page(key == GDK_KEY_Page_Down);
+            return true;
+        }
         if (mods == GDK_ALT_MASK && key == GDK_KEY_d && alt_d) {
             copy_record(true);
             return true;
@@ -158,7 +221,8 @@ struct Picker {
         return true;
     }
 
-    void render() {
+    void render(int selected_index = 0) {
+        browsing = false;
         gtk_list_box_remove_all(GTK_LIST_BOX(list));
         hits.clear();
         message("↑ ↓   Select      Enter   Open      Esc   Cancel");
@@ -181,14 +245,16 @@ struct Picker {
             gtk_list_box_row_set_selectable(empty, false);
             gtk_list_box_row_set_activatable(empty, false);
         }
-        select(0);
-        gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroller)), 0);
+        select(selected_index);
+        if (!selected_index)
+            gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroller)), 0);
     }
 };
 } // namespace
 
 void Window::palette(std::string query) {
-    if (!active())
+    auto *pane = active();
+    if (!has(pane))
         return;
     auto *p = new Picker;
     auto *box = pad(column(10), 14);
@@ -204,20 +270,28 @@ void Window::palette(std::string query) {
     auto *foot = add(box, row());
     p->hint = add(foot, expand(label("", "muted")));
     p->copy_controls = add(foot, row());
+    p->newer = add(p->copy_controls, icon("go-previous-symbolic", "Newer matches · Alt+Page Up",
+                                          [p] { p->change_page(false); }));
+    p->older = add(p->copy_controls,
+                   icon("go-next-symbolic", "Older matches · Alt+Page Down", [p] { p->change_page(true); }));
     add(p->copy_controls, button("Copy command", [p] { p->copy_record(false); }));
     add(p->copy_controls, button("Directory", [p] { p->copy_record(true); }, "Copy directory · Alt+D"));
     p->alt_d = !shortcuts.contains({GDK_KEY_d, GDK_ALT_MASK});
     p->copy_key = !cfg.keybindings.contains("copy");
 
     const auto now = g_get_real_time() / 1000;
-    std::weak_ptr<Terminal> source = active()->term;
-    auto valid = [this, source] {
+    std::weak_ptr<Terminal> source = pane->term;
+    auto valid = [this, pane, source, privacy = pane->tab->privacy] {
         auto original = source.lock();
-        return original && !closing && active() && active()->term == original;
+        return original && has(pane) && active() == pane && pane->term == original &&
+               pane->tab->privacy == privacy;
     };
-    p->valid_source = [this, valid] { return valid() && !current->privacy && !launch.safe; };
-    auto paste = [this, source, valid](string cmd) {
-        if (!valid() || current->privacy || launch.safe || !safe_history_text(cmd)) {
+    p->valid_source = valid;
+    p->history_allowed = [this, valid] {
+        return valid() && !current->privacy && !launch.safe && cfg.command_history_enabled;
+    };
+    auto paste = [this, source, allowed = p->history_allowed](string cmd) {
+        if (!allowed() || !safe_history_text(cmd)) {
             notify("Cannot insert this command here");
             return;
         }
@@ -232,36 +306,38 @@ void Window::palette(std::string query) {
 
     auto insert = workflow_target(
         source, [this] { return !launch.safe && !closing && has(active()) ? active() : nullptr; });
-    p->populate = [this, p, now, valid, paste, insert] {
-        if (!valid())
+    p->populate = [this, p, now, paste, insert] {
+        if (!p->valid_source())
             return p->message("Source pane is no longer active");
         string input = gtk_editable_get_text(GTK_EDITABLE(p->entry));
         input.erase(0, input.find_first_not_of(" \t"));
         auto &rows = p->hits;
         if (input.starts_with('@')) {
-            if (!p->valid_source() || !cfg.command_history_enabled)
+            if (!p->history_allowed())
                 return p->message("History unavailable in this pane");
             if (input.size() > 65530)
                 return p->message("History query too long");
+            p->browsing = true;
             if (!p->history)
-                p->history = History(cfg.command_history_path).load(10000);
-            for (auto &block : *p->history) {
-                if (!match_history(block, input, now))
-                    continue;
+                p->load_history(active()->blocks, cfg.command_history_path);
+            auto &history = *p->history;
+            for (auto *match : history.matches(input, now)) {
+                const auto &block = *match;
                 string detail = block.status < 0 ? "Unknown" : "Exit " + std::to_string(block.status);
                 if (!block.cwd.empty())
                     detail += "   ·   " + block.cwd;
                 rows.push_back({block.command, detail, relative_age(block.end_ms, now),
                                 [paste, text = block.command] { paste(text); }, &block});
-                if (rows.size() >= 120)
-                    break;
             }
+            gtk_widget_set_sensitive(p->newer, history.number() > 1);
+            gtk_widget_set_sensitive(p->older, history.has_older());
             visible(p->copy_controls, !rows.empty());
-            p->message("Enter   Insert for editing");
+            p->message("Page " + std::to_string(history.number()) +
+                       (p->loading ? "   ·   Reading history…" : "   ·   Enter to insert"));
             return;
         }
         if (input.starts_with(':') || input.starts_with('?')) {
-            if (!p->valid_source())
+            if (current->privacy || launch.safe)
                 return p->message("Unavailable in this pane");
             auto text = input.substr(1);
             if (input[0] == ':') {
@@ -293,17 +369,7 @@ void Window::palette(std::string query) {
             int score = scene ? 5 : std::max(rank(term, cmd.title), rank(term, cmd.id));
             if (!score)
                 continue;
-            auto run = cmd.run;
-            if (cmd.id == "open_workflows") {
-                // The source can disappear between rendering and activation.
-                run = [this, valid, run] {
-                    if (valid())
-                        run();
-                    else if (!closing)
-                        notify("The original terminal is no longer available or active.");
-                };
-            }
-            rows.push_back({cmd.title, {}, cmd.keys, std::move(run), nullptr, score});
+            rows.push_back({cmd.title, {}, cmd.keys, cmd.run, nullptr, score});
         }
         if (launch.safe || !action.empty())
             return;
@@ -332,7 +398,11 @@ void Window::palette(std::string query) {
                      p);
     gtk_widget_add_controller(GTK_WIDGET(p->dialog), keys);
     gtk_editable_set_text(GTK_EDITABLE(p->entry), query.c_str());
-    connect(p->entry, "changed", [p] { p->render(); });
+    connect(p->entry, "changed", [p] {
+        if (p->history)
+            p->history->reset();
+        p->render();
+    });
     p->render();
     gtk_window_present(p->dialog);
     gtk_widget_grab_focus(p->entry);

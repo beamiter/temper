@@ -13,6 +13,23 @@ int main() {
     records[2].id = 10;
     records[2].command = "printf tail";
     records[2].output = "tail";
+    using Ids = std::vector<std::uint64_t>;
+    auto targets = [&](int active, const Ids &range = {}, std::uint64_t clicked = 0) {
+        return block_menu::deletion_targets(records, active, range, clicked);
+    };
+    // No keyboard selection is distinct from a right-click on a card.
+    assert(targets(-1).empty());
+    assert(targets(-1, {}, 7) == Ids{7});
+    assert(targets(2) == Ids{10});
+    assert(targets(2, {}, 7) == Ids{7});
+    Ids two{22, 10};
+    assert(targets(2, two) == two && targets(1, two) == two);
+    assert(targets(1, two, 10) == two);
+    assert(targets(1, two, 7) == Ids{7});
+    // Refuse lost records, reversed or noncontiguous ranges and stale edges.
+    assert(targets(2, two, 999).empty() && targets(0, two).empty());
+    assert(targets(1, {10, 22}).empty() && targets(0, {7, 10}).empty());
+    assert(targets(0, {7, 999}, 7).empty() && targets(0, {7, 7}).empty());
     std::vector<long> starts{1, 4, 5};
     std::vector<std::string> rows{"test $ " + records[0].command + "\n",
                                   "alpha\n",
@@ -52,6 +69,7 @@ int main() {
     assert(hit(0) == -1);
     records[0].output_available = true;
     records[1].id = 7;
+    assert(targets(0).empty() && targets(-1, {}, 7).empty());
     assert(hit(1) == -1 && block_menu::retained(records, 7) == -1);
     records[1].id = 22;
     starts.pop_back();

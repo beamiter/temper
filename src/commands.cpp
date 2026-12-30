@@ -1,5 +1,6 @@
 #include "agent_cli.hpp"
 #include "block_filter.hpp"
+#include "block_menu.hpp"
 #include "diagnostics.hpp"
 #include "eva_ui.hpp"
 #include "key_aliases.hpp"
@@ -191,6 +192,7 @@ void Window::setup_commands() {
     });
     bind("toggle_tab_privacy", "Toggle private title · 私密标题", "", [this] {
         for (auto &p : current->panes) {
+            p->term->mark_running_private();
             g_object_set_data(G_OBJECT(p->root), "temper-last-clear", nullptr);
             clear_block_selection(p.get());
         }
@@ -447,8 +449,11 @@ void Window::setup_commands() {
              });
     for (int n = 1; n <= 9; ++n)
         shortcuts[binding("Ctrl+" + to_string(n))] = [this, n] { cycle(0, n); };
-    shortcuts[binding("Ctrl+Tab")] = [this] { cycle(1); };
-    shortcuts[binding("Ctrl+Shift+Tab")] = [this] { cycle(-1); };
+    // Rebinding or disabling an action also releases its secondary chord.
+    if (!overridden.contains("next_tab"))
+        shortcuts[binding("Ctrl+Tab")] = [this] { cycle(1); };
+    if (!overridden.contains("prev_tab"))
+        shortcuts[binding("Ctrl+Shift+Tab")] = [this] { cycle(-1); };
     for (bool custom : {false, true})
         for (auto &cmd : commands) {
             if (cmd.keys.empty() || custom != overridden.contains(cmd.id))
@@ -491,6 +496,26 @@ bool Window::key(guint keyval, guint code, GdkModifierType state) {
     auto *pane = active();
     bool at_cards = (pane->mode == "block" || pane->mode == "chat") && !pane->term->busy() &&
                     !pane->running && !pane->blocks.empty();
+    if (!mods && (keyval == GDK_KEY_Delete || keyval == GDK_KEY_KP_Delete)) {
+        auto custom = cfg.keybindings.find("delete_selected_blocks");
+        bool card_delete = custom == cfg.keybindings.end()
+                               ? found == shortcuts.end()
+                               : found != shortcuts.end() && binding(custom->second) == found->first;
+        if (card_delete) {
+            if (!at_cards || gtk_window_get_focus(win) != pane->term->widget())
+                return false;
+            auto ids = block_menu::deletion_targets(pane);
+            if (ids.empty())
+                return false;
+            // As for Enter, do not pass repeats to the next selection or the live prompt.
+            card_enter.claim(keyval, code);
+            if (block_menu::remove_records(pane, ids)) {
+                layout(pane);
+                notify(block_menu::undo_hint);
+            }
+            return true;
+        }
+    }
     if (found == shortcuts.end() && at_cards && gtk_window_get_focus(win) == pane->term->widget()) {
         if (pane->index >= 0) {
             if (!mods && keyval == GDK_KEY_Escape) {

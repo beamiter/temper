@@ -29,13 +29,35 @@ bool runnable(const NotebookSegment &s) {
     if (s.text.empty())
         return false;
     for (auto p = s.text.c_str(); *p; p = g_utf8_next_char(p)) {
-        if (!safe_char(g_utf8_get_char(p)))
+        // Review must also catch invisible spaces, fillers and variation selectors
+        // that Unicode does not classify as format controls.
+        auto c = g_utf8_get_char(p);
+        if (!safe_char(c) || (c > 0x7f && g_unichar_isspace(c)) || c == 0x034f ||
+            (c >= 0x115f && c <= 0x1160) || (c >= 0x17b4 && c <= 0x17b5) || (c >= 0x180b && c <= 0x180f) ||
+            (c >= 0x2060 && c <= 0x206f) || c == 0x3164 || (c >= 0xfe00 && c <= 0xfe0f) || c == 0xffa0 ||
+            (c >= 0xfff0 && c <= 0xfff8) || (c >= 0xe0000 && c <= 0xe0fff))
             return false;
     }
     for (auto name : {"", "bash", "sh", "shell", "fish", "zsh", "pwsh", "powershell"})
         if (s.language == name)
             return true;
     return false;
+}
+
+// Match the first whitespace-delimited language token, without treating any
+// remaining notebook metadata as interpreter arguments.
+std::string_view first_word(std::string_view info) {
+    auto space = [](const char *p) {
+        auto c = g_utf8_get_char(p);
+        return g_unichar_isspace(c) || c == '\v' || c == 0x85;
+    };
+    auto start = info.data(), end = start + info.size();
+    while (start != end && space(start))
+        start = g_utf8_next_char(start);
+    auto p = start;
+    while (p != end && !space(p))
+        p = g_utf8_next_char(p);
+    return info.substr(start - info.data(), p - start);
 }
 
 string read_file(const string &file) {
@@ -377,42 +399,59 @@ std::vector<NotebookSegment> parse_notebook(const std::string &markdown) {
         throw std::runtime_error("Expected UTF-8 up to 1 MiB");
     std::vector<NotebookSegment> result;
     std::istringstream input(markdown);
-    NotebookSegment pending;
-    std::string line;
-    size_t cells = 0, fence = 0;
-    auto emit = [&] {
-        if (pending.code || !pending.text.empty())
-            result.push_back(std::move(pending));
-        pending = {};
+    NotebookSegment prose, cell;
+    std::string line, opening;
+    char marker = 0;
+    size_t cells = 0, width = 0;
+    auto emit_prose = [&] {
+        if (!prose.text.empty()) {
+            result.push_back(std::move(prose));
+            prose = {};
+        }
     };
     while (std::getline(input, line)) {
         if (line.ends_with('\r'))
             line.pop_back();
         auto first = line.find_first_not_of(' ');
-        auto count = first <= 3 ? line.find_first_not_of('`', first) : std::string::npos;
-        auto n = first <= 3 ? (count == std::string::npos ? line.size() : count) - first : 0;
-        if (!pending.code && n >= 3) {
-            emit();
-            if (++cells > 128)
-                throw std::runtime_error("Notebook exceeds 128 cells");
-            pending.code = true;
-            fence = n;
-            std::istringstream info(line.substr(first + n));
-            info >> pending.language;
-            for (char &c : pending.language)
-                c = g_ascii_tolower(c);
-        } else if (pending.code && n >= fence &&
-                   line.find_first_not_of(" \t", first + n) == std::string::npos) {
-            pending.runnable = runnable(pending);
-            emit();
-        } else {
-            pending.text += line + '\n';
-            if (pending.text.size() > max_cell)
-                throw std::runtime_error("Segment exceeds 256 KiB");
+        if (first <= 3 && (line[first] == '`' || line[first] == '~')) {
+            auto symbol = line[first];
+            auto end = std::min(line.find_first_not_of(symbol, first), line.size());
+            auto info = std::string_view(line).substr(end);
+            if (!marker && end - first >= 3 && (symbol != '`' || info.find('`') == std::string_view::npos)) {
+                if (++cells > 128)
+                    throw std::runtime_error("Notebook exceeds 128 cells");
+                marker = symbol;
+                width = end - first;
+                cell.code = true;
+                cell.language = first_word(info);
+                for (char &c : cell.language)
+                    c = g_ascii_tolower(c);
+                opening = line;
+                continue;
+            }
+            if (symbol == marker && end - first >= width && first_word(info).empty()) {
+                emit_prose();
+                cell.runnable = runnable(cell);
+                result.push_back(std::move(cell));
+                cell = {};
+                marker = 0;
+                continue;
+            }
         }
+        auto &text = marker ? cell.text : prose.text;
+        text += line;
+        text += '\n';
+        if (text.size() > max_cell)
+            throw std::runtime_error("Segment exceeds 256 KiB");
     }
-    // An unterminated fence is never executable.
-    emit();
+    // An unterminated fence remains visible, including its opening line, and
+    // never exposes nested examples as runnable cells.
+    if (marker) {
+        prose.text += opening + '\n' + cell.text;
+        if (prose.text.size() > max_cell)
+            throw std::runtime_error("Segment exceeds 256 KiB");
+    }
+    emit_prose();
     return result;
 }
 

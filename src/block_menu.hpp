@@ -14,5 +14,13 @@ int retained(std::span<const Block> records, std::uint64_t id);
 int locate(std::span<const Block> records, std::span<const long> starts, long row, long lower, long prompt,
            const ReadRows &read);
 std::vector<std::uint64_t> range_ids(Pane *p, std::uint64_t member);
+// Delete uses the visible card selection or the explicitly clicked card.
+// Checkmarks in Review belong to a separate set.
+std::vector<std::uint64_t> deletion_targets(const std::vector<Block> &records, int active,
+                                            const std::vector<std::uint64_t> &range,
+                                            std::uint64_t clicked = 0);
+std::vector<std::uint64_t> deletion_targets(Pane *p, std::uint64_t clicked = 0);
+bool remove_records(Pane *p, const std::vector<std::uint64_t> &ids);
+inline constexpr auto undo_hint = "Cleared from this pane · Undo clear is available until the next command";
 } // namespace block_menu
 } // namespace temper

@@ -35,4 +35,15 @@ int main() {
     assert(!guard.repeat(pad, 0, 0));
     guard.release(main, 0, 0);
     assert(!guard.repeat(main, 0, 0));
+
+    // The Delete action claims only the key that removed a visible card.
+    // Once the selection disappears, held repeats must not reach the PTY.
+    assert(!guard.repeat(GDK_KEY_Delete, 119, 700));
+    guard.claim(GDK_KEY_Delete, 119);
+    assert(guard.repeat(GDK_KEY_Delete, 119, 800));
+    assert(!guard.repeat(GDK_KEY_KP_Delete, 91, 801));
+    guard.release(GDK_KEY_Delete, 119, 820);
+    assert(guard.repeat(GDK_KEY_Delete, 119, 820));
+    guard.release(GDK_KEY_Delete, 119, 840);
+    assert(!guard.repeat(GDK_KEY_Delete, 119, 841));
 }

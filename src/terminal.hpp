@@ -21,6 +21,10 @@ class Terminal : public std::enable_shared_from_this<Terminal> {
     bool busy() const;
     unsigned last_sequence() const { return sequence_; }
     unsigned running_sequence() const { return begin_ ? sequence_ : 0; }
+    void mark_running_private() {
+        if (begin_)
+            private_record_ = true;
+    }
     bool alive() const { return pid_ > 0; }
     std::string cwd() const;
     std::string title() const;
@@ -37,7 +41,7 @@ class Terminal : public std::enable_shared_from_this<Terminal> {
     void finish(Block block, long first, unsigned sequence, unsigned attempts = 0);
     std::string buffer_, cwd_, command_, before_;
     int pipe_ = -1, pid_ = 0;
-    bool explicit_command_ = false;
+    bool explicit_command_ = false, private_record_ = false;
     long first_ = -1;
     gint64 begin_ = 0;
     guint source_ = 0, sequence_ = 0;

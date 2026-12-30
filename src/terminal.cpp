@@ -208,6 +208,7 @@ void Terminal::consume() {
 void Terminal::event(const vector<string> &fields) {
     if (fields[0] == "B") {
         ++sequence_;
+        private_record_ = false;
         before_ = fields[1];
         command_ = fields[2];
         begin_ = g_get_monotonic_time();
@@ -226,6 +227,7 @@ void Terminal::event(const vector<string> &fields) {
             int(g_ascii_strtoll(fields[2].c_str(), nullptr, 10)),
             g_get_real_time() / 1000,
             (g_get_monotonic_time() - begin_) / 1000};
+    b.private_record = private_record_;
     // Drain pending VTE updates before taking a snapshot. Never associate a
     // newer command's output with an older command during rapid input.
     ui::later(

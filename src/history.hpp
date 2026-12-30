@@ -13,6 +13,8 @@ struct Block {
     std::uint64_t id = 0;
     bool output_available = true, output_truncated = false;
     bool pinned = false;
+    // This follows the record even after the tab leaves private mode.
+    bool private_record = false;
 };
 
 bool is_interrupted(int status);

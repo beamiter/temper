@@ -1,4 +1,6 @@
 #include "review.hpp"
+#include "ai_library.hpp"
+#include "report.hpp"
 #include "ui.hpp"
 #include <algorithm>
 #include <fcntl.h>
@@ -16,9 +18,17 @@ using namespace std;
 
 namespace {
 constexpr size_t max_selected = 64, max_recent = 256;
+constexpr auto private_tab_notice = "Export is disabled in private tabs.";
+const char *export_blocker(const Selection &items, bool session = false) {
+    if (ranges::any_of(items, [](const Block *b) { return b && b->private_record; }))
+        return session ? "This pane contains private records. Select only non-private records in Review."
+                       : "Private records cannot be exported. Select only non-private records.";
+    return nullptr;
+}
+
 string caption(const Block &b) {
     return "#" + to_string(b.id) + "  ·  exit " + (b.status < 0 ? "?" : to_string(b.status)) + "  ·  " +
-           to_string(b.duration_ms) + " ms  ·  " + b.cwd;
+           to_string(b.duration_ms) + " ms  ·  " + (b.private_record ? "Private  ·  " : "") + b.cwd;
 }
 
 vector<string_view> lines(string_view text, bool &limited) {
@@ -83,8 +93,11 @@ string record_json(const Block &b) {
 }
 
 string document(const Selection &items, bool json, bool session);
+string save_data(const string &data, bool json, bool session);
 string save(const Selection &items, bool json, bool session = false) {
-    const auto data = document(items, json, session);
+    return save_data(document(items, json, session), json, session);
+}
+string save_data(const string &data, bool json, bool session) {
     const auto dir = string(g_get_user_data_dir()) + "/temper/exports";
     if (g_mkdir_with_parents(dir.c_str(), 0700))
         throw runtime_error("Cannot create the exports directory.");
@@ -111,6 +124,8 @@ string save(const Selection &items, bool json, bool session = false) {
 string document(const Selection &items, bool json, bool session) {
     if (!session && (items.empty() || items.size() > max_selected))
         throw invalid_argument("Select 1 to 64 command records.");
+    if (auto reason = export_blocker(items, session))
+        throw invalid_argument(reason);
     constexpr size_t budget = 8 * 1024 * 1024;
     constexpr auto error = "Export exceeds 8 MiB. Select fewer records.";
     string out =
@@ -153,7 +168,103 @@ string document(const Selection &items, bool json, bool session) {
     return out;
 }
 
+string mask_text(const string &value, const string &cwd) {
+    auto redacted = chats::redact(value);
+    string text;
+    for (size_t start = 0; start < redacted.size();) {
+        auto end = redacted.find('\n', start);
+        string line = redacted.substr(start, end - start);
+        auto lower = line;
+        ranges::transform(lower, lower.begin(), [](char c) { return g_ascii_tolower(c); });
+        bool hide = (cwd.size() > 1 && line.find(cwd) != string::npos) ||
+                    (line.find("/home/") != string::npos || line.find("/Users/") != string::npos ||
+                     line.find("/root/") != string::npos);
+        for (auto hint : {"--token", "--secret", "--password", "--passwd", "--cookie", "--user ", "-u ",
+                          "access_key", "private key", "set-cookie:"})
+            if (lower.find(hint) != string::npos)
+                hide = true;
+        if (hide)
+            text += "[redacted]";
+        else
+            text += line;
+        if (end == string::npos)
+            break;
+        text += '\n';
+        start = end + 1;
+    }
+    return text;
+}
 } // namespace
+
+string write_report(const string &data, bool json) {
+    if (data.empty() || data.size() > 8 * 1024 * 1024)
+        throw invalid_argument("Prepare a non-empty report up to 8 MiB.");
+    return save_data(data, json, false);
+}
+
+string export_report(const Selection &items, bool json, ReportStyle style) {
+    if (items.empty() || items.size() > max_selected)
+        throw invalid_argument("Select 1 to 64 retained records.");
+    // Check the source before constructing redacted copies without their private flag.
+    if (auto reason = export_blocker(items))
+        throw invalid_argument(reason);
+    if (style == ReportStyle::Original)
+        return document(items, json, false);
+    const bool summary = style == ReportStyle::Commands;
+    constexpr size_t budget = 8 * 1024 * 1024;
+    size_t total = 0;
+    vector<Block> records;
+    records.reserve(items.size());
+    for (auto *item : items) {
+        if (!item)
+            throw invalid_argument("Command record unavailable.");
+        total += item->command.size();
+        if (!summary && item->output_available)
+            total += item->output.size();
+        if (total > budget)
+            throw length_error("Selection exceeds 8 MiB. Choose fewer commands.");
+        Block b;
+        b.command = mask_text(item->command, item->cwd);
+        b.status = item->status;
+        if (!summary) {
+            b.id = item->id;
+            b.cwd = item->cwd.empty() ? "" : "[redacted]";
+            b.duration_ms = item->duration_ms;
+            b.end_ms = item->end_ms;
+            b.output_available = item->output_available;
+            b.output_truncated = item->output_truncated;
+            if (item->output_available)
+                b.output = mask_text(item->output, item->cwd);
+        }
+        records.push_back(std::move(b));
+    }
+    if (!summary) {
+        Selection clean;
+        for (auto &b : records)
+            clean.push_back(&b);
+        return document(clean, json, false);
+    }
+    string out = json ? R"({"scope":"commands","order":"oldest_to_newest","records":[)"
+                      : "# Commands and exit codes\n\n";
+    for (const auto &b : records) {
+        if (json) {
+            if (out.back() != '[')
+                out += ',';
+            g_autoptr(JsonNode) cmd = json_node_new(JSON_NODE_VALUE);
+            json_node_set_string(cmd, b.command.c_str());
+            out += R"({"cmd":)" + ui::take(json_to_string(cmd, false)) + R"(,"exit_code":)" +
+                   (b.status < 0 ? "null" : to_string(b.status)) + "}";
+        } else {
+            out += "**Exit code** " + (b.status < 0 ? "unknown" : to_string(b.status)) + "\n\n" +
+                   fence(b.command, "sh");
+        }
+    }
+    if (json)
+        out += "]}\n";
+    if (out.size() > budget)
+        throw length_error("Summary exceeds 8 MiB. Select fewer records.");
+    return out;
+}
 
 string selected_document(const Selection &items, bool json) {
     return document(items, json, false);
@@ -313,11 +424,11 @@ struct Entry {
 struct Review {
     ReviewContext context;
     vector<Entry> records;
-    GtkWidget *preview, *notice, *compare, *markdown, *json, *recall, *copy_cmd, *copy_output;
+    GtkWidget *preview, *notice, *compare, *markdown, *json, *recall, *copy_cmd, *copy_output, *report;
     GtkWidget *baseline_button{}, *baseline_label{};
     optional<uint64_t> baseline, paired_baseline;
     ReviewIds pair, paired_checks;
-    bool batch = false, comparing = false, baseline_held = false;
+    bool batch = false, comparing = false, baseline_held = false, closed = false;
 
     ReviewIds selected() const {
         ReviewIds ids;
@@ -328,6 +439,8 @@ struct Review {
     }
 
     void select(bool active) {
+        if (closed)
+            return;
         if (active && ranges::count_if(records, [](const Entry &e) {
                           return e.active() || (!e.missing && gtk_widget_get_visible(e.check));
                       }) > int(max_selected))
@@ -351,13 +464,34 @@ struct Review {
     }
 
     Selection current() {
+        if (closed)
+            return {};
         auto items = resolve_selection(context.source(), selected());
         if (items.empty())
             refresh();
         return items;
     }
 
+    bool update_exports(const Selection &items) {
+        auto reason = context.private_tab ? private_tab_notice : export_blocker(items);
+        bool enabled = !reason && !items.empty();
+        for (auto *w : {markdown, json, report})
+            gtk_widget_set_sensitive(w, enabled);
+        if (reason)
+            status(reason);
+        return enabled;
+    }
+
+    Selection for_export() {
+        auto items = current();
+        if (items.empty() || !update_exports(items))
+            return {};
+        return items;
+    }
+
     void toggle_baseline() {
+        if (closed)
+            return;
         if (baseline) {
             baseline.reset();
             refresh();
@@ -433,7 +567,7 @@ struct Review {
     }
 
     void refresh(GtkWidget *changed = nullptr) {
-        if (batch)
+        if (closed || batch)
             return;
         auto ids = selected();
         if (ids.size() > max_selected && changed) {
@@ -452,8 +586,8 @@ struct Review {
         auto items = resolve_selection(blocks, ids);
         status(to_string(ids.size()) + " selected  ·  Export up to 64 records (8 MiB)");
         update_comparison(blocks, ids, items);
-        for (auto *w : {markdown, json, copy_cmd})
-            gtk_widget_set_sensitive(w, !items.empty());
+        bool can_export = update_exports(items);
+        gtk_widget_set_sensitive(copy_cmd, !items.empty());
         gtk_widget_set_sensitive(copy_output, !items.empty() && ranges::all_of(items, [](const Block *b) {
                                      return b->output_available;
                                  }));
@@ -471,7 +605,8 @@ struct Review {
                 text += (b->output_truncated ? "[Truncated]\n" : "") + b->output;
             text += "\n\n";
             if (text.size() > 512 * 1024) {
-                text += "[Preview limited. Export includes every selected record.]";
+                text += can_export ? "[Preview limited. Export includes every selected record.]"
+                                   : "[Preview limited.]";
                 break;
             }
         }
@@ -484,6 +619,8 @@ struct Review {
     }
 
     void filter(const string &query) {
+        if (closed)
+            return;
         auto needle = take(g_utf8_casefold(query.c_str(), -1));
         auto index = index_records(context.source());
         for (auto &r : records) {
@@ -500,6 +637,8 @@ struct Review {
         }
     }
     void compare_selection() {
+        if (closed)
+            return;
         if (pair.size() != 2)
             return status(gtk_widget_get_tooltip_text(compare));
         // Retention can evict the nearest previous run while Review is open.
@@ -516,6 +655,8 @@ struct Review {
         comparing = true;
     }
     bool key(guint key, GdkModifierType state) {
+        if (closed)
+            return false;
         auto mods = state & gtk_accelerator_get_default_mod_mask();
         if (key == GDK_KEY_Escape && !mods && comparing) {
             refresh();
@@ -536,7 +677,7 @@ struct Review {
         return false;
     }
     void save_selection(bool as_json) {
-        auto items = current();
+        auto items = for_export();
         if (items.empty())
             return;
         try {
@@ -560,6 +701,10 @@ GtkWindow *review(GtkWindow *parent, ReviewContext context, ReviewIds checked, i
         checked.clear();
     const bool session = action == review_session_markdown || action == review_session_json;
     if (session || action == review_markdown || action == review_json) {
+        if (context.private_tab) {
+            context.notify(private_tab_notice);
+            return nullptr;
+        }
         Selection items;
         if (session) {
             for (const auto &block : *blocks)
@@ -580,12 +725,15 @@ GtkWindow *review(GtkWindow *parent, ReviewContext context, ReviewIds checked, i
     r->context = std::move(context);
     auto *root = pad(column(10), 14);
     auto *window = dialog(parent, "Review and compare command output", 920, 565, root);
+    connect(GTK_WIDGET(window), "unmap", [r] { r->closed = true; });
     auto *bar = add(root, row());
     auto *query = add(bar, expand(gtk_search_entry_new()));
     gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(query),
                                           "Filter by command, output, directory or ID");
     connect(query, "search-changed", [r, query] { r->filter(gtk_editable_get_text(GTK_EDITABLE(query))); });
-    connect(query, "stop-search", [window, query] {
+    connect(query, "stop-search", [r, window, query] {
+        if (r->closed)
+            return;
         if (*gtk_editable_get_text(GTK_EDITABLE(query)))
             gtk_editable_set_text(GTK_EDITABLE(query), "");
         else
@@ -635,7 +783,24 @@ GtkWindow *review(GtkWindow *parent, ReviewContext context, ReviewIds checked, i
     for (auto id : checked)
         if (wanted.erase(id))
             make_entry(id, true, nullptr);
-    r->notice = add(root, label(""));
+    auto *reports = add(root, row());
+    r->notice = add(reports, expand(label("")));
+    r->report =
+        add(reports, button(
+                         "Preview export…",
+                         [weak = weak_ptr(r), window] {
+                             auto self = weak.lock();
+                             if (!self || self->closed || !gtk_widget_get_mapped(GTK_WIDGET(window)) ||
+                                 self->for_export().empty())
+                                 return;
+                             auto ids = self->selected();
+                             preview_report(window, [weak, ids] {
+                                 if (auto r = weak.lock(); r && !r->closed && r->selected() == ids)
+                                     return r->for_export();
+                                 return Selection{};
+                             });
+                         },
+                         "Review redacted text or a commands-only summary before copying or saving"));
     gtk_label_set_selectable(GTK_LABEL(r->notice), true);
     auto *controls = add(root, row());
     r->compare = add(

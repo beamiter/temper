@@ -69,7 +69,8 @@ void notebook_dialogs() {
     auto dir = home / "笔记 folder";
     fs::create_directory(dir);
     auto file = dir / "Demo.JtNb.MD";
-    std::ofstream(file) << "```shell\npwd -P\n```\n```sh\npwd -P\n```\n";
+    std::ofstream(file) << "  ~~~shell\npwd -P\n  ~~~~\n```sh\npwd -P\n```\n"
+                        << "~~~~text\n```sh\necho example\n```\n~~~~\n~~~sh\necho unfinished\n";
     auto *parent = GTK_WINDOW(gtk_window_new());
     bool allow = false;
     auto *tree = temper::files_panel(dir.string(), {}, [&](std::string path) {
@@ -100,6 +101,9 @@ void notebook_dialogs() {
     click(viewer, "Run All");
     auto *review = window("Review notebook commands");
     assert(count_buffers(review, dir.string()) == 1);
+    assert(count_buffers(review, "pwd -P\n") == 2);
+    assert(!find(review, GTK_TYPE_LABEL, "Cell 3 · sh"));
+    assert(!count_buffers(review, "echo example\n") && !count_buffers(review, "echo unfinished\n"));
     assert(count_buffers(viewer, dir.string() + "\n") == 0);
     click(review, "Run reviewed cells");
     wait_for(viewer, GTK_TYPE_LABEL, "All cells completed");
@@ -107,11 +111,38 @@ void notebook_dialogs() {
     gtk_window_destroy(parent);
     fs::remove_all(home);
 }
+
+void notebook_fences() {
+    using temper::parse_notebook;
+    auto cells = parse_notebook("  ~~~SH title=`demo`\r\necho tilde\r\n   ~~~~ \t\r\n"
+                                "````bash\necho ``` literal\n```\n````\n");
+    assert(cells.size() == 2);
+    assert(cells[0].runnable && cells[0].language == "sh" && cells[0].text == "echo tilde\n");
+    assert(cells[1].runnable && cells[1].text == "echo ``` literal\n```\n");
+    // A shorter fence, wrong marker, indented marker or trailing text stays in the body.
+    std::string body = "~~~\n````\n    ~~~~\n~~~~ comment\n";
+    auto nested = parse_notebook("   ~~~~text\n" + body + "~~~~\n~~~\ntrue\n~~~");
+    assert(nested.size() == 2 && nested[0].code && !nested[0].runnable && nested[0].text == body);
+    assert(nested[1].runnable && nested[1].language.empty());
+    auto plain = parse_notebook("    ~~~sh\n\t```bash\n~~sh\n```sh title=`oops`\n");
+    assert(plain.size() == 1 && !plain[0].code);
+    for (std::string open : {"~~~sh", "````bash"}) {
+        std::string input = "intro\n" + open + "\n```sh\necho example\n```\n";
+        auto unfinished = parse_notebook(input);
+        assert(unfinished.size() == 1 && !unfinished[0].code && !unfinished[0].runnable);
+        assert(unfinished[0].text == input);
+    }
+    auto space = parse_notebook("~~~\u2003sh\u00a0demo\ntrue\n~~~\u2003");
+    assert(space.size() == 1 && space[0].runnable && space[0].language == "sh");
+    for (auto hidden : {"\u00a0", "\u034f", "\u202e", "\ufe0f", "\U000e0020", "\x1b"})
+        assert(!parse_notebook(std::string("~~~sh\necho ") + hidden + "test\n~~~")[0].runnable);
+}
 } // namespace
 
 int main() {
     using temper::is_notebook_path;
     using temper::parse_notebook;
+    notebook_fences();
     assert(is_notebook_path("welcome.jtnb.md"));
     assert(is_notebook_path("/tmp/笔记.JtNb.Md"));
     assert(!is_notebook_path("jtnb.md") && !is_notebook_path("readme.md"));
@@ -124,7 +155,7 @@ int main() {
     assert(segments[1].runnable && segments[1].text == "printf hello\n");
     assert(!segments[2].runnable && segments[2].code);
     assert(segments[3].runnable);
-    assert(!segments[4].runnable);
+    assert(!segments[4].code && !segments[4].runnable && segments[4].text == "```sh\nfalse\n");
     assert(!parse_notebook("```sh\necho \u202Etest\n```")[0].runnable);
     assert(!parse_notebook("```bash\n\x1b[0m\n```")[0].runnable);
     for (auto &lang : {"SH", "shell", "bash", "fish", "zsh", "powershell", "pwsh"})
@@ -138,10 +169,11 @@ int main() {
         return false;
     };
     assert(rejected(std::string(1 << 21, '#')));
+    assert(rejected("~~~sh\n" + std::string(256 << 10, 'x') + "\n~~~"));
     assert(rejected(std::string("a\0b", 3)));
     std::string many;
     for (int i = 0; i < 129; ++i)
-        many += "```sh\ntrue\n```\n";
+        many += i % 2 ? "```sh\ntrue\n```\n" : "~~~sh\ntrue\n~~~\n";
     assert(rejected(many));
     if (gtk_init_check())
         notebook_dialogs();

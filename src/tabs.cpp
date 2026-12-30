@@ -145,6 +145,8 @@ Pane *Window::make_pane(Tab *tab, string mode, string dir, Strings args) {
     p->term->started = [this, p] {
         if (!has(p))
             return;
+        if (p->tab->privacy)
+            p->term->mark_running_private();
         p->running = true;
         if ((p->mode != "block" && p->mode != "chat") || p->blocks.empty())
             return layout(p);

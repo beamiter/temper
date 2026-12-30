@@ -11,10 +11,19 @@ class SearchPreview {
         bool output;
         bool truncated;
         std::string text;
+        std::vector<bool> unsafe_lines{};
+        bool private_record = false;
     };
     struct Hit {
         std::size_t document;
-        int begin, end; // GtkTextIter character offsets, not byte positions
+        int begin, end;                // GtkTextIter character offsets, not byte positions
+        std::size_t line, first, last; // zero-based line and its byte range in Document::text
+    };
+    enum class Slice { line, matches, context };
+    struct Excerpt {
+        std::string text, error;
+        int lines = 0, before = 0;
+        bool omitted = false;
     };
 
     explicit SearchPreview(const std::vector<Block> &blocks);
@@ -22,6 +31,7 @@ class SearchPreview {
     const std::vector<Hit> &hits() const { return results; }
     std::size_t missing() const { return missing_outputs; }
     std::string find(const std::string &query, bool regex, bool exact);
+    Excerpt extract(std::size_t current, Slice slice) const;
 
   private:
     std::vector<Document> fields;
