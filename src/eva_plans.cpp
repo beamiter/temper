@@ -1,4 +1,5 @@
 #include "eva_plans.hpp"
+#include "eva_plan_binding.hpp"
 #include "eva_reports.hpp"
 #include "ui.hpp"
 #include <algorithm>
@@ -274,6 +275,13 @@ string task_text(const Task &task) {
 }
 } // namespace
 
+Session::Session(shared_ptr<EvaChannel> channel)
+    : Session(
+          channel->context(), [channel](JsonObject *body) { return channel->send(body); },
+          channel->extended(), channel->reports(), channel->plan_actions()) {
+    inbox = move(channel);
+}
+
 Session::Session(EvaContext source, function<bool(JsonObject *)> transmit, bool recovery_supported,
                  bool reports_supported, bool plan_actions_supported)
     : context(move(source)), send(move(transmit)),
@@ -294,6 +302,7 @@ void Session::discard() {
     reviewed_graph.clear();
     proofs = {};
     prepared = {};
+    binding.reset();
     draft_until = 0;
     action_node.clear();
     expected_selection.clear();
@@ -448,14 +457,50 @@ bool Session::change_reply(JsonObject *reply, const string &type, const string &
 }
 vector<string> Session::ready_nodes() const {
     vector<string> ids;
-    if (actions_enabled && ready && !busy() && !selected.empty())
+    if ((actions_enabled || (inbox && inbox->active())) && ready && !busy() && !selected.empty())
         for (const auto &n : nodes)
             if (n.state == "ready" && n.operation.empty())
                 ids.push_back(n.id);
     return ids;
 }
 
+string Session::task_summary(const string &id) const {
+    auto it = ranges::find(reviewed_graph, id, &Task::id);
+    return it == reviewed_graph.end() ? "" : task_text(*it);
+}
+
+bool Session::suggestion_current() const {
+    const auto &item = binding ? binding : prepared.suggestion;
+    if (!item)
+        return true;
+    auto current = eva_suggestions(inbox);
+    return ranges::find(current, item) != current.end();
+}
+
+void Session::bind_suggestion(const string &id, const EvaSuggestionPtr &item) {
+    auto available = ready_nodes();
+    require(inbox && prepared.selection.empty() && ranges::find(available, id) != available.end(),
+            "Select a ready task after reviewing the plan.");
+    // The coordinator guards this proposal even if it rejects the selection.
+    // Guard it before sending, and retain the guard across close or timeout.
+    require(eva_guard_suggestion(inbox, item), "This suggestion is no longer available.");
+    binding = item;
+    action_node = id;
+    request_id = ui::take(g_uuid_string_random());
+    auto *body = json_object_new();
+    put(body, "request_id", request_id);
+    put(body, "plan_id", selected);
+    put(body, "node_id", id);
+    put(body, "proposal_id", item->id);
+    put(body, "proposal_digest", item->digest);
+    put(body, "evidence_digest", digest);
+    message = "Checking the selected suggestion and plan…";
+    request("plan_select_reviewed", body);
+}
+
 void Session::prepare(const string &id) {
+    require(actions_enabled && prepared.selection.empty(),
+            "Dismiss the current selection before preparing a draft.");
     auto available = ready_nodes();
     require(ranges::find(available, id) != available.end(), "Select a ready task after reviewing the plan.");
     request_id = ui::take(g_uuid_string_random());
@@ -473,13 +518,19 @@ void Session::forget_draft() {
     prepared = {};
     draft_until = 0;
     ++generation;
-    message = "Draft dismissed. No approval sent.";
+    message = "Selection dismissed. No approval sent.";
 }
 
 void Session::approve(const string &selection) {
-    require(actions_enabled && ready && !busy() && !selected.empty() && !selection.empty() &&
-                selection == prepared.selection && g_get_monotonic_time() < draft_until,
+    require((actions_enabled || prepared.suggestion) && ready && !busy() && !selected.empty() &&
+                !selection.empty() && selection == prepared.selection && g_get_monotonic_time() < draft_until,
             "This draft is no longer current. Prepare it again.");
+    if (prepared.suggestion) {
+        auto available = ready_nodes();
+        require(ranges::find(available, prepared.node) != available.end() &&
+                    eva_consume_suggestion(inbox, prepared.suggestion),
+                "This suggestion is no longer available. Review the plan again.");
+    }
     expected_selection = prepared.selection;
     expected_proposal = prepared.proposal;
     auto *body = json_object_new();
@@ -562,7 +613,27 @@ void Session::check_draft(const Draft &draft) const {
 }
 
 bool Session::action_reply(JsonObject *reply, const string &type, const string &status) {
-    if (pending == "plan_prepare_node") {
+    if (pending == "plan_select_reviewed") {
+        if (type != "plan_selection_result" || optional_text(reply, "request_id") != request_id)
+            return false;
+        require(g_get_monotonic_time() < deadline && binding && suggestion_current() &&
+                field(reply, "plan_id") == selected && field(reply, "node_id") == action_node &&
+                field(reply, "proposal_id") == binding->id &&
+                field(reply, "proposal_digest") == binding->digest &&
+                field(reply, "evidence_digest") == digest && !status.empty());
+        if (status != "plan_node_selected") {
+            fail("Could not bind the suggestion · " + status + ". Review again or decline it in Needs you.");
+            return true;
+        }
+        auto selection = field(reply, "selection_id");
+        require(identifier(selection));
+        prepared = {action_node, selection, binding->id, binding->title, binding->goal, binding};
+        binding.reset();
+        draft_until = g_get_monotonic_time() + 60 * G_USEC_PER_SEC;
+        pending.clear();
+        request_id.clear();
+        message = "Suggestion bound. Review the task and suggestion before approving the handoff.";
+    } else if (pending == "plan_prepare_node") {
         if (type != "plan_node_preparation_result" || optional_text(reply, "request_id") != request_id)
             return false;
         require(field(reply, "plan_id") == selected && field(reply, "node_id") == action_node &&
@@ -783,13 +854,17 @@ void Session::page(JsonObject *reply) {
 
 bool Session::tick() {
     auto now = g_get_monotonic_time();
+    if (!suggestion_current()) {
+        fail("The task suggestion was withdrawn. Refresh and review again.");
+        return true;
+    }
     if (busy() && now >= deadline) {
         fail("No reply. Refresh the catalog to check the current state.");
         return true;
     }
     if (draft_until && now >= draft_until) {
         forget_draft();
-        message = "Draft review expired. Prepare the task again.";
+        message = "Review expired. Prepare or bind the task again.";
         return true;
     }
     if (expires && now >= expires) {
@@ -824,8 +899,8 @@ bool Session::observe(JsonObject *reply) try {
             return false;
         receiver_key(object(member(reply, "receiver")), context);
         fail("Plan control moved to another pane. Refresh the catalog.");
-    } else if (pending == "plan_prepare_node" || pending == "plan_approve_selected" ||
-               pending == "plan_repair_propose_reviewed") {
+    } else if (pending == "plan_select_reviewed" || pending == "plan_prepare_node" ||
+               pending == "plan_approve_selected" || pending == "plan_repair_propose_reviewed") {
         if (!action_reply(reply, type, status))
             return false;
     } else if (pending == "plan_retire" || pending == "plan_retire_retaining_report" ||
@@ -933,17 +1008,16 @@ struct Panel : enable_shared_from_this<Panel> {
         *claim{}, *claim_button{}, *plan_name{};
     GtkWidget *recovery_plan{}, *issue{}, *revoke{}, *saved{}, *recovery_input{}, *recover{};
     GtkWidget *actions{}, *reports{}, *seal{}, *preview{}, *retain{}, *retire{}, *review_title{};
+    GtkWidget *bind_action{};
+    Action update_chooser;
+    GtkWindow *bound_prompt{};
     bool closed = false;
     struct Row {
         GtkWidget *box, *id, *role, *description, *deps;
     };
     vector<Row> rows;
 
-    explicit Panel(shared_ptr<EvaChannel> channel)
-        : channel(channel),
-          session(
-              channel->context(), [channel](JsonObject *body) { return channel->send(body); },
-              channel->extended(), channel->reports(), channel->plan_actions()) {}
+    explicit Panel(shared_ptr<EvaChannel> channel) : channel(channel), session(channel) {}
 
     void say(const string &s) { gtk_label_set_text(GTK_LABEL(status), s.c_str()); }
     void attempt(Action fn) {
@@ -955,6 +1029,36 @@ struct Panel : enable_shared_from_this<Panel> {
         } catch (const exception &e) {
             say(e.what());
         }
+    }
+    bool can_choose() const {
+        return !closed && channel->active() && session.draft().selection.empty() &&
+               !session.ready_nodes().empty() && !eva_suggestions(channel).empty();
+    }
+    void sync_choices() {
+        if (closed)
+            return;
+        visible(bind_action, can_choose());
+        if (update_chooser)
+            update_chooser();
+        if (bound_prompt && !session.draft().suggestion)
+            gtk_window_destroy(bound_prompt);
+    }
+    void choose() {
+        if (!can_choose())
+            return;
+        vector<pair<string, string>> tasks;
+        for (const auto &id : session.ready_nodes())
+            tasks.emplace_back(id, session.task_summary(id));
+        auto weak = weak_from_this();
+        auto valid = [weak, version = session.version()] {
+            auto panel = weak.lock();
+            return panel && !panel->closed && panel->session.version() == version;
+        };
+        update_chooser = choose_suggestion(
+            window, channel, move(tasks), review_summary(), valid, [weak](string id, EvaSuggestionPtr item) {
+                if (auto panel = weak.lock())
+                    panel->attempt([&] { panel->session.bind_suggestion(id, item); });
+            });
     }
     void render() {
         if (closed)
@@ -984,6 +1088,7 @@ struct Panel : enable_shared_from_this<Panel> {
                                                      : "Reviewed plan  ·  " + session.reviewed();
         gtk_label_set_text(GTK_LABEL(review_title), reviewed.c_str());
         gtk_widget_set_tooltip_text(review_title, reviewed.c_str());
+        sync_choices();
         render_nodes();
         bool approved = !session.retention_digest().empty();
         visible(retire, session.can_retire() && !approved);
@@ -1046,11 +1151,19 @@ struct Panel : enable_shared_from_this<Panel> {
         return graph;
     }
 
-    void confirm(const string &title, const string &body, const string &action, Action submit) {
+    void confirm(const string &title, const string &body, const string &action, Action submit,
+                 bool bound = false) {
         if (closed || session.busy())
             return;
         auto *box = pad(column(10), 14);
-        auto *prompt = dialog(window, title.c_str(), 610, 420, box);
+        auto *prompt = dialog(window, title.c_str(), bound ? 660 : 610, bound ? 520 : 420, box);
+        if (bound) {
+            bound_prompt = prompt;
+            connect(GTK_WIDGET(prompt), "unrealize", [self = shared_from_this(), prompt] {
+                if (self->bound_prompt == prompt)
+                    self->bound_prompt = nullptr;
+            });
+        }
         // A queued button activation can outlive a dismissed confirmation.
         auto open = make_shared<bool>(true);
         connect(GTK_WIDGET(prompt), "unmap", [open] { *open = false; });
@@ -1098,6 +1211,24 @@ struct Panel : enable_shared_from_this<Panel> {
                     if (version == self->session.version())
                         self->attempt([&] { self->session.forget_draft(); });
                 }));
+            if (draft.suggestion) {
+                add(actions, button("Review suggestion…", [self, version, draft] {
+                        if (version != self->session.version() || self->closed)
+                            return;
+                        auto body =
+                            self->review_summary() + self->session.task_summary(draft.node) + "\n" +
+                            suggestion_text(*draft.suggestion) + "\n\nEvidence digest\n" +
+                            self->session.evidence_digest() +
+                            "\n\nThe coordinator combines this suggestion with the reviewed plan task and "
+                            "its prerequisites. "
+                            "Approval requests one handoff and removes this suggestion from the inbox. "
+                            "Review the combined goal in the local composer before creating a task.";
+                        self->confirm(
+                            "Approve the bound suggestion?", body, "Approve handoff",
+                            [self, selection = draft.selection] { self->session.approve(selection); }, true);
+                    }));
+                return;
+            }
             add(actions, button("Review draft…", [self, version, draft] {
                     if (version != self->session.version())
                         return;
@@ -1115,6 +1246,8 @@ struct Panel : enable_shared_from_this<Panel> {
                 }));
             return;
         }
+        if (!channel->plan_actions())
+            return;
         auto ids = session.ready_nodes();
         auto repairs = session.repairs();
         if (ids.empty() && repairs.empty())
@@ -1314,10 +1447,14 @@ struct Panel : enable_shared_from_this<Panel> {
         auto *catalog = page("Plans");
         list = column(8);
         add(catalog, scroll(list));
-        review_title = add(catalog, label("", "caption"));
+        auto *review_bar = add(catalog, row());
+        review_title = add(review_bar, expand(label("", "caption")));
+        bind_action = add(review_bar, button(
+                                          "Bind suggestion…", [self] { self->choose(); },
+                                          "Choose a ready task and a suggestion from this pane’s inbox"));
+        visible(bind_action, false);
         detail = reader(catalog);
-        if (channel->plan_actions())
-            actions = add(catalog, row());
+        actions = add(catalog, row());
         build_retirement(catalog);
         auto *author = page("Author");
         add(author, label("Use a unique task ID. Dependencies can refer to any other row.", "muted"));
@@ -1413,8 +1550,12 @@ void eva_plans(GtkWindow *parent, std::shared_ptr<EvaChannel> channel) {
     panel->build(parent);
     g_object_set_data(G_OBJECT(panel->window), key, GINT_TO_POINTER(1));
     channel->listen(panel->window, [weak = std::weak_ptr(panel)](JsonObject *reply) {
-        if (auto self = weak.lock(); self && !self->closed && self->session.observe(reply))
-            self->render();
+        if (auto self = weak.lock(); self && !self->closed) {
+            if (self->session.observe(reply) || self->session.tick())
+                self->render();
+            else
+                self->sync_choices();
+        }
     });
     using Weak = std::weak_ptr<plans::Panel>;
     g_timeout_add_full(
@@ -1425,6 +1566,8 @@ void eva_plans(GtkWindow *parent, std::shared_ptr<EvaChannel> channel) {
                 return G_SOURCE_REMOVE;
             if (self->session.tick())
                 self->render();
+            else
+                self->sync_choices();
             return G_SOURCE_CONTINUE;
         },
         new Weak(panel), [](gpointer p) { delete static_cast<Weak *>(p); });

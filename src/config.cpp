@@ -480,7 +480,7 @@ int parse_cli(int argc, char **argv, Launch &launch) try {
         if (utility == "--help" || utility == "-h")
             std::cout << help;
         else if (utility == "--version" || utility == "-V")
-            std::cout << "temper 0.17.0\n";
+            std::cout << "temper 0.18.0\n";
         else if (utility == "--config-path" || utility == "--print-config-path")
             std::cout << launch.config << '\n';
         else if (utility == "--print-default-config")

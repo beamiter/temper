@@ -1,5 +1,6 @@
 #pragma once
 #include "eva_channel.hpp"
+#include "eva_inbox.hpp"
 #include "eva_plan_proofs.hpp"
 #include <functional>
 #include <memory>
@@ -24,6 +25,8 @@ Graph decode(const std::string &json);
 // approved separately in the task composer.
 class Session {
   public:
+    // Only a live pane can bind suggestions from its own inbox.
+    explicit Session(std::shared_ptr<EvaChannel> channel);
     Session(EvaContext context, std::function<bool(JsonObject *)> send, bool recovery_supported = false,
             bool reports_supported = false, bool plan_actions_supported = false);
     void refresh();
@@ -43,10 +46,13 @@ class Session {
     const std::string &evidence_digest() const { return digest; }
     struct Draft {
         std::string node, selection, proposal, title, goal;
+        EvaSuggestionPtr suggestion = {};
     };
     std::vector<std::string> ready_nodes() const;
     const std::vector<Failure> &repairs() const { return proofs.failures; }
     const Draft &draft() const { return prepared; }
+    std::string task_summary(const std::string &node) const;
+    void bind_suggestion(const std::string &node, const EvaSuggestionPtr &item);
     void prepare(const std::string &node);
     void approve(const std::string &selection);
     void forget_draft();
@@ -86,6 +92,9 @@ class Session {
     std::string message, pending, selected, target, digest, text, receiver, transfer, expected_code;
     std::string ticket, request_id, recovered;
     std::string retirement, report, retention, retired;
+    std::shared_ptr<EvaChannel> inbox;
+    EvaSuggestionPtr binding;
+    bool suggestion_current() const;
     bool kept = false;
     bool recovery_enabled, reports_enabled, actions_enabled;
     Graph reviewed_graph;

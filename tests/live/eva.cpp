@@ -20,21 +20,25 @@ string field(JsonObject *o, const char *key) {
 }
 struct Host {
     EvaLink link;
-    EvaContext context{link.host_id(), "test-pane", "test-project", 1};
+    EvaContext context;
     shared_ptr<EvaChannel> channel = make_shared<EvaChannel>(
         context, [this](auto *o) { return link.send_workspace(o); }, true, true, true);
-    plans::Session plans{context, [this](auto *o) { return channel->send(o); }, true, true, true};
+    plans::Session plans{channel};
     eva_dialogue_detail::Dialogue dialogue{context, [this](auto *o) { return channel->send(o); }};
     eva_dialogue_detail::Conversation conversation{channel};
     materials::Upload upload{channel};
     map<string, Object> replies;
-    Host() {
+    explicit Host(bool fixture = false)
+        : context{link.host_id(), "test-pane",
+                  fixture ? "mission:00000000-0000-4000-8000-000000000001" : "test-project", 1,
+                  fixture ? "build" : ""} {
         link.enable_workspace([this](JsonObject *o) {
             auto type = field(o, "type");
             if (type == "operation_error" || type == "plan_result" || type == "memory_result")
                 fprintf(stderr, "%s  %s %s\n", type.c_str(), field(o, "status").c_str(),
                         field(o, "reason").c_str());
             replies[type] = Object(json_object_ref(o), json_object_unref);
+            eva_inbox_observe(channel, o);
             eva_conversation_observe(channel, o);
             conversation.observe(o, dialogue.current_turn());
             upload.observe(o);
@@ -50,6 +54,80 @@ struct Host {
         assert(channel->send(json_object_ref(o)));
     }
 };
+
+void binding() {
+    Host h(true);
+    auto wait = [&](const char *what, auto ready) {
+        auto end = g_get_monotonic_time() + 6 * G_USEC_PER_SEC;
+        while (!ready()) {
+            h.link.tick();
+            if (g_get_monotonic_time() > end)
+                throw runtime_error(string(what) + " · " + h.plans.status());
+            g_usleep(10000);
+        }
+    };
+    wait("admission", [&] { return h.link.plan_actions_supported(); });
+    h.send("context_observed");
+    wait("context", [&] { return h.replies.contains("goals"); });
+    auto *status = json_object_new();
+    json_object_set_string_member(status, "type", "task_observation");
+    json_object_set_string_member(status, "task_id", "build");
+    json_object_set_int_member(status, "context_revision", 3);
+    json_object_set_string_member(status, "status", "failed");
+    assert(h.channel->send(status));
+    h.send("dialogue_start",
+           R"({"turn_id":"plan-turn","text":"Where did the build fail?","approved_selection":null})");
+    wait("offline task suggestion", [&] { return eva_suggestions(h.channel).size() == 1; });
+    auto item = eva_suggestions(h.channel).front();
+    auto idle = [&] { return !h.plans.busy(); };
+    h.plans.refresh();
+    wait("catalog", idle);
+    plans::Graph graph;
+    for (int i = 0; i < 8; ++i)
+        graph.push_back({"after-" + to_string(i), "review", "Review the result", {"verify"}});
+    graph.push_back({"verify", "testing", "Inspect the offline build", {}});
+    h.plans.create(graph);
+    wait("create", idle);
+    assert(h.plans.catalog().size() == 1);
+    auto plan = h.plans.catalog().front().id;
+    auto review = [&] {
+        if (!h.plans.loaded()) {
+            h.plans.refresh();
+            wait("refresh", idle);
+        }
+        h.plans.review(plan);
+        wait("review", idle);
+        assert(h.plans.reviewed() == plan);
+    };
+    review();
+    assert(h.plans.ready_nodes() == vector<string>{"verify"});
+    h.plans.bind_suggestion("verify", item);
+    wait("bind", idle);
+    assert(h.plans.draft().suggestion == item && !h.replies.contains("agent_handoff"));
+    h.plans.approve(h.plans.draft().selection);
+    assert(eva_suggestions(h.channel).empty());
+    wait("handoff", idle);
+    assert(field(h.replies.at("plan_approval_result").get(), "status") == "handoff_sent");
+    auto *job = json_object_get_object_member(h.replies.at("agent_handoff").get(), "handoff");
+    assert(h.context.matches(job) && field(job, "title") == item->title);
+    assert(field(job, "goal") ==
+           "Plan role: testing\nPlan task: Inspect the offline build\n\nReviewed proposal:\n" + item->goal);
+    for (auto outcome : {"composer_opened", "composer_closed"}) {
+        auto *body = json_object_new(), *result = json_object_new();
+        json_object_set_string_member(body, "type", "agent_handoff_receipt");
+        json_object_set_string_member(body, "operation_id", field(job, "operation_id").c_str());
+        json_object_set_object_member(body, "outcome", result);
+        json_object_set_string_member(result, "outcome", outcome);
+        assert(h.channel->send(body));
+        review();
+        assert(h.plans.detail().find(string(outcome) == "composer_opened"
+                                         ? "in_flight  ·  verify"
+                                         : "cancelled  ·  verify") != string::npos);
+    }
+    h.link.withdraw();
+    wait("withdrawal", [&] { return h.link.cleared_to_close(); });
+    puts("Offline suggestion binding, two-page review, handoff and cancellation passed");
+}
 
 void exercise() {
     Host a;
@@ -374,8 +452,12 @@ void exercise() {
 }
 } // namespace
 int main(int argc, char **argv) {
-    if (argc != 2 || string(argv[1]) != "--isolated-test" ||
-        g_strcmp0(g_getenv("XDG_SESSION_ID"), "temper-fixture"))
+    if (argc != 2 || g_strcmp0(g_getenv("XDG_SESSION_ID"), "temper-fixture"))
         return 2;
-    exercise();
+    if (string(argv[1]) == "--isolated-suggestion")
+        binding();
+    else if (string(argv[1]) == "--isolated-test")
+        exercise();
+    else
+        return 2;
 }

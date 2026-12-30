@@ -127,6 +127,13 @@ struct Fixture {
                 R"("},"key":"theme","value":"dark","memory_kind":"preference","source_refs":[],"supersedes":null}}})",
             stale);
     }
+    void agent(string id, string title = "Build", bool stale = false) {
+        observe(R"({"type":"cognition_proposal","proposal":{"proposal_id":")" + id + R"(","digest":")" +
+                    string(64, 'e') +
+                    R"(","explanation":"Use the local build.","change":{"kind":"agent_task","title":")" +
+                    title + R"(","goal":"Compile\nthen check."}}})",
+                stale);
+    }
     JsonObject *last(string type) {
         assert(!sent.empty() && field(sent.back().get(), "type") == type);
         return sent.back().get();
@@ -158,6 +165,145 @@ void bounded() {
     f.notice(11);
     f.channel->invalidate();
     assert(!f.count());
+}
+
+void suggestions() {
+    Fixture unassigned(""), a, b;
+    unassigned.agent("work");
+    assert(unassigned.count() == 1 && eva_suggestions(unassigned.channel).empty());
+    a.agent("stale", "Build", true);
+    a.agent("repair-fix");
+    a.agent("plan-node-private");
+    a.proposal("memory");
+    assert(a.count() == 3 && eva_suggestions(a.channel).empty());
+    a.agent("one");
+    b.agent("one");
+    auto task = eva_suggestions(a.channel).at(0);
+    assert(task->id == "one" && task->digest == string(64, 'e') && task->title == "Build" &&
+           task->goal == "Compile\nthen check." && task->explanation == "Use the local build.");
+    auto copy = make_shared<const EvaSuggestion>(*task);
+    assert(!eva_guard_suggestion({}, task) && !eva_guard_suggestion(a.channel, {}) &&
+           !eva_guard_suggestion(a.channel, copy) && !eva_guard_suggestion(b.channel, task) &&
+           !eva_consume_suggestion(a.channel, task));
+    assert(eva_guard_suggestion(a.channel, task) && eva_guard_suggestion(a.channel, task));
+    assert(!eva_consume_suggestion(b.channel, task) && !eva_consume_suggestion(a.channel, copy));
+    // Neither duplicate broadcasts nor delayed unrelated results replace
+    // the exact suggestion being reviewed.
+    a.agent("one", "A different task");
+    a.observe(R"({"type":"cognition_proposal_result","proposal_id":"one","status":"handoff_sent"})");
+    a.observe(R"({"type":"plan_approval_result","proposal_id":"one","status":"handoff_sent"})");
+    for (int i = 0; i < 8; ++i)
+        a.agent("later-" + to_string(i));
+    auto available = eva_suggestions(a.channel);
+    assert(a.count() == 4 && available.size() == 4 && available.front() == task &&
+           available.back()->id == "later-7");
+    assert(eva_consume_suggestion(a.channel, task));
+    assert(!eva_consume_suggestion(a.channel, task) && !eva_guard_suggestion(a.channel, task));
+    // A failed transmit after local consumption must never restore approval.
+    // Shift the ordinary retirement cache past its bound before replay.
+    for (int i = 0; i < 40; ++i) {
+        a.agent("used-" + to_string(i));
+        auto next = eva_suggestions(a.channel).back();
+        assert(eva_guard_suggestion(a.channel, next) && eva_consume_suggestion(a.channel, next));
+    }
+    a.agent("one");
+    assert(a.count() == 3 && b.count() == 1 && a.sent.empty() && b.sent.empty());
+    auto other = eva_suggestions(b.channel).front();
+    assert(eva_guard_suggestion(b.channel, other));
+    b.observe(R"({"type":"cognition_notice_withdrawn","reason":"locked"})");
+    b.agent("one");
+    assert(!b.count() && !eva_consume_suggestion(b.channel, other));
+    b.agent("another");
+    auto last = eva_suggestions(b.channel).front();
+    assert(eva_guard_suggestion(b.channel, last));
+    b.channel->invalidate();
+    assert(eva_suggestions(b.channel).empty() && !eva_guard_suggestion(b.channel, last) &&
+           !eva_consume_suggestion(b.channel, last));
+}
+
+void evictions() {
+    Fixture f;
+    f.agent("repeated");
+    auto old = eva_suggestions(f.channel).front();
+    for (int i = 0; i < 4; ++i)
+        f.agent("other-" + to_string(i));
+    f.agent("repeated");
+    assert(eva_suggestions(f.channel).back() != old && !eva_guard_suggestion(f.channel, old));
+    f.observe(R"({"type":"cognition_notice_withdrawn","reason":"locked"})");
+    f.agent("oldest");
+    auto first = eva_suggestions(f.channel).front();
+    assert(eva_guard_suggestion(f.channel, first));
+    for (int i = 0; i < 3; ++i) {
+        f.agent("next-" + to_string(i));
+        assert(eva_guard_suggestion(f.channel, eva_suggestions(f.channel).back()));
+    }
+    f.agent("fresh");
+    assert(!eva_guard_suggestion(f.channel, first) && !eva_consume_suggestion(f.channel, first));
+    auto rows = eva_suggestions(f.channel);
+    f.agent("oldest");
+    assert(rows.size() == 4 && rows.back()->id == "fresh" && rows == eva_suggestions(f.channel));
+    f.observe(R"({"type":"cognition_proposal_result","proposal_id":"next-0","status":"proposal_stale"})");
+    assert(f.count() == 3 && !eva_consume_suggestion(f.channel, rows.front()));
+}
+
+void guard_limit() {
+    Fixture f;
+    f.agent("bound");
+    auto first = eva_suggestions(f.channel).front();
+    assert(eva_guard_suggestion(f.channel, first));
+    for (int i = 1; i < 1024; ++i) {
+        f.agent("used-" + to_string(i));
+        auto next = eva_suggestions(f.channel).back();
+        assert(eva_guard_suggestion(f.channel, next) && eva_consume_suggestion(f.channel, next));
+    }
+    f.agent("new");
+    auto newest = eva_suggestions(f.channel).back();
+    assert(!eva_guard_suggestion(f.channel, newest) && !eva_consume_suggestion(f.channel, newest));
+    assert(eva_guard_suggestion(f.channel, first) && eva_consume_suggestion(f.channel, first));
+    f.agent("used-1");
+    f.agent("bound");
+    assert(f.count() == 1 && eva_suggestions(f.channel).front() == newest);
+}
+
+void guarded_actions() {
+    Fixture f;
+    const string approve = "Approve and open draft composer";
+    f.agent("first");
+    f.agent("other", "Other");
+    auto first = eva_suggestions(f.channel).front();
+    f.open();
+    f.click("Agent task · Build");
+    f.shown(approve);
+    g_autoptr(GtkWidget) stale = GTK_WIDGET(g_object_ref(f.get(approve)));
+    assert(eva_guard_suggestion(f.channel, first));
+    f.shown("Decline");
+    assert(!f.get(approve) && preview(GTK_WIDGET(f.dialog)).find("Project plans") != string::npos);
+    g_signal_emit_by_name(stale, "clicked");
+    assert(f.sent.empty());
+    gtk_window_destroy(f.dialog);
+    f.open();
+    f.click("Agent task · Other");
+    f.shown(approve);
+    f.click(approve);
+    assert(field(f.last("cognition_proposal_approve"), "proposal_id") == "other");
+    f.observe(R"({"type":"cognition_proposal_result","proposal_id":"other","status":"handoff_sent"})");
+    f.click("Agent task · Build");
+    f.shown("Decline");
+    assert(!f.get(approve) && eva_guard_suggestion(f.channel, first));
+    f.click("Decline");
+    auto *declined = f.last("cognition_proposal_decline");
+    assert(field(declined, "proposal_id") == "first" && json_object_get_size(declined) == 2);
+    assert(!eva_consume_suggestion(f.channel, first) && !f.count());
+    f.observe(R"({"type":"cognition_proposal_result","proposal_id":"first","status":"declined"})");
+    f.agent("first");
+    assert(f.count() == 0);
+    f.agent("final");
+    auto final_task = eva_suggestions(f.channel).at(0);
+    assert(eva_guard_suggestion(f.channel, final_task));
+    f.click("Agent task · Build");
+    f.shown("Decline");
+    assert(eva_consume_suggestion(f.channel, final_task));
+    assert(!f.get("Decline") && !f.count() && f.sent.size() == 2);
 }
 
 void notices() {
@@ -274,6 +420,9 @@ void actions() {
 } // namespace
 int main() {
     bounded();
+    suggestions();
+    evictions();
+    guard_limit();
     if (!gtk_init_check()) {
         cout << "Use Xvfb for rendered Shared Eva inbox checks\n";
         return 0;
@@ -281,5 +430,6 @@ int main() {
     notices();
     actions();
     drafts();
+    guarded_actions();
     cout << "Shared Eva inbox checks passed\n";
 }

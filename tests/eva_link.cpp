@@ -380,17 +380,30 @@ void report_workspace(unsigned count) {
     send("plan_retire", true);
     send("plan_proof_read", true);
     send("plan_prepare_node", false); // An empty object is not a project context.
+    send("plan_select_reviewed", false);
+    send("plan_approve_selected", false);
     string context = R"({"host_id":")" + s.host +
                      R"(","pane_id":"pane","project_id":"project","task_id":null,"revision":2})";
     g_autoptr(JsonNode) scope = json_from_string(context.c_str(), nullptr);
     json_object_set_object_member(body, "context", json_node_dup_object(scope));
-    for (auto kind : {"plan_prepare_node", "plan_approve_selected", "plan_repair_proof_read",
-                      "plan_repair_propose_reviewed"})
+    send("plan_select_reviewed", true);
+    send("plan_approve_selected", true);
+    for (auto kind : {"plan_prepare_node", "plan_repair_proof_read", "plan_repair_propose_reviewed"})
         send(kind, count == 24);
-    for (auto kind : {"plan_repair_propose", "plan_select", "plan_select_reviewed", "plan_approval_result",
+    for (auto kind : {"plan_repair_propose", "plan_select", "plan_selection_result", "plan_approval_result",
                       "plan_node_preparation_result", "plan_repair_proof_page", "plan_other"})
         send(kind, false);
-    for (auto kind : {"plan_node_preparation_result", "plan_approval_result", "plan_repair_proof_page"}) {
+    auto foreign = context;
+    foreign.replace(foreign.find(s.host), s.host.size(), "another-host");
+    for (auto kind : {"plan_selection_result", "plan_approval_result"}) {
+        s.reply(link, R"({"type":")" + string(kind) + R"(","context":)" + context + "}");
+        assert(received == vector<string>{kind});
+        received.clear();
+        s.reply(link, R"({"type":")" + string(kind) + R"("})");
+        s.reply(link, R"({"type":")" + string(kind) + R"(","context":)" + foreign + "}");
+        assert(received.empty());
+    }
+    for (auto kind : {"plan_node_preparation_result", "plan_repair_proof_page"}) {
         s.reply(link, R"({"type":")" + string(kind) + R"(","context":)" + context + "}");
         if (count == 24) {
             assert(received == vector<string>{kind});
@@ -398,12 +411,8 @@ void report_workspace(unsigned count) {
         } else
             assert(received.empty());
     }
-    s.reply(link, R"({"type":"plan_prepare_node","context":)" + context + "}");
-    s.reply(link, R"({"type":"plan_selection_result","context":)" + context + "}");
-    s.reply(link, R"({"type":"plan_approval_result"})");
-    auto foreign = context;
-    foreign.replace(foreign.find(s.host), s.host.size(), "another-host");
-    s.reply(link, R"({"type":"plan_approval_result","context":)" + foreign + "}");
+    for (auto kind : {"plan_select", "plan_select_reviewed", "plan_approve_selected", "plan_prepare_node"})
+        s.reply(link, R"({"type":")" + string(kind) + R"(","context":)" + context + "}");
     s.reply(link, R"({"type":"plan_proof_page","prepared_goal_checks":[]})");
     s.reply(link, R"({"type":"plan_proof_page","context":)" + foreign + R"(,"prepared_goal_checks":[]})");
     assert(received.empty());
@@ -438,6 +447,8 @@ void report_workspace(unsigned count) {
     assert(received == vector<string>{"plan_result"});
     link.withdraw();
     assert(!link.reports_supported() && !link.plan_actions_supported());
+    json_object_set_string_member(body, "type", "plan_select_reviewed");
+    assert(!link.send_workspace(body));
 }
 void fallback() {
     Mock s;

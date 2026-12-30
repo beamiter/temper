@@ -66,7 +66,8 @@ int main() {
         json_object_set_string_member(o, "type", type);
         return o;
     };
-    for (bool actions : {false, true}) {
+    for (auto count : {10, 16, 20, 24}) {
+        bool actions = count == 24;
         int requests = 0, replies = 0;
         EvaChannel bound(
             ctx,
@@ -75,30 +76,32 @@ int main() {
                 ++requests;
                 return true;
             },
-            true, true, actions);
+            count >= 16, count >= 20, actions);
         auto *dialog = GTK_WINDOW(gtk_window_new());
         gtk_window_present(dialog);
         bound.listen(dialog, [&](JsonObject *) { ++replies; });
-        assert(bound.reports() && bound.plan_actions() == actions);
-        for (auto kind : {"plan_prepare_node", "plan_approve_selected", "plan_repair_proof_read",
-                          "plan_repair_propose_reviewed"}) {
-            assert(bound.send(packet(kind, ctx)) == actions);
+        assert(bound.reports() == (count >= 20) && bound.plan_actions() == actions);
+        auto request = [&](const char *kind, bool supported) {
+            assert(bound.send(packet(kind, ctx)) == supported);
             assert(!bound.send(packet(kind, stale)));
             g_autoptr(JsonObject) wrong_way = packet(kind, ctx);
             bound.receive(wrong_way);
-        }
-        for (auto kind : {"plan_repair_propose", "plan_select", "plan_select_reviewed",
-                          "plan_selection_result", "plan_repair_future"}) {
-            g_autoptr(JsonObject) unsupported = packet(kind, ctx);
-            assert(!bound.send(json_object_ref(unsupported)));
-            bound.receive(unsupported);
-        }
-        assert(!replies && requests == (actions ? 4 : 0));
-        for (auto kind : {"plan_node_preparation_result", "plan_approval_result", "plan_repair_proof_page"}) {
+            json_object_remove_member(wrong_way, "context");
+            assert(!bound.send(json_object_ref(wrong_way)));
+        };
+        for (auto kind : {"plan_select_reviewed", "plan_approve_selected"})
+            request(kind, true);
+        for (auto kind : {"plan_prepare_node", "plan_repair_proof_read", "plan_repair_propose_reviewed"})
+            request(kind, actions);
+        for (auto kind : {"plan_repair_propose", "plan_select", "plan_repair_future"})
+            request(kind, false);
+        assert(!replies && requests == (actions ? 5 : 2));
+        auto response = [&](const char *kind, bool supported) {
             g_autoptr(JsonObject) reply = packet(kind, ctx);
             assert(!bound.send(json_object_ref(reply)));
+            auto expected = replies + int(supported);
             bound.receive(reply);
-            auto expected = replies;
+            assert(replies == expected);
             for (auto context : {stale, EvaContext{"other", "pane-id", "one", 4},
                                  EvaContext{"temper-host", "other", "one", 4},
                                  EvaContext{"temper-host", "pane-id", "other", 4},
@@ -109,18 +112,32 @@ int main() {
             json_object_remove_member(reply, "context");
             bound.receive(reply);
             assert(replies == expected);
-        }
-        assert(replies == (actions ? 3 : 0));
+        };
+        for (auto kind : {"plan_selection_result", "plan_approval_result"})
+            response(kind, true);
+        for (auto kind : {"plan_node_preparation_result", "plan_repair_proof_page"})
+            response(kind, actions);
+        assert(replies == (actions ? 4 : 2));
         assert(bound.send(packet("plan_catalog", ctx)) && bound.send(packet("plan_retire", ctx)));
-        assert(requests == (actions ? 6 : 2));
+        assert(requests == (actions ? 7 : 4));
         bound.invalidate();
         assert(!bound.plan_actions() && !bound.send(packet("plan_prepare_node", ctx)));
+        assert(!bound.send(packet("plan_approve_selected", ctx)));
     }
     for (auto invalid :
          {EvaContext{"temper-host", "pane-id", "", 4}, EvaContext{"temper-host", "pane-id", "one", 0},
           EvaContext{"temper-host", "pane-id", "bad project", 4}}) {
         EvaChannel no_scope(invalid, [](JsonObject *) { return true; }, true, true, true);
         assert(!no_scope.send(packet("plan_prepare_node", invalid)));
+        assert(!no_scope.send(packet("plan_select_reviewed", invalid)));
+        assert(!no_scope.send(packet("plan_approve_selected", invalid)));
+        auto *dialog = GTK_WINDOW(gtk_window_new());
+        gtk_window_present(dialog);
+        no_scope.listen(dialog, [](JsonObject *) { assert(false); });
+        for (auto kind : {"plan_selection_result", "plan_approval_result"}) {
+            g_autoptr(JsonObject) reply = packet(kind, invalid);
+            no_scope.receive(reply);
+        }
     }
     EvaChannel previous(ctx, [](JsonObject *) { return true; }, true, false, true);
     assert(!previous.plan_actions());

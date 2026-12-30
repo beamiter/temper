@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <deque>
 #include <map>
+#include <set>
 #include <string_view>
 
 namespace temper {
@@ -80,6 +81,7 @@ struct Item {
     Kind kind;
     string id, title, detail, digest;
     Approval approval = Approval::none;
+    EvaSuggestionPtr suggestion{};
 };
 using Record = shared_ptr<const Item>;
 using Entries = deque<Record>;
@@ -162,6 +164,7 @@ Record proposal(const EvaContext &ctx, JsonObject *o) {
     auto *change = object(member(o, "change"));
     auto type = field(change, "kind");
     string title, prefix;
+    EvaSuggestionPtr suggestion;
     Approval approval = Approval::none;
     if (type == "remember" && remember(ctx, change)) {
         title = "Memory · " + field(change, "key");
@@ -179,11 +182,18 @@ Record proposal(const EvaContext &ctx, JsonObject *o) {
             prefix = "Approval opens the draft composer for project " + ctx.project_id +
                      ". No task is created or run. You must enter the local command yourself and choose "
                      "Create draft. The queue requires separate review and start actions.";
+            // Repair suggestions already have a source. Prepared plan nodes
+            // are private to the plan that requested them.
+            if (!id.starts_with("repair-") && !id.starts_with("plan-node-") && token(ctx.host_id) &&
+                token(ctx.pane_id) && (ctx.task_id.empty() || token(ctx.task_id)))
+                suggestion = make_shared<const EvaSuggestion>(id, digest, field(change, "title"),
+                                                              field(change, "goal"), field(o, "explanation"));
         } else
             prefix = "Read only. Opening a task draft requires a project assigned to this pane.";
     } else
         return {};
-    return make_shared<Item>(Item{Kind::proposal, id, title, prefix + "\n\n" + exact(o), digest, approval});
+    return make_shared<Item>(
+        Item{Kind::proposal, id, title, prefix + "\n\n" + exact(o), digest, approval, std::move(suggestion)});
 }
 
 bool contains(const Entries &entries, const string &id) {
@@ -193,9 +203,19 @@ struct View;
 struct Board {
     Entries notices, proposals, goals;
     deque<string> displayed, retired;
+    // Binding an ordinary proposal guards its ID on this connection even
+    // when the request times out or fails. Never recycle a consumed ID.
+    set<string> guarded;
     weak_ptr<View> view;
     string status, pending_goal, pending_proposal;
 
+    Record current(const EvaSuggestionPtr &suggestion) const {
+        if (!suggestion || pending_proposal == suggestion->id)
+            return {};
+        auto it = ranges::find(proposals, suggestion, &Item::suggestion);
+        return it == proposals.end() ? Record{} : *it;
+    }
+    bool protected_task(const Record &item) const { return item->suggestion && guarded.contains(item->id); }
     bool read(const string &id) const { return ranges::find(displayed, id) != displayed.end(); }
     void track(deque<string> &queue, const string &id) {
         if (queue.size() >= 32)
@@ -203,10 +223,13 @@ struct Board {
         queue.push_back(id);
     }
     bool add(Entries &records, Record item) {
-        if (!item || contains(records, item->id) || ranges::find(retired, item->id) != retired.end())
+        if (!item || contains(records, item->id) || ranges::find(retired, item->id) != retired.end() ||
+            (item->kind == Kind::proposal && guarded.contains(item->id)))
             return false;
-        if (records.size() >= 4)
-            records.pop_front();
+        if (records.size() >= 4) {
+            auto oldest = ranges::find_if_not(records, [this](auto &row) { return protected_task(row); });
+            records.erase(oldest == records.end() ? records.begin() : oldest);
+        }
         records.push_back(std::move(item));
         return true;
     }
@@ -262,6 +285,10 @@ struct Board {
                 return false;
             if (!absent(msg, "proposal_id")) {
                 if (!token(id) || (pending_proposal != id && !contains(proposals, id)))
+                    return false;
+                // Late generic approval results cannot decide a plan binding.
+                if (guarded.contains(id) && pending_proposal != id && result != "declined" &&
+                    result != "proposal_stale")
                     return false;
                 retire(proposals, id);
                 if (pending_proposal == id)
@@ -385,7 +412,9 @@ struct View : enable_shared_from_this<View> {
         selected = item;
         painted = false;
         gtk_label_set_text(GTK_LABEL(heading), item->title.c_str());
-        set_text(item->detail);
+        bool guarded = board->protected_task(item);
+        set_text(guarded ? "Review this suggestion in Project plans or decline it here.\n\n" + item->detail
+                         : item->detail);
         clear(actions);
         auto action = [&](const char *title, bool approve = false) {
             add(actions,
@@ -399,7 +428,7 @@ struct View : enable_shared_from_this<View> {
             action("Decline");
             if (item->approval == Approval::memory)
                 action("Approve this memory", true);
-            else if (item->approval == Approval::draft)
+            else if (item->approval == Approval::draft && !guarded)
                 action("Approve and open draft composer", true);
         }
         refresh();
@@ -433,7 +462,8 @@ struct View : enable_shared_from_this<View> {
         auto channel = owner.lock();
         if (!channel || !active(item) || !painted || (approve && item->approval == Approval::none))
             return;
-        if (approve && item->approval == Approval::draft && !token(channel->context().project_id))
+        if (approve && item->approval == Approval::draft &&
+            (!token(channel->context().project_id) || board->protected_task(item)))
             return;
         JsonObject *body = nullptr;
         if (item->kind == Kind::notice) {
@@ -479,6 +509,43 @@ struct View : enable_shared_from_this<View> {
     }
 };
 } // namespace
+
+vector<EvaSuggestionPtr> eva_suggestions(const shared_ptr<EvaChannel> &channel) {
+    vector<EvaSuggestionPtr> result;
+    if (auto board = board_for(channel, false))
+        for (const auto &row : board->proposals)
+            if (row->suggestion && row->id != board->pending_proposal)
+                result.push_back(row->suggestion);
+    return result;
+}
+
+bool eva_guard_suggestion(const shared_ptr<EvaChannel> &channel, const EvaSuggestionPtr &suggestion) {
+    auto board = board_for(channel, false);
+    if (!board)
+        return false;
+    auto item = board->current(suggestion);
+    if (!item)
+        return false;
+    if (board->protected_task(item))
+        return true;
+    // Bound memory without dropping old guards and making replay possible.
+    if (board->guarded.size() >= 1024)
+        return false;
+    board->guarded.insert(item->id);
+    if (auto view = board->view.lock(); view && view->selected == item)
+        view->show(item);
+    return true;
+}
+
+bool eva_consume_suggestion(const shared_ptr<EvaChannel> &channel, const EvaSuggestionPtr &suggestion) {
+    auto board = board_for(channel, false);
+    if (!board || !board->current(suggestion) || !board->guarded.contains(suggestion->id))
+        return false;
+    board->retire(board->proposals, suggestion->id);
+    if (auto view = board->view.lock())
+        view->refresh();
+    return true;
+}
 
 void eva_inbox_observe(const shared_ptr<EvaChannel> &channel, JsonObject *message) {
     if (!channel || !channel->active() || !message)

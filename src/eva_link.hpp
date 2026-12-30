@@ -59,12 +59,18 @@ inline bool allowed(JsonObject *message, std::string_view host, bool reports, bo
         return !outgoing && (!json_object_has_member(message, "prepared_goal_checks") ||
                              (actions && project_context(context, host)));
 
+    // Every workspace negotiates proposals and delegation. Reviewed binding
+    // uses these base capabilities, including approval of a selected proposal.
+    if (type == "plan_select_reviewed" || type == "plan_approve_selected")
+        return outgoing && project_context(context, host);
+    if (type == "plan_selection_result" || type == "plan_approval_result")
+        return !outgoing && project_context(context, host);
+
     // Never substitute the unreviewed repair or generic selection routes.
-    if (type == "plan_prepare_node" || type == "plan_approve_selected" || type == "plan_repair_proof_read" ||
+    if (type == "plan_prepare_node" || type == "plan_repair_proof_read" ||
         type == "plan_repair_propose_reviewed")
         return outgoing && actions && project_context(context, host);
-    if (type == "plan_node_preparation_result" || type == "plan_approval_result" ||
-        type == "plan_repair_proof_page")
+    if (type == "plan_node_preparation_result" || type == "plan_repair_proof_page")
         return !outgoing && actions && project_context(context, host);
 
     if (!reports || !context || !JSON_NODE_HOLDS_OBJECT(context))
