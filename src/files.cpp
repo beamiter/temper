@@ -1,4 +1,5 @@
 #include "files.hpp"
+#include "notebook.hpp"
 #include <algorithm>
 #include <atomic>
 #include <charconv>
@@ -595,6 +596,7 @@ struct Tree {
     using Listing = std::vector<Item>;
     GtkWidget *panel{}, *rows{}, *filter{}, *hidden{}, *status{};
     std::function<void(string)> open;
+    std::function<bool(string)> open_notebook;
     string root;
     std::map<string, Listing> loaded;
     std::set<string> expanded;
@@ -668,6 +670,11 @@ struct Tree {
                 name = (expanded.contains(item.path) ? "▾  " : "▸  ") + name;
             auto *b = button(row, name.c_str(), [this, it = item] {
                 if (!it.dir) {
+                    if (open_notebook && is_notebook_path(it.path)) {
+                        auto launch = open_notebook;
+                        if (launch(it.path))
+                            return;
+                    }
                     auto *preview = new Preview;
                     preview->path = it.path;
                     preview->build(GTK_WINDOW(gtk_widget_get_root(panel)), false);
@@ -698,10 +705,12 @@ struct Tree {
 };
 } // namespace
 
-GtkWidget *files_panel(const string &root, std::function<void(string)> open_directory) {
+GtkWidget *files_panel(const string &root, std::function<void(string)> open_directory,
+                       std::function<bool(string)> open_notebook) {
     auto *t = new Tree;
     t->root = root;
     t->open = std::move(open_directory);
+    t->open_notebook = std::move(open_notebook);
     t->panel = box(true);
     g_object_set_data_full(G_OBJECT(t->panel), "tree", t, [](gpointer p) { delete static_cast<Tree *>(p); });
     if (!valid_path(root)) {

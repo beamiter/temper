@@ -334,10 +334,25 @@ string render_workflow(const Workflow &w, const map<string, string> &values) {
 }
 
 namespace {
-void arguments(GtkWindow *library, const Workflow &w, function<void(string)> paste) {
+// A delayed activation can keep a button or entry alive after its window
+// closes. Never use its sibling widgets (or the insertion callback) then.
+struct DialogRef {
+    GWeakRef window;
+    explicit DialogRef(GtkWindow *dialog) { g_weak_ref_init(&window, dialog); }
+    ~DialogRef() { g_weak_ref_clear(&window); }
+    GtkWindow *acquire() {
+        auto *dialog = GTK_WINDOW(g_weak_ref_get(&window));
+        if (dialog && !gtk_widget_get_realized(GTK_WIDGET(dialog)))
+            g_clear_object(&dialog);
+        return dialog;
+    }
+};
+
+void arguments(GtkWindow *library, const Workflow &w, WorkflowInsert insert) {
     using namespace ui;
     auto body = pad(column(12), 18);
     auto dlg = dialog(library, w.name.c_str(), 530, 370, body);
+    auto owner = make_shared<DialogRef>(dlg);
     if (!w.description.empty())
         add(body, label(w.description));
     add(body, label(w.source, "dim-label"));
@@ -352,16 +367,32 @@ void arguments(GtkWindow *library, const Workflow &w, function<void(string)> pas
             add(captions, label(arg.description, "dim-label"));
         auto entry = entries[arg.name] = add(item, gtk_entry_new());
         string initial = arg.initial.value_or("");
-        auto reset = [entry, initial] { gtk_editable_set_text(GTK_EDITABLE(entry), initial.c_str()); };
-        reset();
+        gtk_editable_set_text(GTK_EDITABLE(entry), initial.c_str());
+        auto reset = [owner, entry, initial] {
+            g_autoptr(GtkWindow) form = owner->acquire();
+            if (form)
+                gtk_editable_set_text(GTK_EDITABLE(entry), initial.c_str());
+        };
         add(item, icon("edit-undo-symbolic", "Restore initial value", reset));
     }
     auto preview = add(body, label("", "monospace"));
     gtk_label_set_wrap(GTK_LABEL(preview), true);
     gtk_label_set_wrap_mode(GTK_LABEL(preview), PANGO_WRAP_WORD_CHAR);
     gtk_label_set_lines(GTK_LABEL(preview), 4);
+    auto error = add(body, label("", "error"));
+    gtk_label_set_wrap(GTK_LABEL(error), true);
+    gtk_label_set_ellipsize(GTK_LABEL(error), PANGO_ELLIPSIZE_NONE);
+    visible(error, false);
     auto submit = add(body, styled(gtk_button_new_with_label("Insert at prompt"), "suggested-action"));
-    auto refresh = [=](bool insert) {
+    // Share one copy of the template, bindings and submission guard across
+    // all signals, including synchronously emitted changes during teardown.
+    auto update = [=, submitting = false](bool commit) mutable {
+        if (submitting)
+            return;
+        g_autoptr(GtkWindow) form = owner->acquire();
+        if (!form)
+            return;
+        visible(error, false);
         map<string, string> values;
         for (auto &[name, entry] : entries)
             values[name] = gtk_editable_get_text(GTK_EDITABLE(entry));
@@ -375,25 +406,41 @@ void arguments(GtkWindow *library, const Workflow &w, function<void(string)> pas
         }
         gtk_widget_set_sensitive(submit, true);
         gtk_label_set_text(GTK_LABEL(preview), rendered.c_str());
-        if (insert) {
-            gtk_window_destroy(library);
-            paste(rendered);
+        if (!commit)
+            return;
+        auto *parent = gtk_window_get_transient_for(form);
+        if (!parent || !gtk_widget_get_realized(GTK_WIDGET(parent)))
+            return;
+        g_autoptr(GtkWindow) picker = GTK_WINDOW(g_object_ref(parent));
+        submitting = true;
+        auto rejection = insert(rendered);
+        if (!gtk_widget_get_realized(GTK_WIDGET(form)))
+            return;
+        if (rejection) {
+            submitting = false;
+            gtk_label_set_text(GTK_LABEL(error), ("Nothing inserted. " + *rejection).c_str());
+            visible(error, true);
+            return;
         }
+        gtk_window_destroy(form);
+        gtk_window_destroy(picker);
     };
+    auto state = make_shared<decltype(update)>(std::move(update));
+    auto refresh = [state](bool commit) { (*state)(commit); };
     for (auto &[_, entry] : entries) {
         connect(entry, "changed", [refresh] { refresh(false); });
         connect(entry, "activate", [refresh] { refresh(true); });
     }
     connect(submit, "clicked", [refresh] { refresh(true); });
-    refresh(false);
     gtk_window_present(dlg);
+    refresh(false);
 }
 string folded(const string &s) {
     return ui::take(g_utf8_casefold(s.c_str(), -1));
 }
 } // namespace
 
-void workflows(GtkWindow *parent, string query, function<void(string)> paste) {
+void workflows(GtkWindow *parent, string query, WorkflowInsert insert) {
     using namespace ui;
     auto body = pad(column(10), 16);
     auto dlg = dialog(parent, "Workflows", 570, 450, body);
@@ -406,18 +453,18 @@ void workflows(GtkWindow *parent, string query, function<void(string)> paste) {
     add(body, scroll(list));
     auto footer = add(body, label("Loading workflows…", "dim-label"));
     struct Scan {
-        GWeakRef window;
+        shared_ptr<DialogRef> owner;
         GtkWidget *search, *list, *footer;
-        function<void(string)> paste;
+        WorkflowInsert insert;
         WorkflowLibrary library;
     };
-    auto scan = new Scan{{}, search, list, footer, std::move(paste), {}};
-    g_weak_ref_init(&scan->window, dlg);
+    auto scan = new Scan{make_shared<DialogRef>(dlg), search, list, footer, std::move(insert), {}};
     auto task = g_task_new(
         nullptr, nullptr,
         [](GObject *, GAsyncResult *result, gpointer) {
             auto data = static_cast<Scan *>(g_task_get_task_data(G_TASK(result)));
-            auto dialog = GTK_WINDOW(g_weak_ref_get(&data->window));
+            auto owner = data->owner;
+            g_autoptr(GtkWindow) dialog = owner->acquire();
             if (!dialog)
                 return;
             auto &library = data->library;
@@ -436,12 +483,19 @@ void workflows(GtkWindow *parent, string query, function<void(string)> paste) {
                 for (auto &tag : w.tags)
                     index += " " + tag;
                 rows.emplace_back(btn, folded(index));
-                connect(btn, "clicked", [dialog, w, paste = data->paste] { arguments(dialog, w, paste); });
+                connect(btn, "clicked", [owner, w, insert = data->insert] {
+                    g_autoptr(GtkWindow) picker = owner->acquire();
+                    if (picker)
+                        arguments(picker, w, insert);
+                });
             }
             auto empty =
                 add(data->list,
                     label("No matching workflows. Add a YAML or TOML file to the workflow directory."));
-            auto filter = [rows = std::move(rows), empty, search = data->search](bool open) {
+            auto filter = [owner, rows = std::move(rows), empty, search = data->search](bool open) {
+                g_autoptr(GtkWindow) picker = owner->acquire();
+                if (!picker)
+                    return;
                 auto q = folded(gtk_editable_get_text(GTK_EDITABLE(search)));
                 GtkWidget *first = nullptr;
                 for (auto &[btn, text] : rows) {
@@ -457,14 +511,9 @@ void workflows(GtkWindow *parent, string query, function<void(string)> paste) {
             connect(data->search, "changed", [filter] { filter(false); });
             connect(data->search, "activate", [filter] { filter(true); });
             filter(false);
-            g_object_unref(dialog);
         },
         nullptr);
-    g_task_set_task_data(task, scan, [](gpointer p) {
-        auto data = static_cast<Scan *>(p);
-        g_weak_ref_clear(&data->window);
-        delete data;
-    });
+    g_task_set_task_data(task, scan, [](gpointer p) { delete static_cast<Scan *>(p); });
     g_task_run_in_thread(task, [](GTask *task, gpointer, gpointer data, GCancellable *) {
         auto &lib = static_cast<Scan *>(data)->library;
         try {

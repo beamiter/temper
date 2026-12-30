@@ -230,7 +230,9 @@ void Window::palette(std::string query) {
         terminal->paste(cmd);
     };
 
-    p->populate = [this, p, now, valid, paste] {
+    auto insert = workflow_target(
+        source, [this] { return !launch.safe && !closing && has(active()) ? active() : nullptr; });
+    p->populate = [this, p, now, valid, paste, insert] {
         if (!valid())
             return p->message("Source pane is no longer active");
         string input = gtk_editable_get_text(GTK_EDITABLE(p->entry));
@@ -264,7 +266,7 @@ void Window::palette(std::string query) {
             auto text = input.substr(1);
             if (input[0] == ':') {
                 rows.push_back({"Browse workflows · 工作流", text, "Enter",
-                                [this, text, paste] { workflows(win, text, paste); }});
+                                [this, text, insert] { workflows(win, text, insert); }});
             } else if (cfg.ai_enabled) {
                 rows.push_back({"Ask AI · 询问 AI", text, "Enter", [this, text] { ai(text); }});
             } else
@@ -289,8 +291,19 @@ void Window::palette(std::string query) {
             if (scene && (action.empty() || cmd.id != action))
                 continue;
             int score = scene ? 5 : std::max(rank(term, cmd.title), rank(term, cmd.id));
-            if (score)
-                rows.push_back({cmd.title, {}, cmd.keys, cmd.run, nullptr, score});
+            if (!score)
+                continue;
+            auto run = cmd.run;
+            if (cmd.id == "open_workflows") {
+                // The source can disappear between rendering and activation.
+                run = [this, valid, run] {
+                    if (valid())
+                        run();
+                    else if (!closing)
+                        notify("The original terminal is no longer available or active.");
+                };
+            }
+            rows.push_back({cmd.title, {}, cmd.keys, std::move(run), nullptr, score});
         }
         if (launch.safe || !action.empty())
             return;

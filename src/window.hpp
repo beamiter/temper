@@ -90,6 +90,9 @@ class Window {
     void confirm(std::string text, ui::Action callback);
     void complete(Pane *, Block, long);
     void navigate(Pane *, int index);
+    void extend_selection(Pane *, int direction);
+    void copy_selected(bool output_only);
+    void reinput_selected();
     void jump_block(std::string filter, int delta);
     void browse(Pane *, int selected);
     void place_card(Pane *);

@@ -40,7 +40,8 @@ string fence(const string &text, const string &lang = "") {
         max_run = max(run, max_run);
     }
     string delimiter(max_run + 1, '`');
-    return delimiter + lang + "\n" + text + "\n" + delimiter + "\n\n";
+    return delimiter + lang + "\n" + text + (text.empty() || text.ends_with('\n') ? "" : "\n") + delimiter +
+           "\n\n";
 }
 
 string record_json(const Block &b) {
@@ -156,6 +157,25 @@ string document(const Selection &items, bool json, bool session) {
 
 string selected_document(const Selection &items, bool json) {
     return document(items, json, false);
+}
+
+optional<string> card_transcript(span<const Block> records, bool output_only) {
+    string text;
+    auto append = [&](const string &part) {
+        if (part.empty())
+            return;
+        if (!text.empty() && !text.ends_with('\n'))
+            text += '\n';
+        text += part;
+    };
+    for (const auto &b : records) {
+        if (!b.output_available)
+            return nullopt;
+        if (!output_only)
+            append(b.command);
+        append(b.output);
+    }
+    return text;
 }
 
 string compare_outputs(const Block &before, const Block &after) {

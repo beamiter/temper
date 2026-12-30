@@ -222,16 +222,21 @@ struct CardRange {
         if (end < 0 || end == r->cursor || std::max(end, r->anchor) >= int(p->blocks.size()))
             return;
         gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-        forget_review(p);
         r->cursor = end;
-        auto [first, last] = std::minmax(r->anchor, end);
-        r->ids.clear();
+        r->select(r->anchor, end);
+    }
+
+    void select(int from, int to) {
+        auto *p = pane;
+        forget_review(p);
+        auto [first, last] = std::minmax(from, to);
+        ids.clear();
         int i = 0;
         for (auto *card = gtk_widget_get_first_child(p->list); card;
              card = gtk_widget_get_next_sibling(card), ++i) {
             if (i >= first && i <= last) {
                 gtk_widget_add_css_class(card, "selected");
-                r->ids.push_back(p->blocks[i].id);
+                ids.push_back(p->blocks[i].id);
             } else
                 gtk_widget_remove_css_class(card, "selected");
         }
@@ -240,12 +245,21 @@ struct CardRange {
     static void end(GtkGestureDrag *, double, double, CardRange *r) {
         if (r->owner.expired() || r->anchor < 0)
             return;
+        int cursor = r->cursor;
         r->anchor = r->cursor = -1;
-        if (r->ids.size() < 2 || r->start() < 0)
+        int first = r->start();
+        if (r->ids.size() < 2 || first < 0)
             return r->reset();
-        gtk_label_set_text(GTK_LABEL(r->count), (to_string(r->ids.size()) + " selected").c_str());
-        visible(r->bar, true);
-        update_info(r->pane);
+        int last = first + int(r->ids.size()) - 1;
+        if (cursor == first || cursor == last)
+            r->pane->index = cursor;
+        r->show();
+    }
+
+    void show() {
+        gtk_label_set_text(GTK_LABEL(count), (to_string(ids.size()) + " selected").c_str());
+        visible(bar, true);
+        update_info(pane);
     }
 
     void attach() {
@@ -408,6 +422,68 @@ void Window::navigate(Pane *p, int index) {
     update_info(p);
 }
 
+void Window::extend_selection(Pane *p, int direction) {
+    auto *r = range(p);
+    if (!r || p->index < 0 || r->anchor >= 0)
+        return;
+    int anchor = p->index;
+    if (!r->ids.empty()) {
+        // Re-resolve the endpoints in case history was trimmed during selection.
+        int first = r->start(), last = first + int(r->ids.size()) - 1;
+        if (first < 0 || (p->index != first && p->index != last))
+            return clear_block_selection(p);
+        anchor = p->index == first ? last : first;
+    }
+    int cursor = std::clamp(p->index + direction, 0, int(p->blocks.size()) - 1);
+    if (cursor == anchor)
+        return navigate(p, anchor);
+    p->index = cursor;
+    r->select(anchor, cursor);
+    r->show();
+    jump(p);
+}
+
+void Window::copy_selected(bool output_only) {
+    auto *p = active();
+    auto *widget = gtk_window_get_focus(win);
+    if (widget && GTK_IS_LABEL(widget) && gtk_widget_is_ancestor(widget, p->list) &&
+        gtk_widget_get_mapped(widget)) {
+        int start, end;
+        if (gtk_label_get_selection_bounds(GTK_LABEL(widget), &start, &end)) {
+            auto *text = gtk_label_get_text(GTK_LABEL(widget));
+            return copy(p->root, take(g_utf8_substring(text, start, end)));
+        }
+    }
+    if (vte_terminal_get_has_selection(p->term->vte))
+        return vte_terminal_copy_clipboard_format(p->term->vte, VTE_FORMAT_TEXT);
+    if (!cards(p) && !output_only)
+        return;
+    int first = p->index;
+    size_t count = 1;
+    if (auto *r = range(p); r && !r->ids.empty()) {
+        first = r->start();
+        count = r->ids.size();
+    }
+    if (first < 0 || size_t(first) + count > p->blocks.size())
+        return notify("Select a command with retained output");
+    auto text = card_transcript(std::span(p->blocks).subspan(first, count), output_only);
+    if (!text)
+        return notify("A snapshot is missing. Clipboard unchanged.");
+    copy(p->root, *text);
+}
+
+void Window::reinput_selected() {
+    auto *p = active();
+    if (auto *r = range(p); r && !r->ids.empty())
+        return notify("Choose one command to insert, or use Review for multiple commands");
+    if (p->index < 0 || p->index >= int(p->blocks.size()) || p->external || !p->term->alive() ||
+        p->term->busy() || !safe_history_text(p->blocks[p->index].command))
+        return notify("Select a single-line command in an idle pane");
+    auto command = p->blocks[p->index].command;
+    navigate(p, -1);
+    p->term->paste(command);
+}
+
 void Window::browse(Pane *p, int selected) {
     if (!has(p))
         return;
@@ -561,20 +637,10 @@ void Window::layout(Pane *p) {
                 int first = r->start();
                 if (first < 0)
                     return notify("Selection no longer available");
-                string text;
-                for (size_t i = 0; i < r->ids.size(); ++i) {
-                    const auto &b = p->blocks[first + i];
-                    if (!b.output_available)
-                        return notify("A snapshot is missing. Clipboard unchanged.");
-                    if (i)
-                        text += "\n";
-                    text += b.command;
-                    if (!b.output.empty()) {
-                        text += "\n";
-                        text += b.output;
-                    }
-                }
-                copy(p->root, text);
+                auto text = card_transcript(std::span(p->blocks).subspan(first, r->ids.size()));
+                if (!text)
+                    return notify("A snapshot is missing. Clipboard unchanged.");
+                copy(p->root, *text);
                 notify("Copied " + to_string(r->ids.size()) + " commands and retained output");
             }));
         add(r->bar, button("Review selection", [this, p, r] {

@@ -7,6 +7,7 @@
 #include <memory>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -38,8 +39,14 @@ bool runnable(const NotebookSegment &s) {
 }
 
 string read_file(const string &file) {
-    if (!file.ends_with(".jtnb.md"))
+    if (!is_notebook_path(file))
         throw std::runtime_error("Expected a .jtnb.md file");
+    if (!g_path_is_absolute(file.c_str()) || !g_utf8_validate(file.data(), file.size(), nullptr))
+        throw std::runtime_error("Choose a local notebook with a UTF-8 path");
+    for (auto p = file.c_str(); *p; p = g_utf8_next_char(p)) {
+        if (*p == '\n' || *p == '\t' || !safe_char(g_utf8_get_char(p)))
+            throw std::runtime_error("The notebook path contains hidden or control characters");
+    }
     int fd = open(file.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
     struct stat st{};
     if (fd < 0 || fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size > off_t(max_file)) {
@@ -359,6 +366,12 @@ struct Batch : std::enable_shared_from_this<Batch> {
 };
 } // namespace
 
+bool is_notebook_path(const std::string &path) {
+    constexpr std::string_view suffix = ".jtnb.md";
+    return path.size() >= suffix.size() && path.find('\0') == std::string::npos &&
+           g_ascii_strcasecmp(path.c_str() + path.size() - suffix.size(), suffix.data()) == 0;
+}
+
 std::vector<NotebookSegment> parse_notebook(const std::string &markdown) {
     if (markdown.size() > max_file || !g_utf8_validate(markdown.data(), markdown.size(), nullptr))
         throw std::runtime_error("Expected UTF-8 up to 1 MiB");
@@ -403,26 +416,26 @@ std::vector<NotebookSegment> parse_notebook(const std::string &markdown) {
     return result;
 }
 
-void notebook(GtkWindow *parent, std::string cwd, std::string file, std::string shell) {
+void notebook(GtkWindow *parent, std::string initial_dir, std::string file, std::string shell) {
     using namespace ui;
     if (file.empty()) {
         auto *chooser = gtk_file_dialog_new();
         gtk_file_dialog_set_title(chooser, "Open notebook");
         auto *filter = gtk_file_filter_new();
-        gtk_file_filter_add_pattern(filter, "*.jtnb.md");
+        gtk_file_filter_add_suffix(filter, "jtnb.md");
         auto *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
         g_list_store_append(filters, filter);
         gtk_file_dialog_set_filters(chooser, G_LIST_MODEL(filters));
         g_object_unref(filter);
         g_object_unref(filters);
-        auto *dir = g_file_new_for_path(cwd.c_str());
+        auto *dir = g_file_new_for_path(initial_dir.c_str());
         gtk_file_dialog_set_initial_folder(chooser, dir);
         g_object_unref(dir);
         struct Request {
-            std::string cwd, shell;
+            std::string shell;
             GWeakRef parent{};
         };
-        auto *req = new Request{cwd, shell};
+        auto *req = new Request{shell};
         g_weak_ref_init(&req->parent, parent);
         gtk_file_dialog_open(
             chooser, parent, nullptr,
@@ -433,7 +446,7 @@ void notebook(GtkWindow *parent, std::string cwd, std::string file, std::string 
                     auto path = take(g_file_get_path(f));
                     g_object_unref(f);
                     if (parent && gtk_widget_get_mapped(GTK_WIDGET(parent)) && !path.empty())
-                        notebook(parent, request->cwd, path, request->shell);
+                        notebook(parent, {}, path, request->shell);
                 }
                 if (parent)
                     g_object_unref(parent);
@@ -459,9 +472,16 @@ void notebook(GtkWindow *parent, std::string cwd, std::string file, std::string 
             c->finish(true, false);
         batch->cells.clear();
     });
-    add(list, label("Review each cell before running it. Commands run locally in " + cwd, "caption"));
     try {
+        if (!g_path_is_absolute(file.c_str()))
+            file = take(g_build_filename(initial_dir.c_str(), file.c_str(), nullptr));
         auto items = parse_notebook(read_file(file));
+        auto cwd = take(g_path_get_dirname(file.c_str()));
+        auto *where =
+            add(list, label("Review each cell before running it. Commands run locally in " + cwd, "caption"));
+        gtk_label_set_ellipsize(GTK_LABEL(where), PANGO_ELLIPSIZE_NONE);
+        gtk_label_set_wrap(GTK_LABEL(where), true);
+        gtk_label_set_wrap_mode(GTK_LABEL(where), PANGO_WRAP_WORD_CHAR);
         if (items.empty())
             add(list, label("Empty notebook"));
         for (auto &item : items) {

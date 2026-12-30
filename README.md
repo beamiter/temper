@@ -36,6 +36,9 @@ make -j4
 | 命令面板、历史、筛选标签 | Ctrl+Shift+P、Ctrl+Shift+H、Ctrl+Shift+L |
 | 查找、跨块审阅和导出、下一个失败命令 | Ctrl+Shift+F、Ctrl+Shift+G、Ctrl+Shift+X |
 | 选择上一张、下一张卡片 | Ctrl+Up、Ctrl+Down |
+| 在选中卡片后移动或扩选 | ↑、↓ 移动，Shift+↑、Shift+↓ 扩选或缩回 |
+| 复制选中文字或卡片、只复制卡片输出 | Ctrl+Shift+C、Ctrl+Alt+Shift+C |
+| 将选中的单条命令放入提示符、返回实时输入 | Enter、Esc |
 | 筛选输出行、折叠或展开卡片 | Alt+Shift+F、Alt+Shift+O |
 | 切换书签、跳到上一个或下一个书签 | Ctrl+Shift+B、Ctrl+,、Ctrl+. |
 | 在跨块审阅中设置对比基准、比较运行结果 | Alt+B、Alt+R |
@@ -47,6 +50,8 @@ make -j4
 
 在 Block 或 Chat 视图中，从一条命令的标题拖到另一条命令的标题，可按显示顺序复制或审阅多条记录。按 Alt+Shift+F 筛选当前卡片的输出行。未选中时使用最新卡片，Esc 返回提示符。按 Ctrl+Shift+G 打开审阅，单选一条记录后按 Alt+R，对比同目录下同一命令的上一次运行。也可用 Alt+B 固定基准，调整筛选后再选择另一条命令比较。
 
+卡片选中后，按 Enter 会把单条命令插入空闲 Shell。核对编辑后，再按 Enter 才运行。多选时请先打开审阅。命令文本来自 Shell 历史，可能与实际输入有差异，Ctrl+Enter 不直接运行。复制时，当前高亮的文字优先于整张卡片。
+
 查找窗口的 **Preview** 可以逐处高亮打开查找时已完成的命令和输出，保留终端选区。按住 Ctrl 滚动鼠标滚轮可以独立调整顶部栏与侧栏、终端内容的字号。
 
 命令面板可交换、均分窗格，也可以移动标签、折叠输出和撤销清除。**Undo clear** 只保留本窗格最近一次清除或删除，完成下一条命令、切换私密状态或关闭窗格时失效。审阅面板保留非私密窗格中的勾选，选中两条可直接比较。支持导出所选记录或当前窗格的全部保留记录，单个文件上限 8 MiB。
@@ -55,9 +60,9 @@ make -j4
 
 在 Vim 工具栏里可快速打开文件、搜索整个项目、切换缓冲区和分屏。点击 **Build** 后核对项目目录与命令，再点 **Run build** 启动本地构建。构建时可取消，结束后可从编译消息跳到项目内的文件位置。
 
-在命令面板中试试 `@within:24h exit:1`、`壁纸：极光`、`Open notebook` 和 `Review and compare command output`。历史与工作流会回填命令，按回车后才执行。标签筛选支持 `panes:2+ -is:active`、`状态：标记` 等条件。按住 Ctrl 点击终端输出中的本地路径，确认后可按行列预览文件。
+在命令面板中试试 `@within:24h exit:1`、`壁纸：极光`、`Open notebook` 和 `Review and compare command output`。历史与工作流会回填命令，按回车后才执行。若原窗格已关闭、切换或忙碌，工作流会保留已填参数并显示原因。标签筛选支持 `panes:2+ -is:active`、`状态：标记` 等条件。按住 Ctrl 点击终端输出中的本地路径，确认后可按行列预览文件。
 
-用 `Open notebook` 打开[示例笔记本](examples/welcome.jtnb.md)。可以逐单元运行，也可以点击 **Run All** 核对目录和脚本后按顺序执行。默认遇到错误继续运行，勾选 **Stop on first failure** 可在第一次失败时停止。
+在本地 Shell 中从文件树点击 `.jtnb.md` 文件（后缀不区分大小写），也可用 `Open notebook` 打开[示例笔记本](examples/welcome.jtnb.md)。每个单元都在笔记本所在目录单独运行。可以逐单元运行，也可以点击 **Run All** 核对目录和脚本后按顺序执行。默认遇到错误继续运行，勾选 **Stop on first failure** 可在第一次失败时停止。
 
 在命令面板搜索 **Saved windows**，可查看未被其他窗口占用的 Temper 布局并在新窗口恢复。要导入已有窗口，按 Ctrl+Shift+P 搜索 `Import Anvil` 或 `导入窗口布局`，选择快照后点击 **Preview**。核对标签、分屏和目录，点 **Open local tabs** 追加到当前窗口。原始快照保持不变。导入只启动新的本地 Shell，远程会话和正在运行的程序不会一同迁移。
 

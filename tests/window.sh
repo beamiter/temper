@@ -84,6 +84,23 @@ for _ in range(40):
 records = json.loads(files[0].read_text())
 assert records[-1]["output"] == "one\ntwo", records[-1]
 PYTHON
+# Move and extend a selection without entering shell history. Enter on
+# multiple cards or Ctrl+Enter on one card must not submit a shell command.
+command_line 'echo selected >> card-log'
+wait_for selected card-log
+key ctrl+Up
+key Up
+key Down
+key shift+Up
+key Return
+key shift+Down
+key ctrl+Return
+key Return
+[[ $(wc -l < card-log) -eq 1 ]]
+xdotool type --delay 18 -- ' && echo edited > card-edit'
+key Return
+wait_for edited card-edit
+[[ $(wc -l < card-log) -eq 2 ]]
 key ctrl+shift+e
 command_line 'export SECOND_PANE=second'
 wait_for 'export SECOND_PANE' "$history"

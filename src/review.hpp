@@ -3,6 +3,7 @@
 #include <functional>
 #include <gtk/gtk.h>
 #include <optional>
+#include <span>
 
 namespace temper {
 using Selection = std::vector<const Block *>;
@@ -31,6 +32,7 @@ struct ReviewContext {
 };
 
 std::string compare_outputs(const Block &before, const Block &after);
+std::optional<std::string> card_transcript(std::span<const Block> records, bool output_only = false);
 std::string selected_document(const Selection &items, bool json);
 GtkWindow *review(GtkWindow *parent, ReviewContext context, ReviewIds checked, int action = -1);
 } // namespace temper

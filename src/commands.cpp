@@ -48,6 +48,25 @@ pair<guint, guint> binding(const string &chord) {
     return {0, 0};
 }
 } // namespace
+WorkflowInsert workflow_target(weak_ptr<Terminal> source, function<Pane *()> current) {
+    return [source, current = std::move(current)](const string &command) -> optional<string> {
+        auto terminal = source.lock();
+        auto *pane = current();
+        if (!terminal || !pane || pane->term != terminal)
+            return "The original terminal is no longer available or active.";
+        if (pane->tab->privacy || pane->external)
+            return "Workflows require a non-private local shell.";
+        if (!terminal->alive() || !vte_terminal_get_input_enabled(terminal->vte))
+            return "The original shell is not accepting input.";
+        if (terminal->busy())
+            return "The original shell is busy. Wait for the prompt and try again.";
+        if (!safe_history_text(command))
+            return "Check the command for unsafe or invalid characters.";
+        terminal->paste(command);
+        gtk_widget_grab_focus(terminal->widget());
+        return nullopt;
+    };
+}
 void Window::setup_commands() {
     commands.clear();
     shortcuts.clear();
@@ -84,10 +103,13 @@ void Window::setup_commands() {
                                       {"move_tab_left", "Move tab left · 左移标签"},
                                       {"move_tab_right", "Move tab right · 右移标签"}})
         bind(action, title, "", [this, action] { rearrange(action); });
-    bind("copy", "Copy · 复制", "Ctrl+Shift+C",
-         [this] { vte_terminal_copy_clipboard_format(active()->term->vte, VTE_FORMAT_TEXT); });
-    bind("paste", "Paste · 粘贴", "Ctrl+Shift+V",
-         [this] { vte_terminal_paste_clipboard(active()->term->vte); });
+    bind("copy", "Copy · 复制", "Ctrl+Shift+C", [this] { copy_selected(false); });
+    bind("paste", "Paste · 粘贴", "Ctrl+Shift+V", [this] {
+        auto *p = active();
+        if (p->index >= 0 && (p->mode == "block" || p->mode == "chat"))
+            navigate(p, -1);
+        vte_terminal_paste_clipboard(p->term->vte);
+    });
     bind("copy_current_directory", "Copy current directory · 复制当前目录", "", [this] {
         if (current->privacy || active()->external)
             notify("Directory not available");
@@ -252,19 +274,10 @@ void Window::setup_commands() {
         bind("jump_to_prev_" + filter, "Previous " + filter + " command", "",
              [this, filter] { jump_block(filter, -1); });
     }
-    bind("copy_selected_output", "Copy selected output · 复制输出", "Ctrl+Alt+Shift+C", [this] {
-        auto *p = active();
-        if (p->index >= 0 && p->blocks[p->index].output_available)
-            copy(stack, p->blocks[p->index].output);
-        else
-            notify("Select a command with retained output");
-    });
-    bind("reinput_selected_commands", "Reinput selected command · 回填命令", "Ctrl+Shift+I", [this] {
-        auto *p = active();
-        if (p->index < 0 || p->term->busy() || !safe_history_text(p->blocks[p->index].command))
-            return notify("Select a single-line command in an idle pane");
-        p->term->paste(p->blocks[p->index].command);
-    });
+    bind("copy_selected_output", "Copy selected output · 复制输出", "Ctrl+Alt+Shift+C",
+         [this] { copy_selected(true); });
+    bind("reinput_selected_commands", "Reinput selected command · 回填命令", "Ctrl+Shift+I",
+         [this] { reinput_selected(); });
     if (!launch.safe) {
         if (phone_enabled())
             bind("phone_share", "Share this pane with JWM · 手机共享", "", [this] { toggle_phone(win); });
@@ -328,16 +341,13 @@ void Window::setup_commands() {
         bind("saved_windows", "Saved windows · 已保存窗口", "", [this] { saved_windows(); });
         bind("show_remote_picker", "Connect over SSH · 远程主机", "Ctrl+Shift+S", [this] { ssh(); });
         bind("open_workflows", "Workflows · 工作流", "Ctrl+Shift+M", [this] {
+            if (closing || !active())
+                return;
             if (current->privacy)
                 return notify("Workflows are disabled in private tabs");
-            workflows(win, "", [this, w = weak_ptr(active()->term)](string s) {
-                auto t = w.lock();
-                if (t && active() && t == active()->term && !current->privacy && !active()->external &&
-                    !t->busy() && safe_history_text(s))
-                    t->paste(s);
-                else
-                    notify("Choose an idle local shell");
-            });
+            workflows(win, "", workflow_target(active()->term, [this] {
+                          return !launch.safe && !closing && has(active()) ? active() : nullptr;
+                      }));
         });
         bind("open_vim9_ide", "Open Vim · 编辑器", "Ctrl+Alt+I",
              [this] { new_tab("shell", cwd(), {"vim"}); });
@@ -482,9 +492,33 @@ bool Window::key(guint keyval, GdkModifierType state) {
     bool at_cards = (pane->mode == "block" || pane->mode == "chat") && !pane->term->busy() &&
                     !pane->running && !pane->blocks.empty();
     if (found == shortcuts.end() && at_cards && gtk_window_get_focus(win) == pane->term->widget()) {
-        if (!mods && keyval == GDK_KEY_Escape && pane->index >= 0) {
-            navigate(pane, -1);
-            return true;
+        if (pane->index >= 0) {
+            if (!mods && keyval == GDK_KEY_Escape) {
+                navigate(pane, -1);
+                return true;
+            }
+            if ((!mods || mods == GDK_SHIFT_MASK) && (keyval == GDK_KEY_Up || keyval == GDK_KEY_Down)) {
+                int direction = keyval == GDK_KEY_Up ? -1 : 1;
+                if (mods)
+                    extend_selection(pane, direction);
+                else
+                    navigate(pane, max(0, pane->index + direction));
+                return true;
+            }
+            if ((!mods || mods == GDK_CONTROL_MASK) &&
+                (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter || keyval == GDK_KEY_ISO_Enter)) {
+                // History text isn't a verified copy of the shell's original input.
+                // Never let a replay chord submit an unrelated prompt draft.
+                if (mods)
+                    notify("Press Enter to insert this command for review before running it");
+                else
+                    reinput_selected();
+                return true;
+            }
+            // Typing switches back to the live prompt. Enter must submit the new
+            // text, even when navigation was previously used to read a card.
+            if ((!mods || mods == GDK_SHIFT_MASK) && gdk_keyval_to_unicode(keyval) >= 32)
+                navigate(pane, -1);
         }
         if (mods == GDK_CONTROL_MASK && (keyval == GDK_KEY_comma || keyval == GDK_KEY_period)) {
             bool next = keyval == GDK_KEY_period;

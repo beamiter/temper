@@ -2,6 +2,7 @@
 #include <functional>
 #include <gtk/gtk.h>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -23,5 +24,10 @@ struct WorkflowLibrary {
 };
 WorkflowLibrary discover_workflows();
 std::string render_workflow(const Workflow &, const std::map<std::string, std::string> &values);
-void workflows(GtkWindow *parent, std::string query, std::function<void(std::string)> paste);
+// Return an explanation on rejection. Only nullopt dismisses the form.
+using WorkflowInsert = std::function<std::optional<std::string>(const std::string &)>;
+class Terminal;
+struct Pane;
+WorkflowInsert workflow_target(std::weak_ptr<Terminal> source, std::function<Pane *()> current);
+void workflows(GtkWindow *parent, std::string query, WorkflowInsert insert);
 } // namespace temper

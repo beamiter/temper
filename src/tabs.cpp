@@ -2,6 +2,8 @@
 #include "ide.hpp"
 #include "links.hpp"
 #include "media.hpp"
+#include "notebook.hpp"
+#include "review.hpp"
 #include "tab_filter.hpp"
 #include "window.hpp"
 #include <algorithm>
@@ -185,7 +187,20 @@ Pane *Window::make_pane(Tab *tab, string mode, string dir, Strings args) {
                 focus(p, false);
         }),
         [](gpointer data, GClosure *) { delete static_cast<Action *>(data); }, G_CONNECT_DEFAULT);
-    gtk_widget_add_controller(v, focus_controller);
+    gtk_widget_add_controller(p->root, focus_controller);
+    // IME commits, dropped paths and programmatic pastes can edit the prompt
+    // without an ordinary key press. A later Enter must target the new draft.
+    if (mode == "block" || mode == "chat")
+        g_signal_connect_data(
+            v, "commit", G_CALLBACK(+[](VteTerminal *term, const char *, guint, gpointer data) {
+                if (gtk_widget_get_root(GTK_WIDGET(term)))
+                    (*static_cast<Action *>(data))();
+            }),
+            new Action([this, p] {
+                if (has(p) && p->index >= 0)
+                    clear_block_selection(p);
+            }),
+            [](gpointer data, GClosure *) { delete static_cast<Action *>(data); }, G_CONNECT_DEFAULT);
     if (args.empty())
         args = {cfg.shell};
     p->term->spawn(dir, args, !p->external && !launch.safe);
@@ -533,6 +548,13 @@ void Window::sidebar_files(bool show) {
     visible(filebox, show);
     clear(filebox);
     if (show && current)
-        add(filebox, files_panel(cwd(), [this](string dir) { new_tab({}, dir); }));
+        add(filebox, files_panel(
+                         cwd(), [this](string dir) { new_tab({}, dir); },
+                         [this](string file) {
+                             if (closing || launch.safe || !active() || active()->external)
+                                 return false;
+                             notebook(win, cwd(), std::move(file), cfg.shell);
+                             return true;
+                         }));
 }
 } // namespace temper
