@@ -4,7 +4,7 @@ Temper 是用 C++20、GTK 4 和 VTE 写的 Linux 桌面终端，参考 [Anvil](h
 
 ![Temper 中的命令卡片、Git 状态与 Winter 壁纸](docs/temper.png)
 
-当前版本为 0.5.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Eva 的共享记忆与计划移交、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
+当前版本为 0.6.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Eva 的完整会话移交和计划恢复、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
 
 ## 构建与安装
 
@@ -58,6 +58,8 @@ make -j4
 点击 **Eva** 可选择伙伴形象。窗口启动时如指定了 `EVA_COMPANION_SOCKET` 或检测到当前用户的 `jcompanion/eva.sock`，会使用 Shared Eva。也可通过 `TEMPER_EVA=shared` 等待本机协调器，或用 `TEMPER_EVA=local` 选择独立角色。默认未找到协调器时使用独立角色。设置 `eva_companion_enabled = false` 并重启窗口可关闭。
 
 共享模式需要图形会话的 `XDG_SESSION_ID`，只连接本机同一用户的私有套接字。交互通过 **Follow me**、**Stay here**、**Hide** 和 **Recall** 控制。**Follow mouse in this window** 让角色在当前窗口跟随鼠标。输入、选择文本或阅读历史期间会让出终端区域。窗口关闭时会等协调器确认撤回，有过授权时还需窗口系统提供已显示清空帧的时间戳。协调器离线或桌面不提供时间戳时，关闭可能一直等待。
+
+启用共享工作区后，在 **Eva → Project** 中手动设置项目 ID。用 **Ask Eva** 发送问题，**Memory** 审阅记忆变更，**Plans** 创建依赖计划和移交控制权。运行命令时可单独授权共享该条命令的结果。**Needs you** 可查看通知和审阅任务提案。详见[共享工作区与隐私说明](docs/shared-eva.zh-CN.md)。
 
 在空闲的本地 Block 窗格中按 Ctrl+Alt+G 打开 **Shell Agent**。发送前可审阅整段提示。服务返回的命令可编辑、拒绝、复制或只回填。执行时先点 **Approve & Run**，再核对命令与目录，点 **Run once**。每条命令使用当前目录中的独立 `/bin/sh`，有当前用户的文件与网络权限。它不会继承交互 Shell 的临时变量或修改当前输入行。输出上限 64 KiB，运行时限 60 秒，每项任务最多 16 轮。不会自动把结果交给模型。
 
@@ -123,7 +125,7 @@ python3 tests/phone_host.py
 python3 tests/shell_agent_host.py
 ```
 
-测试包含真实交互式 Bash、命令历史、配置与恢复、四种 Shell 补全入口、查找与提取、输出比较和导出、笔记本、工作流、壁纸、嵌套分屏、对话库和任务列表。Vim 测试检查语法着色、编辑和保存。媒体测试检查图像像素与帧更新。SSH 使用模拟客户端，SFTP 使用本地文件样例，JWM 使用模拟查看器。Shared Eva 测试通过私有模拟协调器检查输入隐私、几何区域、撤回和画面像素。Shell Agent 使用只监听本机的模拟接口，检查逐条批准、取消与请求内容。图形测试使用独立的用户目录。
+测试包含真实交互式 Bash、命令历史、配置与恢复、四种 Shell 补全入口、查找与提取、输出比较和导出、笔记本、工作流、壁纸、嵌套分屏、对话库和任务列表。Vim 测试检查语法着色、编辑和保存。媒体测试检查图像像素与帧更新。SSH 使用模拟客户端，SFTP 使用本地文件样例，JWM 使用模拟查看器。Shared Eva 测试通过私有模拟协调器检查输入隐私、项目绑定、对话、命令状态、撤回和画面像素。使用真实协调器的独立验证命令见[联调说明](docs/shared-eva.zh-CN.md#兼容范围和验证)。Shell Agent 使用只监听本机的模拟接口，检查逐条批准、取消与请求内容。图形测试使用独立的用户目录。
 
 ## 许可证
 

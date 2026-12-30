@@ -53,11 +53,11 @@ struct Mock {
         buffer.clear();
         seq = 0;
     }
-    void hello(EvaLink &link) {
+    void hello(EvaLink &link, bool modern = false) {
         link.tick();
         peer = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
         assert(peer >= 0 && !link.ready());
-        g_autoptr(JsonObject) msg = next("hello");
+        g_autoptr(JsonObject) msg = next(modern ? "hello_with_features" : "hello");
         auto *h = json_object_get_object_member(msg, "host");
         assert(value(h, "id") == host && value(h, "surface_id") == "eva-overlay");
         assert(value(h, "retirement") == "native_presented");
@@ -116,7 +116,7 @@ struct Mock {
         auto *env = json_node_get_object(json_parser_get_root(parser));
         assert(json_object_get_size(env) == 7 && value(env, "session_id") == "test-sid");
         assert(json_object_get_int_member(env, "protocol_version") == 1);
-        assert(value(env, "boot_id") == (type == "hello" ? "" : boot));
+        assert(value(env, "boot_id") == (type.starts_with("hello") ? "" : boot));
         if (host.empty())
             host = value(env, "source_id");
         assert(host.starts_with("temper-") && value(env, "source_id") == host);
@@ -127,6 +127,207 @@ struct Mock {
         return json_object_ref(body);
     }
 };
+string features() {
+    return R"(["withdrawal_resume_v1","dialogue_history_v1","voice_text_v1","cognition_notice_v1","cognition_proposal_v1","cognition_delegation_v1","provider_controls_v1"])";
+}
+string ack(const Mock &s, string nonce = "current") {
+    return R"("host_id":")" + s.host +
+           R"(","incarnation":1,"surface_id":"eva-overlay","connection_nonce":")" + nonce + "\"";
+}
+void admitted(Mock &s, EvaLink &link, bool activation = true) {
+    s.hello(link, true);
+    s.boot = "boot";
+    s.reply(
+        link,
+        R"({"type":"host_accepted","boot_id":"boot","session_id":"test-sid","companion_id":"eva","connection_nonce":"current","features":)" +
+            features() + "}");
+    assert(!link.ready() && !link.workspace_ready());
+    if (!activation)
+        return;
+    g_autoptr(JsonObject) activate = s.next("activate_host");
+    assert(value(activate, "connection_nonce") == "current");
+    s.quiet();
+    s.reply(link, R"({"type":"host_activated","admission_epoch":3,)" + ack(s) + "}");
+    assert(link.workspace_ready() && link.ready() && !link.authorized());
+}
+void workspace() {
+    Mock s;
+    EvaLink link(s.path, "test-sid");
+    int seen = 0;
+    link.enable_workspace([&](JsonObject *o) {
+        assert(value(o, "type") == "memory_result");
+        ++seen;
+    });
+    link.focus(true);
+    g_autoptr(JsonObject) r = json_object_new();
+    json_object_set_string_member(r, "type", "context_observed");
+    assert(!link.send_workspace(r));
+    admitted(s, link);
+    assert(link.host_id() == s.host && link.send_workspace(r));
+    link.tick();
+    for (auto kind : {"focus", "context_observed"}) {
+        g_autoptr(JsonObject) msg = s.next("host_metadata");
+        assert(json_object_get_int_member(msg, "admission_epoch") == 3 &&
+               value(msg, "connection_nonce") == "current");
+        assert(value(json_object_get_object_member(msg, "metadata"), "type") == kind);
+    }
+    json_object_set_string_member(r, "type", "withdraw");
+    assert(!link.send_workspace(r));
+    json_object_set_string_member(r, "type", "memory_list");
+    assert(link.send_workspace(r));
+    s.reply(link, R"({"type":"memory_result","status":"failure"})");
+    g_autoptr(JsonObject) sent = s.next("memory_list");
+    assert(seen == 1);
+    link.withdraw();
+    g_autoptr(JsonObject) withdrawal = s.next("withdraw_intent");
+    assert(json_object_get_null_member(withdrawal, "previous_token"));
+    assert(!link.send_workspace(r) && !link.cleared_to_close());
+    s.reply(link,
+            R"({"type":"withdrawal_ready","intent":1,"retired_token":null,)" + ack(s, "previous") + "}");
+    assert(!link.cleared_to_close());
+    s.reply(link, R"({"type":"withdrawal_ready","intent":2,"retired_token":null,)" + ack(s) + "}");
+    assert(!link.cleared_to_close());
+    s.reply(link, R"({"type":"withdrawal_ready","intent":1,"retired_token":null,)" + ack(s) + "}");
+    assert(link.cleared_to_close());
+}
+void clearance() {
+    Mock s;
+    EvaLink link(s.path, "test-sid");
+    link.enable_workspace([](JsonObject *) {});
+    admitted(s, link);
+    s.reply(link, R"({"type":"prepare","epoch":1})");
+    g_autoptr(JsonObject) prepared = s.next("prepared");
+    s.reply(link, R"({"type":"prepare","epoch":2})");
+    g_autoptr(JsonObject) newer = s.next("prepared");
+    s.reply(link, R"({"type":"prepare","epoch":1})");
+    s.quiet();
+    // Drop just before the actual grant. A revoke on the new connection
+    // triggers a fresh clearance but never grants permission to draw.
+    s.drop();
+    link.tick();
+    assert(!link.ready());
+    g_usleep(1050000);
+    admitted(s, link, false);
+    g_autoptr(JsonObject) activate = s.next("activate_host");
+    s.reply(link, R"({"type":"revoke","token":)" + s.token() + "}");
+    assert(!link.retiring());
+    s.reply(link, R"({"type":"revoke","token":)" + s.token(2) + "}");
+    s.reply(
+        link,
+        R"({"type":"operation_error","operation":"host_activate","reason":"old_surface_clearance_required"})");
+    auto key = link.pending_key();
+    assert(!key.empty() && !link.authorized() && !link.workspace_ready());
+    link.retired(key, 8);
+    link.tick();
+    g_autoptr(JsonObject) proof = s.next("retired");
+    s.reply(link, R"({"type":"retirement_accepted","token":)" + s.token(2) + "}");
+    g_autoptr(JsonObject) retry = s.next("activate_host");
+    s.reply(link, R"({"type":"host_activated","admission_epoch":1,)" + ack(s) + "}");
+    assert(link.workspace_ready() && !link.authorized());
+    s.reply(link, R"({"type":"prepare","epoch":3})");
+    g_autoptr(JsonObject) again = s.next("prepared");
+    s.grant(link, s.token(3));
+    assert(link.authorized());
+    s.reply(link, R"({"type":"prepare","epoch":4})");
+    s.quiet();
+    link.withdraw();
+    g_autoptr(JsonObject) intent = s.next("withdraw_intent");
+    assert(json_object_get_int_member(json_object_get_object_member(intent, "previous_token"), "epoch") == 3);
+    s.reply(link, R"({"type":"revoke","token":)" + s.token(3) + "}");
+    link.retired(link.pending_key(), 9);
+    link.tick();
+    g_autoptr(JsonObject) clear = s.next("retired");
+    s.reply(link, R"({"type":"retirement_accepted","token":)" + s.token(3) + "}");
+    s.reply(link,
+            R"({"type":"withdrawal_ready","intent":1,"retired_token":)" + s.token() + "," + ack(s) + "}");
+    assert(!link.cleared_to_close());
+    s.reply(link,
+            R"({"type":"withdrawal_ready","intent":1,"retired_token":)" + s.token(3) + "," + ack(s) + "}");
+    assert(link.cleared_to_close());
+}
+void queued_grant() {
+    Mock s;
+    EvaLink link(s.path, "test-sid");
+    link.enable_workspace([](JsonObject *) {});
+    admitted(s, link);
+    s.reply(link, R"({"type":"prepare","epoch":1})");
+    g_autoptr(JsonObject) first = s.next("prepared");
+    s.grant(link, s.token());
+    s.reply(link, R"({"type":"revoke","token":)" + s.token() + "}");
+    auto original = link.pending_key();
+    link.retired(original, 1);
+    link.tick();
+    g_autoptr(JsonObject) sent = s.next("retired");
+    s.reply(link, R"({"type":"prepare","epoch":2})");
+    g_autoptr(JsonObject) second = s.next("prepared");
+    link.withdraw();
+    g_autoptr(JsonObject) intent = s.next("withdraw_intent");
+    s.grant(link, s.token(2), 4);
+    assert(!link.authorized());
+    s.reply(link, R"({"type":"revoke","token":)" + s.token(2) + "}");
+    assert(link.pending_key().empty());
+    s.reply(link, R"({"type":"retirement_accepted","token":)" + s.token() + "}");
+    auto fresh = link.pending_key();
+    assert(!fresh.empty() && fresh != original);
+    s.reply(link,
+            R"({"type":"withdrawal_ready","intent":1,"retired_token":)" + s.token() + "," + ack(s) + "}");
+    link.retired(fresh, 2);
+    link.tick();
+    g_autoptr(JsonObject) clear = s.next("retired");
+    s.reply(link, R"({"type":"retirement_accepted","token":)" + s.token(2) + "}");
+    assert(!link.cleared_to_close());
+    s.reply(link,
+            R"({"type":"withdrawal_ready","intent":1,"retired_token":)" + s.token(2) + "," + ack(s) + "}");
+    assert(link.cleared_to_close());
+}
+void stalled_retirement() {
+    Mock s;
+    EvaLink link(s.path, "test-sid");
+    link.enable_workspace([](JsonObject *) {});
+    admitted(s, link);
+    s.reply(link, R"({"type":"prepare","epoch":1})");
+    g_autoptr(JsonObject) prepared = s.next("prepared");
+    s.grant(link, s.token());
+    link.withdraw();
+    g_autoptr(JsonObject) intent = s.next("withdraw_intent");
+    s.reply(link, R"({"type":"revoke","token":)" + s.token() + "}");
+    auto old = link.pending_key();
+    link.retired(old, 1);
+    link.tick();
+    g_autoptr(JsonObject) sent = s.next("retired");
+    g_usleep(5100000);
+    link.tick();
+    assert(!link.ready() && link.retiring() && !link.cleared_to_close());
+    s.drop();
+    g_usleep(1050000);
+    admitted(s, link, false);
+    g_autoptr(JsonObject) retry = s.next("withdraw_intent");
+    assert(!link.pending_key().empty() && link.pending_key() != old);
+    link.retired(old, 2);
+    link.tick();
+    s.quiet();
+    link.retired(link.pending_key(), 3);
+    link.tick();
+    g_autoptr(JsonObject) proof = s.next("retired");
+    s.reply(link, R"({"type":"retirement_accepted","token":)" + s.token() + "}");
+    assert(!link.cleared_to_close());
+    s.drop();
+    link.tick();
+    assert(link.cleared_to_close());
+}
+void fallback() {
+    Mock s;
+    EvaLink link(s.path, "test-sid");
+    link.enable_workspace([](JsonObject *) { assert(false); });
+    s.hello(link, true);
+    s.reply(link, R"({"type":"rejected","reason":"invalid_schema"})");
+    assert(!link.ready());
+    s.drop();
+    g_usleep(1050000);
+    s.accept_host(link);
+    assert(link.ready() && !link.workspace_ready());
+}
+
 void credentials() {
     Mock server;
     auto refused = [&](string path, string session) {
@@ -292,6 +493,11 @@ void invalid_handshakes() {
 } // namespace
 int main() {
     credentials();
+    workspace();
+    clearance();
+    queued_grant();
+    stalled_retirement();
+    fallback();
     negotiation();
     reconnect();
     invalid_handshakes();

@@ -1,0 +1,68 @@
+#pragma once
+#include "eva_channel.hpp"
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace temper {
+void eva_plans(GtkWindow *parent, std::shared_ptr<EvaChannel> channel);
+
+namespace plans {
+struct Task {
+    std::string id, role, description;
+    std::vector<std::string> dependencies;
+    bool operator==(const Task &) const = default;
+};
+using Graph = std::vector<Task>;
+std::string encode(const Graph &tasks);
+Graph decode(const std::string &json);
+
+// One request at a time. A complete, scoped review is required for export.
+// This component never constructs task approval or execution requests.
+class Session {
+  public:
+    Session(EvaContext context, std::function<bool(JsonObject *)> send);
+    void refresh();
+    void create(const Graph &graph);
+    void review(const std::string &plan);
+    void offer(const std::string &address);
+    void claim(const std::string &code);
+    bool observe(JsonObject *reply);
+    bool tick();
+    std::string address() const;
+    struct Entry {
+        std::string id, label;
+        size_t count;
+    };
+    const std::vector<Entry> &catalog() const { return entries; }
+    const std::string &status() const { return message; }
+    const std::string &detail() const { return text; }
+    const std::string &reviewed() const { return selected; }
+    const std::string &code() const { return transfer; }
+    bool busy() const { return !pending.empty(); }
+    bool loaded() const { return ready; }
+    uint64_t version() const { return generation; }
+
+  private:
+    struct Node {
+        std::string id, state, operation;
+    };
+    EvaContext context;
+    std::function<bool(JsonObject *)> send;
+    std::vector<Entry> entries;
+    std::vector<Node> nodes;
+    std::string message, pending, selected, target, digest, text, receiver, transfer, expected_code;
+    size_t offset = 0;
+    bool ready = false, terminal = false;
+    int64_t deadline = 0, expires = 0;
+    uint64_t generation = 0;
+    void discard();
+    void request(const char *type, JsonObject *body = nullptr);
+    void fail(const std::string &reason);
+    void proof();
+    void view(JsonObject *reply);
+    void page(JsonObject *reply);
+};
+} // namespace plans
+} // namespace temper

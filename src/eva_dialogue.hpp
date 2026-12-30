@@ -1,0 +1,38 @@
+#pragma once
+#include "eva_channel.hpp"
+#include <functional>
+#include <memory>
+#include <set>
+#include <string>
+
+namespace temper {
+void eva_dialogue(GtkWindow *parent, std::shared_ptr<EvaChannel> channel, std::string draft = {});
+
+namespace eva_dialogue_detail {
+// Independent of the widget tree so that tests can supply a private in-memory
+// message sink. The sink takes ownership even when it rejects a request.
+class Dialogue {
+  public:
+    Dialogue(EvaContext context, std::function<bool(JsonObject *)> send);
+    bool start(const std::string &text);
+    void cancel();
+    void displayed();
+    void clear_history();
+    void load(const std::string &scope, bool older);
+    enum class Change { None, Turn, Page, Withdrawn };
+    Change observe(JsonObject *message);
+    bool waiting() const { return !turn.empty(); }
+    bool loading() const { return pending != 0; }
+    bool older() const { return !loading() && !next.empty() && cursors.size() < 32; }
+    std::string status, reply, history, history_status;
+
+  private:
+    const EvaContext context;
+    std::function<bool(JsonObject *)> send;
+    std::string turn, receipt, scope, next;
+    std::set<std::string> cursors;
+    std::uint64_t pending{};
+    bool page(JsonObject *message);
+};
+} // namespace eva_dialogue_detail
+} // namespace temper

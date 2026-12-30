@@ -1,5 +1,7 @@
 #pragma once
 #include <cstdint>
+#include <functional>
+#include <json-glib/json-glib.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -10,13 +12,19 @@ struct EvaRect {
     bool operator==(const EvaRect &) const = default;
 };
 
-// Protocol 1 legacy host, one per native window. Tick on the UI thread.
+// Protocol 1 host, one per native window. Tick on the UI thread.
 // Drawing is authorized by an exact grant, never by a coordinator snapshot.
 class EvaLink {
   public:
     EvaLink();
     EvaLink(std::string socket_path, std::string session);
     ~EvaLink();
+    // Enable before the first tick. Messages are borrowed during calls.
+    void enable_workspace(std::function<void(JsonObject *)> receiver);
+    bool workspace_ready() const;
+    uint64_t connection_serial() const;
+    const std::string &host_id() const;
+    bool send_workspace(JsonObject *body);
     void tick();
     bool ready() const;
     bool authorized() const;

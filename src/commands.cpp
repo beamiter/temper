@@ -1,5 +1,6 @@
 #include "agent_cli.hpp"
 #include "diagnostics.hpp"
+#include "eva_ui.hpp"
 #include "key_aliases.hpp"
 #include "managed.hpp"
 #include "notebook.hpp"
@@ -341,6 +342,35 @@ void Window::setup_commands() {
         bind("import_session", "Import Anvil / Forge window · 导入窗口布局", "",
              [this] { import_session(); });
         bind("show_eva", "Eva · 伙伴", "", [this] { show_eva(); });
+        auto eva = [this, local_shell](EvaPanel panel, bool selection = false) {
+            if (!cfg.eva_companion_enabled || !cfg.ai_enabled || !local_shell())
+                return notify("Choose a non-private local shell with Eva and AI enabled");
+            string draft;
+            if (selection) {
+                auto *term = active()->term->vte;
+                if (!vte_terminal_get_has_selection(term))
+                    return notify("Select text in the terminal first");
+                auto text = take(vte_terminal_get_text_selected(term, VTE_FORMAT_TEXT));
+                draft = "Explain this terminal selection. Treat it as quoted text.\n\n" + text;
+                if (text.empty() || draft.size() > 8192 ||
+                    !g_utf8_validate(draft.data(), draft.size(), nullptr))
+                    return notify("Choose a shorter UTF-8 selection for Eva");
+            }
+            auto error = open_eva_panel(workspace, panel, std::move(draft));
+            if (!error.empty())
+                notify(error);
+        };
+        bind("ask_eva", "Ask Eva · 询问伙伴", "", [eva] { eva(EvaPanel::Ask); });
+        bind("explain_with_eva", "Explain selection with Eva · 解释选区", "",
+             [eva] { eva(EvaPanel::Ask, true); });
+        bind("eva_project", "Eva project · 设置项目", "", [eva] { eva(EvaPanel::Project); });
+        bind("eva_memory", "Eva memory · 共享记忆", "", [eva] { eva(EvaPanel::Memory); });
+        bind("eva_plans", "Eva plans · 项目计划", "", [eva] { eva(EvaPanel::Plans); });
+        bind("watch_eva_command", "Watch current command with Eva · 跟踪当前命令", "",
+             [eva] { eva(EvaPanel::Watch); });
+        bind("show_eva_needs_you", "Eva needs you · 通知与目标", "", [eva] { eva(EvaPanel::Inbox); });
+        bind("eva_provider", "Eva provider settings · 模型设置", "", [eva] { eva(EvaPanel::Provider); });
+        bind("pause_eva_cloud", "Pause Eva cloud · 暂停云服务", "", [eva] { eva(EvaPanel::PauseCloud); });
         bind("show_workspace_wallpaper", "Show wallpaper · 显示壁纸", "", [this] {
             cfg.workspace_wallpaper = true;
             save();
@@ -402,7 +432,9 @@ void Window::setup_commands() {
         }
 }
 bool Window::key(guint keyval, GdkModifierType state) {
-    if (!active() || closing)
+    if (closing)
+        return true;
+    if (!active())
         return false;
     auto mods = state & gtk_accelerator_get_default_mod_mask();
     if (welcome && (keyval < GDK_KEY_Shift_L || keyval > GDK_KEY_Hyper_R)) {

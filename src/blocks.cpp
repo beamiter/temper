@@ -1,3 +1,4 @@
+#include "eva_ui.hpp"
 #include "review.hpp"
 #include "window.hpp"
 
@@ -331,6 +332,9 @@ void Window::complete(Pane *p, Block b, long first) {
     if (!has(p))
         return;
     p->running = p->term->busy();
+    eva_command_finished(workspace, p->term->widget(), b.id, b.status,
+                         !closing && !launch.safe && cfg.eva_companion_enabled && cfg.ai_enabled &&
+                             !p->external && !p->tab->privacy);
     if (b.command.empty()) {
         layout(p);
         return;

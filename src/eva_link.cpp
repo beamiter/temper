@@ -1,5 +1,5 @@
-// Legacy host protocol as specified by Forge/Anvil's vendored companion
-// client and companion-protocol. This link never sees shell or pane data.
+// Protocol 1. Geometry and pane identities are passive metadata. Work
+// requests only pass through an explicitly admitted, live connection.
 #include "eva_link.hpp"
 
 #include <algorithm>
@@ -21,6 +21,23 @@ using namespace std;
 constexpr size_t max_frame = 65536;
 constexpr size_t max_pending = 4 * max_frame;
 constexpr char surface[] = "eva-overlay";
+constexpr const char *features[] = {
+    "withdrawal_resume_v1",  "dialogue_history_v1",     "voice_text_v1",       "cognition_notice_v1",
+    "cognition_proposal_v1", "cognition_delegation_v1", "provider_controls_v1"};
+bool exact_features(JsonObject *o) {
+    auto *node = json_object_get_member(o, "features");
+    if (!node || !JSON_NODE_HOLDS_ARRAY(node))
+        return false;
+    auto *arr = json_node_get_array(node);
+    if (json_array_get_length(arr) != size(features))
+        return false;
+    for (size_t i = 0; i < size(features); ++i) {
+        auto *v = json_array_get_element(arr, i);
+        if (json_node_get_value_type(v) != G_TYPE_STRING || strcmp(json_node_get_string(v), features[i]))
+            return false;
+    }
+    return true;
+}
 
 string environment(const char *name) {
     auto *s = g_getenv(name);
@@ -141,8 +158,8 @@ struct Token {
         return obj;
     }
 };
-optional<Token> read_token(JsonObject *obj) {
-    auto *node = json_object_get_member(obj, "token");
+optional<Token> read_token(JsonObject *obj, const char *key = "token") {
+    auto *node = json_object_get_member(obj, key);
     if (!node || !JSON_NODE_HOLDS_OBJECT(node))
         return {};
     auto *t = json_node_get_object(node);
@@ -170,7 +187,12 @@ struct EvaLink::State {
     bool accepted = false, closing = false, withdrawn = false, closed = false;
     // A lost socket is not proof that the old window has cleared. Retain
     // the exact old token across reconnects, including a new daemon boot.
-    optional<Token> current, retirement;
+    optional<Token> current, retirement, prepared, pending_revoke, previous;
+    bool modern = false, activating = false, withdrawal_sent = false;
+    string nonce;
+    uint64_t admission = 0;
+    std::function<void(JsonObject *)> receiver;
+    bool admitted() const { return accepted && (!modern || admission); }
     bool announced = false, submitted = false;
     string notice = "Waiting for Shared Eva";
     string pose = "idle", skin = "cat", motion = "static", mode = "follow_me";
@@ -195,8 +217,12 @@ struct EvaLink::State {
     void revoke() {
         if (!current)
             return;
-        retirement = exchange(current, nullopt);
-        submitted = false;
+        if (retirement)
+            pending_revoke = exchange(current, nullopt);
+        else {
+            retirement = exchange(current, nullopt);
+            submitted = false;
+        }
         announced = false;
         pose = "idle";
     }
@@ -205,12 +231,16 @@ struct EvaLink::State {
             close(exchange(fd, -1));
         revoke();
         submitted = false;
-        accepted = false;
+        accepted = activating = withdrawal_sent = false;
+        nonce.clear();
+        admission = 0;
         recovery = calm = false;
         received.clear();
         outgoing.clear();
         notice = reason;
         retry_at = g_get_monotonic_time() + G_USEC_PER_SEC;
+        // Once disconnected, only an actual (possibly unacknowledged)
+        // surface can delay close. A Prepare never authorizes drawing.
         if (closing && !retirement)
             closed = true;
     }
@@ -252,7 +282,13 @@ struct EvaLink::State {
         ++generation;
         sequence = 0;
         deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
-        auto *hello = request("hello");
+        auto *hello = request(modern ? "hello_with_features" : "hello");
+        if (modern) {
+            auto *arr = json_array_new();
+            for (auto *feature : features)
+                json_array_add_string_element(arr, feature);
+            json_object_set_array_member(hello, "features", arr);
+        }
         auto *identity = json_object_new();
         set(identity, "id", host);
         json_object_set_int_member(identity, "incarnation", 1);
@@ -262,8 +298,46 @@ struct EvaLink::State {
         queue(hello);
         notice = "Connecting to Shared Eva";
     }
+    bool own_reply(JsonObject *o) const {
+        return field(o, "connection_nonce") == nonce && field(o, "host_id") == host &&
+               integer(o, "incarnation") == 1 && field(o, "surface_id") == surface;
+    }
+    void control() {
+        if (!accepted)
+            return;
+        if (closing && !withdrawal_sent) {
+            withdrawal_sent = true;
+            deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+            if (!modern)
+                return queue(request("withdraw"));
+            auto *r = request("withdraw_intent");
+            set(r, "connection_nonce", nonce);
+            // Closing is final. A new socket has its own nonce and intent space.
+            json_object_set_int_member(r, "intent", 1);
+            if (previous)
+                json_object_set_object_member(r, "previous_token", previous->encode());
+            else
+                json_object_set_null_member(r, "previous_token");
+            queue(r);
+        } else if (modern && !closing && !activating && !admission && !retirement) {
+            activating = true;
+            deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+            auto *r = request("activate_host");
+            set(r, "connection_nonce", nonce);
+            queue(r);
+        }
+    }
+    void metadata(JsonObject *body) {
+        if (!modern)
+            return queue(body);
+        auto *r = request("host_metadata");
+        set(r, "connection_nonce", nonce);
+        json_object_set_int_member(r, "admission_epoch", admission);
+        json_object_set_object_member(r, "metadata", body);
+        queue(r);
+    }
     void publish() {
-        if (!accepted || closing)
+        if (!admitted() || closing)
             return;
         if (geometry_dirty && geometry) {
             auto *obj = request("geometry");
@@ -271,20 +345,20 @@ struct EvaLink::State {
             json_object_set_object_member(obj, "viewport", rectangle(geometry->viewport));
             json_object_set_array_member(obj, "candidates", regions(geometry->candidates));
             json_object_set_array_member(obj, "exclusions", regions(geometry->exclusions));
-            queue(obj);
+            metadata(obj);
             geometry_dirty = false;
         }
         if (focus_dirty && focus) {
             auto *obj = request("focus");
             json_object_set_boolean_member(obj, "focused", *focus);
-            queue(obj);
+            metadata(obj);
             focus_dirty = false;
         }
         if (input_dirty && input) {
             auto *obj = request("input");
             json_object_set_boolean_member(obj, "active", input->first);
             json_object_set_boolean_member(obj, "selecting", input->second);
-            queue(obj);
+            metadata(obj);
             input_dirty = false;
         }
     }
@@ -292,11 +366,22 @@ struct EvaLink::State {
     bool reply(JsonObject *obj) {
         auto type = field(obj, "type");
         if (type == "rejected") {
+            // An older daemon can explicitly reject the extension. Never
+            // downgrade after accepting an identity or because of a timeout.
+            if (modern && !accepted && boot.empty() && field(obj, "reason") == "invalid_schema")
+                modern = false;
             disconnect("Shared Eva declined this host");
             return true;
         }
         if (!accepted) {
-            if (type != "accepted" || json_object_get_size(obj) != 4 || field(obj, "session_id") != session)
+            if (modern) {
+                nonce = field(obj, "connection_nonce");
+                if (type != "host_accepted" || json_object_get_size(obj) != 6 || !identifier(nonce) ||
+                    !exact_features(obj))
+                    return false;
+            } else if (type != "accepted" || json_object_get_size(obj) != 4)
+                return false;
+            if (field(obj, "session_id") != session)
                 return false;
             auto next_boot = field(obj, "boot_id"), next_companion = field(obj, "companion_id");
             if (!identifier(next_boot) || !identifier(next_companion))
@@ -305,6 +390,8 @@ struct EvaLink::State {
                 revision = epoch = 0;
             } else if (companion != next_companion)
                 return false;
+            if (companion != next_companion)
+                prepared.reset();
             boot = std::move(next_boot);
             companion = std::move(next_companion);
             pose = "idle";
@@ -313,20 +400,38 @@ struct EvaLink::State {
             mode = "follow_me";
             accepted = true;
             withdrawn = false;
-            notice = "Shared Eva connected";
-            if (closing)
-                queue(request("withdraw"));
-            else {
-                geometry_dirty = focus_dirty = input_dirty = true;
-                publish();
-            }
+            notice = modern ? "Waiting for Shared Eva admission" : "Shared Eva connected";
+            deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+            geometry_dirty = focus_dirty = input_dirty = true;
+            publish();
             return true;
         }
-        if (type == "prepare") {
+        if (type == "host_activated") {
+            auto active_epoch = integer(obj, "admission_epoch");
+            if (!modern || !activating || !own_reply(obj) || !active_epoch || !*active_epoch)
+                return false;
+            activating = false;
+            if (!closing && !retirement) {
+                prepared.reset();
+                admission = *active_epoch;
+                notice = "Shared Eva connected";
+                publish();
+            }
+        } else if (type == "withdrawal_ready") {
+            auto *n = json_object_get_member(obj, "retired_token");
+            if (modern && closing && withdrawal_sent && own_reply(obj) && integer(obj, "intent") == 1 && n &&
+                !current && !retirement &&
+                (previous ? read_token(obj, "retired_token") == previous : JSON_NODE_HOLDS_NULL(n)))
+                withdrawn = true;
+        } else if (type == "prepare") {
             auto proposed = integer(obj, "epoch");
             if (!proposed || !*proposed)
                 return false;
-            if (!retirement && !closing && *proposed > epoch) {
+            if (admitted() && !closing && *proposed > epoch && !pending_revoke &&
+                (!retirement || (modern && submitted)) &&
+                (!modern || (!current && (!prepared || *proposed >= prepared->epoch)))) {
+                if (modern)
+                    prepared = Token{companion, host, boot, surface, 1, *proposed};
                 auto *r = request("prepared");
                 json_object_set_int_member(r, "epoch", *proposed);
                 queue(r);
@@ -338,18 +443,23 @@ struct EvaLink::State {
                 return false;
             if (token->host != host || token->incarnation != 1 || token->surface_id != surface ||
                 token->companion != companion || token->boot != boot || *rev < revision ||
-                token->epoch <= epoch || retirement)
+                token->epoch <= epoch || pending_revoke || (retirement && !(modern && submitted)))
                 return true;
-            // Never replace an outstanding surface obligation with a second
-            // grant. An out-of-order coordinator must first retire the old one.
-            if (current)
+            // A newer grant may arrive before the previous frame is
+            // acknowledged. Hold its token but do not draw until that ACK.
+            if (current || (modern && (!admitted() || prepared != token)))
                 return false;
+            prepared.reset();
             current = token;
             epoch = token->epoch;
             revision = *rev;
             announced = withdrawn = false;
-            if (closing)
-                queue(request("withdraw"));
+            if (closing) {
+                if (modern)
+                    previous = token;
+                else
+                    queue(request("withdraw"));
+            }
         } else if (type == "revoke" || type == "retirement_accepted") {
             auto token = read_token(obj);
             if (!token || json_object_get_size(obj) != 2)
@@ -357,9 +467,25 @@ struct EvaLink::State {
             if (type == "revoke") {
                 if (token == current)
                     revoke();
+                else if (modern && !admitted() && !current && token->companion == companion &&
+                         token == prepared &&
+                         (!retirement ||
+                          (retirement->companion == companion && retirement->epoch < token->epoch))) {
+                    // A grant may have been committed just as the socket died.
+                    // Clear the exact prepared surface without ever drawing it.
+                    activating = false;
+                    prepared.reset();
+                    if (retirement)
+                        pending_revoke = token;
+                    else
+                        retirement = token;
+                    if (closing)
+                        previous = token;
+                }
             } else if (submitted && token == retirement) {
-                retirement.reset();
+                retirement = exchange(pending_revoke, nullopt);
                 submitted = false;
+                deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
             }
         } else if (type == "snapshot") {
             auto rev = integer(obj, "revision");
@@ -380,7 +506,7 @@ struct EvaLink::State {
                 pose = current ? next_pose : "idle";
             }
         } else if (type == "withdrawal_accepted") {
-            if (closing && field(obj, "host_id") == host && integer(obj, "incarnation") == 1)
+            if (!modern && closing && field(obj, "host_id") == host && integer(obj, "incarnation") == 1)
                 withdrawn = true;
         } else if (type == "appearance") {
             auto next_skin = field(obj, "skin"), next_motion = field(obj, "motion");
@@ -393,10 +519,24 @@ struct EvaLink::State {
             if (!quiet || !night)
                 return false;
             calm = *quiet || *night;
-        } else if (type == "operation_error") {
-            notice = "Shared Eva could not complete the request";
-        } else if (!identifier(type) || type == "accepted" || type == "host_accepted")
-            return false;
+        } else {
+            if (!identifier(type) || type == "accepted" || type == "host_accepted")
+                return false;
+            if (type == "operation_error") {
+                auto op = field(obj, "operation");
+                if (modern && (op == "host_metadata" || op == "host_admission" || op == "context" ||
+                               op == "withdrawal" || op == "host_activate")) {
+                    if (op == "host_activate" && (retirement || closing)) {
+                        activating = false;
+                        return true;
+                    }
+                    return false;
+                }
+                notice = "Shared Eva could not complete the request";
+            }
+            if (modern && admitted() && !closing && receiver)
+                receiver(obj);
+        }
         return true;
     }
 
@@ -471,24 +611,60 @@ EvaLink::EvaLink(string path, string session)
     : state(make_unique<State>(std::move(path), std::move(session))) {
 }
 EvaLink::~EvaLink() = default;
+void EvaLink::enable_workspace(std::function<void(JsonObject *)> receiver) {
+    if (state->generation)
+        return;
+    state->receiver = std::move(receiver);
+    state->modern = bool(state->receiver);
+}
+bool EvaLink::workspace_ready() const {
+    return state->modern && state->admitted() && !state->closing;
+}
+uint64_t EvaLink::connection_serial() const {
+    return workspace_ready() ? state->generation : 0;
+}
+const string &EvaLink::host_id() const {
+    return state->host;
+}
+bool EvaLink::send_workspace(JsonObject *body) {
+    if (!body || !workspace_ready())
+        return false;
+    auto type = field(body, "type");
+    if (type == "context_observed")
+        state->metadata(json_object_ref(body));
+    else if (type.starts_with("dialogue_") || type.starts_with("memory_") || type.starts_with("plan_") ||
+             type.starts_with("provider_") || type.starts_with("cognition_") || type == "goal_list" ||
+             type == "goal_cancel" || type == "task_observation" || type == "watch_task" ||
+             type == "agent_handoff_receipt" || type == "agent_task_status")
+        state->queue(json_object_ref(body));
+    else
+        return false;
+    return workspace_ready();
+}
+
 void EvaLink::tick() {
     auto &s = *state;
     if (s.fd < 0)
         s.start();
     if (s.fd < 0)
         return;
-    if (!s.accepted && g_get_monotonic_time() > s.deadline)
-        return s.disconnect("Shared Eva handshake timed out");
+    // Time out a missing protocol reply, never a pending native frame.
+    // Disconnect keeps all unacknowledged tokens for fresh frame proof.
+    bool awaiting = !s.accepted || s.submitted ||
+                    (!s.retirement && (s.activating || (s.withdrawal_sent && !s.withdrawn)));
+    if (awaiting && g_get_monotonic_time() > s.deadline)
+        return s.disconnect("Shared Eva reply timed out");
     s.publish();
     s.flush();
     s.read_frames();
+    s.control();
     s.flush();
 }
 bool EvaLink::ready() const {
-    return state->accepted;
+    return state->admitted();
 }
 bool EvaLink::authorized() const {
-    return ready() && state->current && !state->closing && !blocked();
+    return ready() && state->current && !retiring() && !state->closing && !blocked();
 }
 bool EvaLink::blocked() const {
     return state->recovery || state->mode == "hidden";
@@ -500,7 +676,7 @@ string EvaLink::key() const {
     return authorized() ? state->key(*state->current) : "";
 }
 string EvaLink::pending_key() const {
-    return ready() && retiring() && !state->submitted ? state->key(*state->retirement) : "";
+    return state->accepted && retiring() && !state->submitted ? state->key(*state->retirement) : "";
 }
 string EvaLink::status() const {
     if (!ready())
@@ -545,6 +721,7 @@ void EvaLink::retired(const string &k, uint64_t serial) {
     json_object_set_int_member(body, "presentation_serial", serial);
     state->serial = serial;
     state->submitted = true;
+    state->deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
     state->queue(body);
 }
 void EvaLink::geometry(EvaRect viewport, vector<EvaRect> candidates, vector<EvaRect> exclusions) {
@@ -599,8 +776,12 @@ void EvaLink::withdraw() {
     if (state->closing)
         return;
     state->closing = true;
-    if (ready()) {
-        state->queue(request("withdraw"));
+    if (state->modern)
+        state->previous = state->current          ? state->current
+                          : state->pending_revoke ? state->pending_revoke
+                                                  : state->retirement;
+    if (state->accepted) {
+        state->control();
         state->flush();
     } else if (!retiring())
         state->disconnect("Shared Eva closed");

@@ -1,7 +1,14 @@
 // Local expressions and compact artwork adapted from the companion-host
 // expression catalogue vendored by Forge (MIT OR Apache-2.0).
+#include "eva_dialogue.hpp"
 #include "eva_frames.hpp"
+#include "eva_handoff.hpp"
+#include "eva_inbox.hpp"
 #include "eva_link.hpp"
+#include "eva_memory.hpp"
+#include "eva_plans.hpp"
+#include "eva_provider.hpp"
+#include "eva_ui.hpp"
 #include "window.hpp"
 #include <algorithm>
 #include <array>
@@ -221,14 +228,45 @@ bool shared_requested() {
     return runtime && g_file_test((string(runtime) + "/jcompanion/eva.sock").c_str(), G_FILE_TEST_EXISTS);
 }
 
-// A single native overlay belongs to the window. Terminal contents, keystrokes
-// and selection text are never passed to the companion.
+// The opaque pane ID and explicit project assignment last for one VTE lifetime.
+struct WorkspacePane {
+    string id, project;
+    string task, host;
+    uint64_t command{}, connection{};
+    bool bound(const EvaLink &link) const {
+        return !task.empty() && connection && connection == link.connection_serial() &&
+               host == link.host_id();
+    }
+    void detach() {
+        task.clear();
+        command = connection = 0;
+    }
+};
+WorkspacePane &workspace_pane(VteTerminal *vte) {
+    constexpr auto key = "temper-eva-pane";
+    auto *p = static_cast<WorkspacePane *>(g_object_get_data(G_OBJECT(vte), key));
+    if (!p) {
+        p = new WorkspacePane;
+        p->id = "pane-" + take(g_uuid_string_random());
+        g_object_set_data_full(G_OBJECT(vte), key, p,
+                               [](gpointer data) { delete static_cast<WorkspacePane *>(data); });
+    }
+    return *p;
+}
+
+// A single native overlay belongs to the window. Passive updates convey no
+// paths, keystrokes, terminal contents or selected text.
 struct SharedResident {
     GtkWindow *win;
     GtkWidget *area = gtk_drawing_area_new();
     EvaLink link;
     EvaFrames frames{area};
-    std::function<VteTerminal *()> terminal;
+    std::function<VteTerminal *()> terminal, work_target;
+    std::shared_ptr<EvaChannel> channel;
+    std::function<std::string()> task_dir;
+    std::function<unsigned()> running_sequence;
+    std::function<void(string)> notice;
+    uint64_t context_revision{};
     PangoLayout *layout = gtk_widget_create_pango_layout(area, nullptr);
     guint timer{};
     std::function<std::pair<double, double>()> pointer;
@@ -238,6 +276,15 @@ struct SharedResident {
     string shown, clearing, art;
     EvaRect position{};
     explicit SharedResident(GtkWindow *parent) : win(parent) {
+        if (g_strcmp0(g_getenv("TEMPER_EVA_PROTOCOL"), "legacy") != 0)
+            link.enable_workspace([this](JsonObject *message) {
+                if (auto current = channel; current && matches_pane()) {
+                    eva_inbox_observe(current, message);
+                    if (g_str_equal(json_object_get_string_member(message, "type"), "agent_handoff"))
+                        eva_handoff(win, current, message, task_dir());
+                    current->receive(message);
+                }
+            });
         auto *font = pango_font_description_from_string("Monospace Bold 10");
         pango_layout_set_font_description(layout, font);
         pango_font_description_free(font);
@@ -279,6 +326,8 @@ struct SharedResident {
         gtk_widget_add_controller(GTK_WIDGET(win), input);
     }
     ~SharedResident() {
+        if (channel)
+            channel->invalidate();
         if (timer)
             g_source_remove(timer);
         g_object_unref(layout);
@@ -390,9 +439,187 @@ struct SharedResident {
         }
         return hide();
     }
+    bool matches_pane() const {
+        auto *vte = work_target();
+        if (!channel || !vte)
+            return false;
+        auto &pane = workspace_pane(vte);
+        auto &context = channel->context();
+        return context.pane_id == pane.id && context.project_id == pane.project &&
+               context.task_id == (pane.bound(link) ? pane.task : "");
+    }
+    void sync_work() {
+        auto *vte = !closing && link.workspace_ready() ? work_target() : nullptr;
+        if (channel) {
+            if (vte && matches_pane())
+                return;
+            auto stale = std::exchange(channel, {});
+            stale->invalidate();
+        } else if (!vte)
+            return;
+
+        if (!link.workspace_ready() || closing)
+            return;
+        // Rotate to an empty, unrelated identity when leaving a local pane.
+        // This revokes project and review state even if the next pane is private.
+        EvaContext context{link.host_id(), "inactive", "", ++context_revision};
+        if (vte) {
+            auto &pane = workspace_pane(vte);
+            context.pane_id = pane.id;
+            context.project_id = pane.project;
+            if (pane.bound(link))
+                context.task_id = pane.task;
+            else
+                pane.detach();
+        }
+        g_autoptr(JsonObject) message = json_object_new();
+        json_object_set_string_member(message, "type", "context_observed");
+        json_object_set_object_member(message, "context", context.encode());
+        if (link.send_workspace(message) && vte) {
+            channel = std::make_shared<EvaChannel>(std::move(context), [this](JsonObject *o) {
+                return !closing && matches_pane() && link.send_workspace(o);
+            });
+        }
+    }
+    bool observe(const WorkspacePane &pane, const char *status, uint64_t revision) {
+        if (!pane.bound(link))
+            return false;
+        g_autoptr(JsonObject) o = json_object_new();
+        json_object_set_string_member(o, "type", "task_observation");
+        json_object_set_string_member(o, "task_id", pane.task.c_str());
+        json_object_set_int_member(o, "context_revision", revision);
+        json_object_set_string_member(o, "status", status);
+        return link.send_workspace(o);
+    }
+    void watch_dialog(unsigned sequence) {
+        auto *box = pad(column(12), 18);
+        auto *d = dialog(win, "Watch current command", 440, -1, box);
+        add(box, label("Watch this command with Eva?", "title"));
+        auto *info =
+            add(box, label("Share a random task ID with the coordinator, its running state and its final "
+                           "outcome, even if you switch tabs. The command, its output and your directory "
+                           "stay here. This applies only to the current command.",
+                           "muted"));
+        gtk_label_set_ellipsize(GTK_LABEL(info), PANGO_ELLIPSIZE_NONE);
+        gtk_label_set_wrap(GTK_LABEL(info), true);
+        auto *actions = add(box, row());
+        auto *cancel = add(actions, button("Cancel", [d] { gtk_window_destroy(d); }));
+        add(actions, expand(button("Share status and watch", [this, d, sequence, current = channel] {
+                gtk_window_destroy(d);
+                if (current != channel || !matches_pane() || !sequence || running_sequence() != sequence)
+                    return notice("The command ended or changed. No status was shared.");
+                auto &pane = workspace_pane(work_target());
+                pane.task = "shell-" + take(g_uuid_string_random());
+                pane.command = sequence;
+                pane.connection = link.connection_serial();
+                pane.host = link.host_id();
+                sync_work();
+                if (!channel || !observe(pane, "running", 1))
+                    return notice("Shared Eva is unavailable");
+                auto *o = json_object_new();
+                json_object_set_string_member(o, "type", "watch_task");
+                json_object_set_object_member(o, "context", channel->context().encode());
+                if (!channel->send(o))
+                    return notice("The watch request could not be sent");
+                notice("Status shared · Check Needs you for active watches");
+            })));
+        channel->listen(d, {});
+        gtk_window_present(d);
+        gtk_widget_grab_focus(cancel);
+    }
+    void project_dialog() {
+        auto *box = pad(column(12), 18);
+        auto *d = dialog(win, "Eva project", 450, -1, box);
+        add(box, label("Project for this pane", "title"));
+        auto *info =
+            add(box, label("Choose the same project ID in each window that should share memory and plans. "
+                           "Eva receives this ID. Temper never derives it from a folder or repository.",
+                           "muted"));
+        gtk_label_set_ellipsize(GTK_LABEL(info), PANGO_ELLIPSIZE_NONE);
+        gtk_label_set_wrap(GTK_LABEL(info), true);
+        auto *entry = add(box, gtk_entry_new());
+        gtk_entry_set_placeholder_text(GTK_ENTRY(entry), "Project ID");
+        gtk_editable_set_text(GTK_EDITABLE(entry), channel->context().project_id.c_str());
+        auto *hint = add(
+            box, label("Use 1–128 letters A–Z, digits, dots, underscores, hyphens or colons.", "caption"));
+        gtk_label_set_wrap(GTK_LABEL(hint), true);
+        gtk_label_set_ellipsize(GTK_LABEL(hint), PANGO_ELLIPSIZE_NONE);
+        auto assign = [this, d, entry, hint, current = channel](bool clear) {
+            if (current != channel || !matches_pane())
+                return;
+            string value = clear ? "" : gtk_editable_get_text(GTK_EDITABLE(entry));
+            if (!clear &&
+                (value.empty() || value.size() > 128 || !std::ranges::all_of(value, [](unsigned char c) {
+                     return g_ascii_isalnum(c) || c == '-' || c == '_' || c == '.' || c == ':';
+                 }))) {
+                gtk_label_set_text(GTK_LABEL(hint),
+                                   "Invalid project ID. Use 1–128 ASCII letters, digits or . _ - :");
+                return;
+            }
+            auto &pane = workspace_pane(work_target());
+            if (pane.project != value)
+                pane.detach();
+            pane.project = std::move(value);
+            gtk_window_destroy(d);
+            sync_work();
+        };
+        auto *actions = add(box, row());
+        add(actions, button("Cancel", [d] { gtk_window_destroy(d); }));
+        auto *clear = add(actions, button("Clear project", [assign] { assign(true); }));
+        gtk_widget_set_sensitive(clear, !channel->context().project_id.empty());
+        add(actions, styled(expand(button("Use project", [assign] { assign(false); })), "suggested-action"));
+        connect(entry, "activate", [assign] { assign(false); });
+        channel->listen(d, {});
+        gtk_window_present(d);
+        gtk_widget_grab_focus(entry);
+    }
+    string open(EvaPanel panel, string draft = {}) {
+        sync_work();
+        if (!link.workspace_ready())
+            return "This action requires a connected Shared Eva coordinator with workspace support";
+        if (!channel)
+            return "Choose a non-private local shell with Eva and AI enabled";
+        switch (panel) {
+        case EvaPanel::Ask:
+            eva_dialogue(win, channel, std::move(draft));
+            break;
+        case EvaPanel::Memory:
+            eva_memory(win, channel);
+            break;
+        case EvaPanel::Project:
+            project_dialog();
+            break;
+        case EvaPanel::Inbox:
+            eva_inbox(win, channel);
+            break;
+        case EvaPanel::Watch: {
+            auto sequence = running_sequence();
+            if (!sequence)
+                return "Run a command in an integrated shell first";
+            if (workspace_pane(work_target()).command == sequence)
+                return "Status sharing is already enabled for this command";
+            watch_dialog(sequence);
+            break;
+        }
+        case EvaPanel::Provider:
+            eva_provider(win, channel);
+            break;
+        case EvaPanel::PauseCloud:
+            eva_pause_cloud(win, channel);
+            break;
+        case EvaPanel::Plans:
+            if (channel->context().project_id.empty())
+                return "Use Eva project to assign this pane to a project first";
+            eva_plans(win, channel);
+            break;
+        }
+        return {};
+    }
     bool update() {
         auto candidate = geometry();
+        sync_work();
         link.tick();
+        sync_work();
         if (closing && link.cleared_to_close()) {
             timer = 0;
             gtk_window_destroy(win);
@@ -420,6 +647,7 @@ struct SharedResident {
         return true;
     }
     void menu() {
+        sync_work();
         auto *box = pad(column(12), 20);
         auto *d = dialog(win, "Shared Eva", 445, -1, box);
         add(box, label("Shared Eva", "title"));
@@ -456,6 +684,61 @@ struct SharedResident {
                 [this, follow] { follow_pointer = gtk_check_button_get_active(GTK_CHECK_BUTTON(follow)); });
         gtk_widget_set_sensitive(buttons, link.ready());
         gtk_widget_set_sensitive(opts, link.ready());
+        if (channel) {
+            auto project = channel->context().project_id;
+            add(box, gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+            add(box, label(project.empty() ? "This pane · No project" : "Project · " + project, "muted"));
+            auto *work = add(box, row());
+            for (auto [title, panel] : {std::pair{"Ask Eva", EvaPanel::Ask},
+                                        {"Memory", EvaPanel::Memory},
+                                        {"Project", EvaPanel::Project},
+                                        {"Plans", EvaPanel::Plans}}) {
+                auto *go = add(work, expand(button(title, [this, d, panel] {
+                                   gtk_window_destroy(d);
+                                   open(panel);
+                               })));
+                if (panel == EvaPanel::Plans && project.empty()) {
+                    gtk_widget_set_sensitive(go, false);
+                    gtk_widget_set_tooltip_text(go, "Assign a project to this pane first");
+                }
+            }
+            auto &pane = workspace_pane(work_target());
+            if (pane.bound(link))
+                add(box, button(
+                             pane.command ? "Stop sharing this command’s status" : "Return to pane history",
+                             [this, d] {
+                                 if (matches_pane())
+                                     workspace_pane(work_target()).detach();
+                                 gtk_window_destroy(d);
+                                 sync_work();
+                             },
+                             "Use Needs you to stop the coordinator’s watch separately"));
+            if (running_sequence() && pane.command != running_sequence())
+                add(box, button("Watch current command", [this, d] {
+                        gtk_window_destroy(d);
+                        auto error = open(EvaPanel::Watch);
+                        if (!error.empty())
+                            notice(error);
+                    }));
+            auto *controls = add(box, row());
+            auto count = eva_inbox_count(channel);
+            string title = "Needs you";
+            if (count)
+                title += " (" + std::to_string(count) + ")";
+            add(controls, expand(button(title, [this, d] {
+                    gtk_window_destroy(d);
+                    open(EvaPanel::Inbox);
+                })));
+            add(controls, expand(button("Provider settings", [this, d] {
+                    gtk_window_destroy(d);
+                    open(EvaPanel::Provider);
+                })));
+            channel->listen(d, {});
+        } else if (link.ready())
+            add(box,
+                label(link.workspace_ready() ? "Workspace requires a local, non-private pane and AI enabled"
+                                             : "Legacy coordinator · Appearance only",
+                      "muted"));
         add(box, button("Return to terminal", [d] { gtk_window_destroy(d); }));
         gtk_window_present(d);
     }
@@ -474,11 +757,44 @@ struct Resident {
 };
 } // namespace
 
+std::string open_eva_panel(GtkWidget *workspace, EvaPanel panel, std::string draft) {
+    if (auto *resident = shared(workspace))
+        return resident->open(panel, std::move(draft));
+    return "This action requires Shared Eva. Start Temper with a local coordinator.";
+}
+
+void eva_command_finished(GtkWidget *workspace, GtkWidget *widget, uint64_t sequence, int status,
+                          bool allow) {
+    auto *pet = shared(workspace);
+    if (!pet || !sequence)
+        return;
+    auto *pane = static_cast<WorkspacePane *>(g_object_get_data(G_OBJECT(widget), "temper-eva-pane"));
+    if (!pane || pane->command != sequence)
+        return;
+    pane->command = 0;
+    if (!allow || !pane->bound(pet->link))
+        return pane->detach();
+    pet->observe(*pane, status < 0 ? "unknown" : status == 0 ? "succeeded" : "failed", 2);
+}
+
 void Window::install_eva() {
     if (launch.safe || !cfg.eva_companion_enabled || !shared_requested())
         return;
     auto *pet = new SharedResident(win);
     pet->pointer = [this] { return std::pair{mouse_x, mouse_y}; };
+    pet->task_dir = [this] { return cwd(); };
+    pet->running_sequence = [this] { return active() ? active()->term->running_sequence() : 0; };
+    pet->notice = [this](string message) {
+        if (!closing)
+            notify(std::move(message));
+    };
+    pet->work_target = [this]() -> VteTerminal * {
+        auto *p = active();
+        if (closing || !p || current->privacy || p->external || !p->term->alive() ||
+            !cfg.eva_companion_enabled || !cfg.ai_enabled)
+            return nullptr;
+        return p->term->vte;
+    };
     pet->terminal = [this]() -> VteTerminal * {
         auto *p = active();
         if (closing || welcome || !p || current->privacy || p->external || p->index >= 0 ||
@@ -502,9 +818,14 @@ void Window::finish_close() {
         save_session();
     if (auto *pet = shared(workspace)) {
         pet->closing = true;
+        pet->sync_work();
         pet->link.withdraw();
         if (!pet->link.cleared_to_close()) {
-            notify("Waiting for Shared Eva to confirm this window is clear");
+            // Keep drawing the native clearance frame, but never let a new
+            // shell command start behind an already committed window close.
+            gtk_widget_set_sensitive(gtk_window_get_child(win), false);
+            notify("Closing · Waiting for Shared Eva to confirm this window is clear");
+            notice_until = G_MAXINT64;
             return;
         }
     }

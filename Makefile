@@ -42,3 +42,12 @@ check-gui: all
 deb: all
 	bash packaging/debian.sh
 .PHONY: deb
+
+# Optional two-host test. The daemon runs with a disposable profile.
+build/test-live.o: tests/live/eva.cpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+build/eva-live: build/test-live.o build/eva_link.o build/eva_channel.o build/eva_plans.o build/eva_dialogue.o
+	$(CXX) $(LDFLAGS) $(filter %.o,$^) $(LDLIBS) -o $@
+check-eva-live: build/eva-live
+	bash tests/live/eva.sh "$(JCOMPANIOND)"
+.PHONY: check-eva-live

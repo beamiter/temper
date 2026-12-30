@@ -15,17 +15,28 @@ namespace {
 using namespace ui;
 using std::string;
 using std::to_string;
-enum class Phase { Draft, Ready, Running, Checking, Passed, Failed, Skipped, Stopped };
+using Phase = TaskPhase;
 
 struct Job : TaskDraft {
     Phase phase = Phase::Draft;
+    TaskCheck validation = TaskCheck::NotRun;
+    TaskObserver observer;
     GtkWidget *status{}, *review{}, *skip{}, *log{};
     size_t bytes = 0;
+    ~Job() {
+        // Closing the queue or loading a replacement discards open drafts.
+        // A completed job must never report a second outcome.
+        if (observer && (phase == Phase::Draft || phase == Phase::Ready || phase == Phase::Running ||
+                         phase == Phase::Checking))
+            observer(Phase::Stopped, phase == Phase::Checking ? TaskCheck::Cancelled : validation);
+    }
     void set(Phase value, const string &message) {
         phase = value;
         gtk_label_set_text(GTK_LABEL(status), message.c_str());
         visible(review, value == Phase::Draft);
         visible(skip, value == Phase::Draft || value == Phase::Ready);
+        if (observer)
+            observer(phase, validation);
     }
     void append(const string &message) {
         auto *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(log));
@@ -103,13 +114,14 @@ struct Queue {
         if (!current)
             return;
         reap(true);
+        if (current->phase == Phase::Checking)
+            current->validation = TaskCheck::Cancelled;
         current->set(Phase::Stopped, "Stopped");
         idle("Queue paused after stop");
     }
 
     void launch(bool checking) {
         const auto &command = checking ? current->check : current->command;
-        current->set(checking ? Phase::Checking : Phase::Running, checking ? "Verifying" : "Running");
         current->append((checking ? "\nVerify $ " : "$ ") + command + "\n");
         const char *args[] = {"/bin/sh", "-c", command.c_str(), nullptr};
         GError *error = nullptr;
@@ -125,6 +137,8 @@ struct Queue {
                 reap(false);
             else
                 child = 0;
+            if (checking)
+                current->validation = TaskCheck::Inconclusive;
             current->set(Phase::Failed, "Launch failed");
             if (error)
                 current->append(error->message);
@@ -133,6 +147,9 @@ struct Queue {
         }
         current->bytes = 0;
         clipped = false;
+        if (checking)
+            current->validation = TaskCheck::Running;
+        current->set(checking ? Phase::Checking : Phase::Running, checking ? "Verifying" : "Running");
         timer =
             g_timeout_add(40, [](gpointer p) -> gboolean { return static_cast<Queue *>(p)->poll(); }, this);
     }
@@ -144,6 +161,10 @@ struct Queue {
         timer = 0;
         auto code = reap(true);
         bool verifying = current->phase == Phase::Checking;
+        if (verifying)
+            current->validation = code == 0  ? TaskCheck::Passed
+                                  : code > 0 ? TaskCheck::Failed
+                                             : TaskCheck::Inconclusive;
         auto result = code < 0 ? "Terminated" : "Exit " + to_string(code);
         current->append("\n" + result + "\n");
         if (code != 0) {
@@ -317,9 +338,7 @@ struct Queue {
         gtk_window_present(d);
     }
 };
-} // namespace
-
-void tasks(GtkWindow *parent, string cwd) {
+Queue *open_queue(GtkWindow *parent, string cwd) {
     auto *box = pad(column(10), 18);
     auto *window = dialog(parent, "Agent Workspace · Local tasks", 720, 620, box);
     auto *q = new Queue;
@@ -365,5 +384,22 @@ void tasks(GtkWindow *parent, string cwd) {
     add(box, scroll(q->list));
     q->idle("Add a draft to begin");
     gtk_window_present(window);
+    return q;
+}
+} // namespace
+
+void tasks(GtkWindow *parent, string cwd) {
+    open_queue(parent, std::move(cwd));
+}
+
+bool queue_task_draft(GtkWindow *parent, string cwd, TaskDraft draft, TaskObserver observer) {
+    if (!valid_draft(draft) || !cwd.starts_with('/') || !g_file_test(cwd.c_str(), G_FILE_TEST_IS_DIR))
+        return false;
+    auto *queue = open_queue(parent, std::move(cwd));
+    queue->draft(std::move(draft.name), std::move(draft.command), std::move(draft.check));
+    if (queue->jobs.empty())
+        return false;
+    queue->jobs.front()->observer = std::move(observer);
+    return true;
 }
 } // namespace temper
