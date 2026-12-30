@@ -74,6 +74,10 @@ class Window {
     void direction(bool vertical, int delta, bool resize);
     void close(Pane *p, bool force = false);
     void close_tab(Tab *tab);
+    void confirm_close_tab(Tab *tab);
+    void rearrange(const std::string &action);
+    void edit_blocks(const std::string &action);
+    void saved_windows();
     bool has(Pane *p) const;
     void focus(Pane *p, bool grab = true);
     void cycle(int delta, int number = 0);
@@ -95,8 +99,8 @@ class Window {
     void palette(std::string query = {});
     void settings();
     void search();
-    void ssh();
-    void ai(std::string query = {});
+    void ssh(unsigned profile = 0);
+    void ai(std::string query = {}, bool shell_agent = false);
     void show_welcome();
     void dismiss_welcome();
     void preview_wallpaper(std::string);

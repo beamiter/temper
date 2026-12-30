@@ -231,6 +231,8 @@ struct SharedResident {
     std::function<VteTerminal *()> terminal;
     PangoLayout *layout = gtk_widget_create_pango_layout(area, nullptr);
     guint timer{};
+    std::function<std::pair<double, double>()> pointer;
+    bool follow_pointer{};
     gint64 active_until{};
     bool dragging{}, closing{};
     string shown, clearing, art;
@@ -362,8 +364,22 @@ struct SharedResident {
             int tw, th;
             pango_layout_get_pixel_size(layout, &tw, &th);
             double bw = tw + 12, bh = th + 10;
-            if (bw > right - left)
+            if (bw > right - left || bh > bottom - top)
                 continue;
+            if (follow_pointer && pointer) {
+                const auto [px, py] = pointer();
+                if (px >= left && px < right && py >= top && py < bottom) {
+                    double x = px + 16 + bw <= right ? px + 16 : px - bw - 16;
+                    double y = std::clamp(py - bh / 2, top, bottom - bh);
+                    if (y < prompt_bottom && y + bh > prompt_top)
+                        y = py < cy ? prompt_top - bh : prompt_bottom;
+                    if (x >= left && x + bw <= right && y >= top && y + bh <= bottom) {
+                        EvaRect candidate{x, y, bw, bh};
+                        link.geometry(viewport, {candidate}, std::move(exclude));
+                        return candidate;
+                    }
+                }
+            }
             for (double y : {top, bottom - bh}) {
                 if (y < top || y + bh > bottom || (y < prompt_bottom && y + bh > prompt_top))
                     continue;
@@ -434,6 +450,10 @@ struct SharedResident {
                     link.appearance(skin_ids[s], motion_ids[m]);
                 gtk_window_destroy(d);
             }));
+        auto *follow = add(box, gtk_check_button_new_with_label("Follow mouse in this window"));
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(follow), follow_pointer);
+        connect(follow, "toggled",
+                [this, follow] { follow_pointer = gtk_check_button_get_active(GTK_CHECK_BUTTON(follow)); });
         gtk_widget_set_sensitive(buttons, link.ready());
         gtk_widget_set_sensitive(opts, link.ready());
         add(box, button("Return to terminal", [d] { gtk_window_destroy(d); }));
@@ -458,6 +478,7 @@ void Window::install_eva() {
     if (launch.safe || !cfg.eva_companion_enabled || !shared_requested())
         return;
     auto *pet = new SharedResident(win);
+    pet->pointer = [this] { return std::pair{mouse_x, mouse_y}; };
     pet->terminal = [this]() -> VteTerminal * {
         auto *p = active();
         if (closing || welcome || !p || current->privacy || p->external || p->index >= 0 ||

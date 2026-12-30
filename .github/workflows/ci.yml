@@ -37,6 +37,7 @@ jobs:
           make check-gui
           python3 tests/eva_host.py
           python3 tests/phone_host.py
+          python3 tests/shell_agent_host.py
       - name: Check staged installation
         run: |
           stage=$(mktemp -d)

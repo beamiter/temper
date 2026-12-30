@@ -20,6 +20,17 @@ cd "$HOME"
 printf 'PS1="test $ "\n' > .bashrc
 mkdir -p "$XDG_CONFIG_HOME/temper"
 printf 'show_welcome_on_startup = false\nwallpaper_animation = false\n' > "$XDG_CONFIG_HOME/temper/config.toml"
+cat >> "$XDG_CONFIG_HOME/temper/config.toml" <<'TOML'
+[keybindings]
+swap_panes = "F5"
+cycle_pane_focus_forward = "F6"
+equalize_panes = "F7"
+collapse_all_blocks = "F8"
+expand_all_blocks = "F9"
+undo_clear_blocks = "F10"
+previous_command = "F3"
+reinput_selected_commands = "F4"
+TOML
 start() {
     "$bin" "$@" >>"$log" 2>&1 &
     pid=$!
@@ -43,7 +54,28 @@ state="$XDG_STATE_HOME/temper/windows/1.ini"
 start --mode block
 command_line 'export TEMPER_PTY_CHECK=preserved'
 wait_for 'export TEMPER_PTY_CHECK' "$history"
+# Undo restores the original record for explicit navigation and re-entry.
+key F8
+key F9
+key ctrl+shift+k
+key F10
+key F3
+key F4
+xdotool type --delay 18 -- ' && echo undo > restored-record'
+key Return
+wait_for 'undo' restored-record
 key ctrl+shift+e
+command_line 'export SECOND_PANE=second'
+wait_for 'export SECOND_PANE' "$history"
+key F5
+key F7
+command_line 'echo "$SECOND_PANE" > moved'
+wait_for 'second' moved
+key F6
+command_line 'echo "$TEMPER_PTY_CHECK" > other'
+wait_for 'preserved' other
+key F6
+key F5
 command_line 'false'
 wait_for '"exit_code":1' "$history"
 key ctrl+shift+x

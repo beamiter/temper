@@ -416,6 +416,56 @@ bool Window::restore() {
     return true;
 }
 
+void Window::saved_windows() {
+    using namespace ui;
+    if (closing || launch.safe)
+        return;
+    auto *box = pad(column(12), 18);
+    auto *d = dialog(win, "Saved windows", 570, 400, box);
+    add(box, label("Saved windows", "title"));
+    add(box, label("Restore opens fresh shells. Windows already in use are excluded.", "muted"));
+    auto *list = column(10);
+    add(box, scroll(list));
+    size_t count = 0;
+    for (const auto &file : inventory()) {
+        auto pages = decode(file.path);
+        if (pages.empty())
+            continue;
+        size_t total = 0;
+        for (const auto &page : pages)
+            total += (page.nodes.size() + 1) / 2;
+        auto *line = add(list, row(10));
+        auto *summary = add(line, expand(column(2)));
+        add(summary, label("Window " + to_string(file.id) + "   ·   " + to_string(pages.size()) +
+                           " tabs   ·   " + to_string(total) + " panes"));
+        g_autoptr(GDateTime) time = g_date_time_new_from_unix_local(file.modified.tv_sec);
+        if (time)
+            add(summary, label(take(g_date_time_format(time, "%Y-%m-%d   %H:%M")), "muted"));
+        add(line, button("Restore", [this, d, id = file.id] {
+                auto files = inventory(id);
+                if (files.empty()) {
+                    gtk_window_destroy(d);
+                    return notify("Saved window is already in use or missing");
+                }
+                g_autoptr(GError) error = nullptr;
+                g_autoptr(GSubprocess) process = g_subprocess_new(
+                    G_SUBPROCESS_FLAGS_NONE, &error, "/proc/self/exe", "-c", launch.config.c_str(),
+                    "--restore-window", to_string(id).c_str(), nullptr);
+                gtk_window_destroy(d);
+                if (!process)
+                    notify(error->message);
+            }));
+        ++count;
+    }
+    if (!count)
+        add(list, label("No saved windows available", "muted"));
+    add(box, button("Import an Anvil or Forge layout", [this, d] {
+            gtk_window_destroy(d);
+            import_session();
+        }));
+    gtk_window_present(d);
+}
+
 void Window::import_session() {
     if (launch.safe || closing)
         return;

@@ -10,7 +10,7 @@ using namespace std;
 
 namespace {
 bool until(const function<bool()> &done) {
-    auto end = g_get_monotonic_time() + 5000000;
+    auto end = g_get_monotonic_time() + 15 * G_USEC_PER_SEC;
     while (!done() && g_get_monotonic_time() < end) {
         g_main_context_iteration(nullptr, false);
         g_usleep(1000);

@@ -4,7 +4,7 @@ Temper 是用 C++20、GTK 4 和 VTE 写的 Linux 桌面终端，参考 [Anvil](h
 
 ![Temper 中的命令卡片、Git 状态与 Winter 壁纸](docs/temper.png)
 
-当前版本为 0.4.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Eva 的共享记忆与计划移交、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
+当前版本为 0.5.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Eva 的共享记忆与计划移交、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
 
 ## 构建与安装
 
@@ -37,10 +37,13 @@ make -j4
 | 查找、跨块审阅和导出、下一个失败命令 | Ctrl+Shift+F、Ctrl+Shift+G、Ctrl+Shift+X |
 | 为选中命令添加或取消书签、快速提取路径和网址 | Ctrl+Shift+B、Ctrl+Shift+Space |
 | Vim 工具栏、打开文件或目录 | Ctrl+Alt+I、`temper --ide PATH` |
-| SSH、工作流、本地任务队列 | Ctrl+Shift+S、Ctrl+Shift+M、Ctrl+Alt+G |
+| SSH、工作流 | Ctrl+Shift+S、Ctrl+Shift+M |
+| Shell Agent、本地任务队列 | Ctrl+Alt+G、Ctrl+Alt+Shift+G |
 | 设置、重新加载、诊断 | Ctrl+Shift+O、Ctrl+Shift+R、F12 |
 
 在 Block 或 Chat 视图中，从一条命令的标题拖到另一条命令的标题，可按显示顺序复制或审阅多条记录。查找窗口的 **Preview** 可以逐处高亮打开查找时已完成的命令和输出，保留终端选区。按住 Ctrl 滚动鼠标滚轮可以独立调整顶部栏与侧栏、终端内容的字号。
+
+命令面板可交换、均分窗格，也可以移动标签、折叠输出和撤销清除。**Undo clear** 只保留本窗格最近一次清除或删除，完成下一条命令、切换私密状态或关闭窗格时失效。审阅面板保留非私密窗格中的勾选，选中两条可直接比较。支持导出所选记录或当前窗格的全部保留记录，单个文件上限 8 MiB。
 
 用 `temper --ide PATH` 或 Ctrl+Alt+I 打开 Vim 9 时，GTK/Pango 会绘制普通缓冲区的文本、语法颜色和光标。输入和保存仍交给 Vim。分屏、弹窗、折叠等复杂视图自动切回 VTE。在 Shell 手动运行 `vim` 不会启用这层绘制。
 
@@ -50,15 +53,19 @@ make -j4
 
 用 `Open notebook` 打开[示例笔记本](examples/welcome.jtnb.md)。可以逐单元运行，也可以点击 **Run All** 核对目录和脚本后按顺序执行。默认遇到错误继续运行，勾选 **Stop on first failure** 可在第一次失败时停止。
 
-要导入已有窗口，按 Ctrl+Shift+P 搜索 `Import Anvil` 或 `导入窗口布局`，选择快照后点击 **Preview**。核对标签、分屏和目录，点 **Open local tabs** 追加到当前窗口。原始快照保持不变。导入只启动新的本地 Shell，远程会话和正在运行的程序不会一同迁移。
+在命令面板搜索 **Saved windows**，可查看未被其他窗口占用的 Temper 布局并在新窗口恢复。要导入已有窗口，按 Ctrl+Shift+P 搜索 `Import Anvil` 或 `导入窗口布局`，选择快照后点击 **Preview**。核对标签、分屏和目录，点 **Open local tabs** 追加到当前窗口。原始快照保持不变。导入只启动新的本地 Shell，远程会话和正在运行的程序不会一同迁移。
 
 点击 **Eva** 可选择伙伴形象。窗口启动时如指定了 `EVA_COMPANION_SOCKET` 或检测到当前用户的 `jcompanion/eva.sock`，会使用 Shared Eva。也可通过 `TEMPER_EVA=shared` 等待本机协调器，或用 `TEMPER_EVA=local` 选择独立角色。默认未找到协调器时使用独立角色。设置 `eva_companion_enabled = false` 并重启窗口可关闭。
 
-共享模式需要图形会话的 `XDG_SESSION_ID`，只连接本机同一用户的私有套接字。交互通过 **Follow me**、**Stay here**、**Hide** 和 **Recall** 控制。输入、选择文本或阅读历史期间会让出终端区域。窗口关闭时会等协调器确认撤回，有过授权时还需窗口系统提供已显示清空帧的时间戳。协调器离线或桌面不提供时间戳时，关闭可能一直等待。
+共享模式需要图形会话的 `XDG_SESSION_ID`，只连接本机同一用户的私有套接字。交互通过 **Follow me**、**Stay here**、**Hide** 和 **Recall** 控制。**Follow mouse in this window** 让角色在当前窗口跟随鼠标。输入、选择文本或阅读历史期间会让出终端区域。窗口关闭时会等协调器确认撤回，有过授权时还需窗口系统提供已显示清空帧的时间戳。协调器离线或桌面不提供时间戳时，关闭可能一直等待。
+
+在空闲的本地 Block 窗格中按 Ctrl+Alt+G 打开 **Shell Agent**。发送前可审阅整段提示。服务返回的命令可编辑、拒绝、复制或只回填。执行时先点 **Approve & Run**，再核对命令与目录，点 **Run once**。每条命令使用当前目录中的独立 `/bin/sh`，有当前用户的文件与网络权限。它不会继承交互 Shell 的临时变量或修改当前输入行。输出上限 64 KiB，运行时限 60 秒，每项任务最多 16 轮。不会自动把结果交给模型。
+
+原先的本地队列入口移至 Ctrl+Alt+Shift+G。自定义绑定中 `open_agent` 对应 Shell Agent，`toggle_tasks_panel` 对应本地任务队列。
 
 在本地任务队列中给命令添加验证步骤，逐条审阅并批准后点击启动。**Save list** 按工作目录把命令和验证步骤以明文保存到本机。重新载入后需要再次批准，运行日志与批准状态不会保存。
 
-按 Ctrl+Shift+S 选择主机，可连接交互终端或通过 **Browse files via SFTP** 浏览目录和预览文本。可以单独勾选 OpenSSH 连接复用，再按需开启自动重连。远程主机配置中相应字段为 `multiplex` 和 `reconnect`，默认关闭。重连仅在已观察到的主连接套接字消失且 SSH 异常退出时触发，最多尝试三次，可在倒计时期间取消。重连不会重放输入。
+按 Ctrl+Shift+S 选择主机，可连接交互终端或通过 **Browse files via SFTP** 浏览目录和预览文本。可以单独勾选 OpenSSH 连接复用，再按需开启自动重连。远程主机配置中相应字段为 `multiplex` 和 `reconnect`，默认关闭。重连仅在已观察到的主连接套接字消失且 SSH 异常退出时触发，最多尝试三次，可在倒计时期间取消。重连不会重放输入。可为 `connect_remote_1` 到 `connect_remote_9` 绑定快捷键，直接连接配置中的对应主机。编号按 `[[remote_hosts]]` 原始顺序计算。
 
 新建本地 Shell 默认显示 SIXEL、Kitty 直接传输的图片，以及 OSC 1337 内联 PNG、JPEG、GIF 和短视频。MP4 与 WebM 静音预览需要 `/usr/bin/ffmpeg`。按 F12 可查看媒体支持情况。在设置里关闭内联媒体或设置 `terminal_media = false` 后，新建窗格直接使用 VTE。
 
@@ -113,9 +120,10 @@ xvfb-run -a make -j4 check
 make check-gui
 python3 tests/eva_host.py
 python3 tests/phone_host.py
+python3 tests/shell_agent_host.py
 ```
 
-测试包含真实交互式 Bash、命令历史、配置与恢复、四种 Shell 补全入口、查找与提取、输出比较和导出、笔记本、工作流、壁纸、嵌套分屏、对话库和任务列表。Vim 测试检查语法着色、编辑和保存。媒体测试检查图像像素与帧更新。SSH 使用模拟客户端，SFTP 使用本地文件样例，JWM 使用模拟查看器。Shared Eva 测试通过私有模拟协调器检查输入隐私、几何区域、撤回和画面像素。图形测试使用独立的用户目录。
+测试包含真实交互式 Bash、命令历史、配置与恢复、四种 Shell 补全入口、查找与提取、输出比较和导出、笔记本、工作流、壁纸、嵌套分屏、对话库和任务列表。Vim 测试检查语法着色、编辑和保存。媒体测试检查图像像素与帧更新。SSH 使用模拟客户端，SFTP 使用本地文件样例，JWM 使用模拟查看器。Shared Eva 测试通过私有模拟协调器检查输入隐私、几何区域、撤回和画面像素。Shell Agent 使用只监听本机的模拟接口，检查逐条批准、取消与请求内容。图形测试使用独立的用户目录。
 
 ## 许可证
 

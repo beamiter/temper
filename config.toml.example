@@ -57,3 +57,9 @@ ai_max_tokens = 1024
 # open_agy_cli = "Ctrl+Alt+Y"
 # open_managed_sessions = "Ctrl+Alt+M"
 # phone_share = "Ctrl+Alt+P" # also requires JTERM_REMOTE=read or on
+# toggle_tasks_panel = "Ctrl+Alt+Shift+G"
+# open_agent = "Ctrl+Alt+G" # Shell Agent in an idle local Block pane
+# connect_remote_1 = "Ctrl+Alt+1"
+# swap_panes = "F5"
+# equalize_panes = "F7"
+# undo_clear_blocks = "F10"

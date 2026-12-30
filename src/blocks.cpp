@@ -41,6 +41,16 @@ string outcome(const Block &b) {
     return "Exit " + to_string(b.status);
 }
 
+constexpr const char *review_key = "temper-review-ids";
+void forget_review(Pane *p) {
+    g_object_set_data(G_OBJECT(p->root), review_key, nullptr);
+}
+
+const ReviewIds *remembered(Pane *p) {
+    return p->tab->privacy ? nullptr
+                           : static_cast<const ReviewIds *>(g_object_get_data(G_OBJECT(p->root), review_key));
+}
+
 void update_info(Pane *p) {
     string info = reading(p) ? "Reading history" : "Live";
     if (p->index >= 0 && p->index < int(p->blocks.size())) {
@@ -52,6 +62,8 @@ void update_info(Pane *p) {
     } else if (!p->blocks.empty()) {
         info += "   " + to_string(p->blocks.size()) + (p->blocks.size() == 1 ? " command" : " commands");
     }
+    if (auto *ids = remembered(p); ids && !ids->empty())
+        info = to_string(ids->size()) + " checked in Review   ·   " + info;
     if (p->unread)
         info = to_string(p->unread) + " unread   ·   " + info;
     if (info != gtk_label_get_text(GTK_LABEL(p->info)))
@@ -207,6 +219,7 @@ struct CardRange {
         if (end < 0 || end == r->cursor || std::max(end, r->anchor) >= int(p->blocks.size()))
             return;
         gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+        forget_review(p);
         r->cursor = end;
         auto [first, last] = std::minmax(r->anchor, end);
         r->ids.clear();
@@ -229,6 +242,7 @@ struct CardRange {
             return r->reset();
         gtk_label_set_text(GTK_LABEL(r->count), (to_string(r->ids.size()) + " selected").c_str());
         visible(r->bar, true);
+        update_info(r->pane);
     }
 
     void attach() {
@@ -243,6 +257,16 @@ struct CardRange {
 
 CardRange *range(Pane *p) {
     return static_cast<CardRange *>(g_object_get_data(G_OBJECT(p->root), "temper-card-range"));
+}
+
+ReviewIds picks(Pane *p) {
+    if (auto *ids = remembered(p))
+        return *ids;
+    if (auto *r = range(p); r && !r->ids.empty())
+        return r->ids;
+    if (p->index >= 0 && p->index < int(p->blocks.size()))
+        return {p->blocks[p->index].id};
+    return {};
 }
 
 void jump(Pane *p) {
@@ -282,6 +306,27 @@ string preview(const Block &b) {
 }
 } // namespace
 
+ReviewIds selected_block_ids(Pane *p) {
+    if (!p)
+        return {};
+    ReviewIds ordered;
+    for (auto *block : resolve_selection(&p->blocks, picks(p)))
+        ordered.push_back(block->id);
+    return ordered;
+}
+
+void clear_block_selection(Pane *p) {
+    if (!p)
+        return;
+    forget_review(p);
+    p->index = -1;
+    if (auto *r = range(p))
+        r->reset();
+    else
+        mark_selection(p);
+    update_info(p);
+}
+
 void Window::complete(Pane *p, Block b, long first) {
     if (!has(p))
         return;
@@ -307,6 +352,7 @@ void Window::complete(Pane *p, Block b, long first) {
         g_object_unref(n);
     }
 
+    g_object_set_data(G_OBJECT(p->root), "temper-last-clear", nullptr);
     p->blocks.push_back(std::move(b));
     p->rows.push_back(first);
     bool remove = trim(p, std::clamp(cfg.max_visible_blocks, 1, 1024));
@@ -354,6 +400,7 @@ void Window::navigate(Pane *p, int index) {
     if (!has(p))
         return;
     focus(p);
+    forget_review(p);
     if (index < 0 || index >= int(p->blocks.size())) {
         p->index = -1;
         p->unread = 0;
@@ -378,27 +425,49 @@ void Window::browse(Pane *p, int selected) {
         notify("No finished commands in this pane");
         return;
     }
-    std::vector<Block> records;
-    if (selected == -3) {
+    const bool privacy = p->tab->privacy;
+    if (privacy)
+        forget_review(p);
+    ReviewIds ids;
+    if (selected == -2) {
+        if (p->blocks.size() > 64)
+            return notify("Select up to 64 commands. Filter in Review or use Export session.");
+        for (const auto &b : p->blocks)
+            ids.push_back(b.id);
+    } else if (selected == -3) {
         auto *r = range(p);
-        int i = r ? r->start() : -1;
-        if (i < 0)
+        if (!r || r->start() < 0)
             return notify("Selection no longer available");
-        auto first = p->blocks.begin() + i;
-        records.assign(first, first + r->ids.size());
-        selected = -2;
-    } else
-        records = p->blocks;
-    review(win, std::move(records), selected, [this, p, weak = std::weak_ptr(p->term)](string command) {
+        ids = r->ids;
+    } else if (selected >= 0 && selected != p->index && selected < int(p->blocks.size()))
+        ids = {p->blocks[selected].id};
+    else
+        ids = picks(p);
+
+    auto weak = std::weak_ptr(p->term);
+    auto source = [this, p, weak, privacy]() -> const std::vector<Block> * {
         auto owner = weak.lock();
-        if (!owner || !has(p) || p->term != owner || active() != p || p->term->busy() ||
-            !safe_history_text(command)) {
+        if (!owner || !has(p) || p->term != owner || p->tab->privacy != privacy)
+            return nullptr;
+        return &p->blocks;
+    };
+    auto remember = [source, p, privacy](ReviewIds chosen) {
+        if (!privacy && source()) {
+            g_object_set_data_full(G_OBJECT(p->root), review_key, new ReviewIds(std::move(chosen)),
+                                   [](gpointer data) { delete static_cast<ReviewIds *>(data); });
+            update_info(p);
+        }
+    };
+    auto paste = [this, p, source](string command) {
+        if (!source() || active() != p || p->term->busy() || !safe_history_text(command)) {
             notify("Return to an idle shell to reinput a command");
             return;
         }
         navigate(p, -1);
-        owner->paste(command);
-    });
+        p->term->paste(command);
+    };
+    review(win, {source, remember, paste, [this](string message) { notify(std::move(message)); }},
+           std::move(ids), selected);
 }
 
 void Window::place_card(Pane *p) {
@@ -461,6 +530,10 @@ void Window::place_card(Pane *p) {
     add(head, icon("document-open-symbolic", "Review, compare and export", [this, p, find] {
             if (int i = find(); i >= 0) {
                 focus(p);
+                const auto *ids = remembered(p);
+                if (ids && std::ranges::find(*ids, p->blocks[i].id) != ids->end())
+                    return browse(p, -1);
+                forget_review(p);
                 browse(p, i);
             }
         }));
@@ -483,6 +556,8 @@ void Window::place_card(Pane *p) {
 }
 
 void Window::layout(Pane *p) {
+    if (p->blocks.empty() || p->tab->privacy)
+        forget_review(p);
     if (cards(p) && !range(p)) {
         auto *r = new CardRange(p);
         g_object_set_data_full(G_OBJECT(p->root), "temper-card-range", r,
@@ -515,7 +590,11 @@ void Window::layout(Pane *p) {
                 focus(p, false);
                 browse(p, -3);
             }));
-        add(r->bar, icon("window-close-symbolic", "Clear selection", [r] { r->reset(); }));
+        add(r->bar, icon("window-close-symbolic", "Clear selection", [r] {
+                forget_review(r->pane);
+                r->reset();
+                update_info(r->pane);
+            }));
         r->attach();
     }
     if (auto *r = range(p); r && !r->ids.empty()) {

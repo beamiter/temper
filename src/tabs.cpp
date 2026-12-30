@@ -332,6 +332,84 @@ void Window::close(Pane *p, bool force) {
     erase_if(t->panes, [p](auto &item) { return item.get() == p; });
     focus(active());
 }
+void Window::confirm_close_tab(Tab *t) {
+    if (!ranges::any_of(t->panes, [](auto &p) { return p->term->busy(); }))
+        return close_tab(t);
+    confirm("Close this tab and stop its active processes?", [this, t, owner = weak_ptr(t->current->term)] {
+        auto terminal = owner.lock();
+        if (terminal && ranges::any_of(groups, [t](auto &i) { return i.get() == t; }) &&
+            ranges::any_of(t->panes, [&](auto &p) { return p->term == terminal; }))
+            close_tab(t);
+    });
+}
+
+// Always derive traversal order from the split tree. Pane creation order
+// changes after drag and drop, but the terminals and their PTYs stay alive.
+void Window::rearrange(const string &action) {
+    if (!current || closing)
+        return;
+    if (action == "move_tab_left" || action == "move_tab_right") {
+        auto i = ranges::find_if(groups, [this](const auto &t) { return t.get() == current; });
+        int step = action == "move_tab_left" ? -1 : 1;
+        if (i == groups.end() || (step < 0 && i == groups.begin()) || (step > 0 && next(i) == groups.end()))
+            return;
+        if ((*(i + step))->pinned != current->pinned)
+            return notify("Pinned tabs stay together");
+        iter_swap(i, i + step);
+        dirty = true;
+        refresh_tabs();
+        return;
+    }
+    if (current->panes.size() < 2)
+        return notify("Split this tab first");
+    if (current->zoom)
+        zoom();
+    auto *root = gtk_widget_get_first_child(current->page);
+    vector<Pane *> order;
+    auto visit = [&](auto &&self, GtkWidget *w, int width, int height) -> void {
+        if (GTK_IS_PANED(w)) {
+            auto *s = GTK_PANED(w);
+            bool horizontal = gtk_orientable_get_orientation(GTK_ORIENTABLE(s)) == GTK_ORIENTATION_HORIZONTAL;
+            if (action == "equalize_panes")
+                gtk_paned_set_position(s, (horizontal ? width : height) / 2);
+            if (horizontal)
+                width /= 2;
+            else
+                height /= 2;
+            self(self, gtk_paned_get_start_child(s), width, height);
+            self(self, gtk_paned_get_end_child(s), width, height);
+            return;
+        }
+        for (auto &p : current->panes)
+            if (p->root == w)
+                order.push_back(p.get());
+    };
+    visit(visit, root, gtk_widget_get_width(current->page), gtk_widget_get_height(current->page));
+    dirty = true;
+    if (action == "equalize_panes")
+        return;
+    auto i = ranges::find(order, active());
+    if (i == order.end() || order.size() < 2)
+        return;
+    auto n = order.size();
+    auto *peer = order[(size_t(i - order.begin()) + (action == "cycle_pane_focus_backward" ? n - 1 : 1)) % n];
+    if (action != "swap_panes")
+        return focus(peer);
+    auto *p = active();
+    auto *a = p->root;
+    auto *b = peer->root;
+    gtk_window_set_focus(win, nullptr);
+    g_object_ref(a);
+    g_object_ref(b);
+    auto *placeholder = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    replace(a, placeholder);
+    replace(b, a);
+    replace(placeholder, b);
+    g_object_unref(a);
+    g_object_unref(b);
+    focus(p);
+}
+
 void Window::close_tab(Tab *t) {
     if (groups.size() == 1) {
         finish_close();
@@ -417,15 +495,7 @@ void Window::refresh_tabs() {
         gtk_widget_set_tooltip_text(go, t->title().c_str());
         if (t->panes.size() > 1)
             add(group, label(to_string(t->panes.size()), "muted"));
-        add(group, icon("window-close-symbolic", "Close tab", [this, t] {
-                if (ranges::any_of(t->panes, [](auto &p) { return p->term->busy(); })) {
-                    confirm("Close this tab and stop its active processes?", [this, t] {
-                        if (ranges::any_of(groups, [t](auto &i) { return i.get() == t; }))
-                            close_tab(t);
-                    });
-                } else
-                    close_tab(t);
-            }));
+        add(group, icon("window-close-symbolic", "Close tab", [this, t] { confirm_close_tab(t); }));
     }
     if (!n)
         add(dest, pad(label("No matching tabs", "muted"), 12));

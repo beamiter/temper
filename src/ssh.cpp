@@ -1,94 +1,46 @@
 #include "sftp.hpp"
+#include "ssh_profile.hpp"
 #include "ssh_session.hpp"
 #include "window.hpp"
-#include <algorithm>
-#include <fstream>
-#include <sstream>
-#include <toml++/toml.h>
 
 namespace temper {
-namespace {
 using namespace ui;
 using std::string;
-struct Host {
-    string name, target, port;
-    bool multiplex = false, reconnect = false;
-};
-bool small_file(const string &path) {
-    std::error_code ec;
-    return std::filesystem::is_regular_file(path, ec) &&
-           std::filesystem::file_size(path, ec) <= 4 * 1024 * 1024;
-}
 
-std::vector<Host> hosts(const string &path) {
-    std::vector<Host> entries;
-    // Only support an explicit port from ssh_args. Arbitrary options can
-    // execute local programs, so never forward them or silently discard them.
-    if (small_file(path))
-        try {
-            auto settings = toml::parse_file(path);
-            if (auto *profiles = settings["remote_hosts"].as_array()) {
-                for (auto &node : *profiles) {
-                    if (!node.is_table())
-                        continue;
-                    auto &profile = *node.as_table();
-                    if (entries.size() >= 512)
-                        break;
-                    if (profile["docker"].value_or(false))
-                        continue;
-                    auto target = profile["host"].value_or(string{});
-                    auto user = profile["user"].value_or(string{});
-                    auto name = profile["name"].value_or(target);
-                    if (!user.empty())
-                        target = user + "@" + target;
-                    if (!safe_history_text(name))
-                        continue;
-                    string port;
-                    if (profile.contains("ssh_args") && !profile["ssh_args"].is_array())
-                        continue;
-                    if (auto *args = profile["ssh_args"].as_array(); args && !args->empty()) {
-                        if (args->size() != 2 || (*args)[0].value_or(string{}) != "-p")
-                            continue;
-                        port = (*args)[1].value_or(string{});
-                        if (port.empty())
-                            continue;
-                    }
-                    if (sftp::root_uri(target, port))
-                        entries.push_back({name, target, port, profile["multiplex"].value_or(false),
-                                           profile["reconnect"].value_or(false)});
-                }
-            }
-        } catch (const toml::parse_error &) {
-            // The main configuration loader already reports invalid TOML.
-        }
-
-    // Read literal Host names without evaluating Match exec, Include, etc.
-    const auto config = string(g_get_home_dir()) + "/.ssh/config";
-    if (!small_file(config))
-        return entries;
-    std::ifstream f(config);
-    std::set<string> unique;
-    for (string line; entries.size() < 512 && std::getline(f, line);) {
-        line.resize(std::min(line.size(), line.find('#')));
-        std::replace(line.begin(), line.end(), '=', ' ');
-        std::istringstream input(line);
-        string key, alias;
-        if (!(input >> key) || g_ascii_strcasecmp(key.c_str(), "host"))
-            continue;
-        while (entries.size() < 512 && input >> alias) {
-            if (alias.size() > 1 && alias.front() == '"' && alias.back() == '"')
-                alias = alias.substr(1, alias.size() - 2);
-            if (sftp::root_uri(alias, {}) && alias.find('@') == string::npos && unique.insert(alias).second)
-                entries.push_back({alias, alias, {}});
-        }
-    }
-    return entries;
-}
-} // namespace
-
-void Window::ssh() {
+void Window::ssh(unsigned profile) {
     if (launch.safe)
         return notify("SSH is unavailable in safe mode");
+    auto connect_ssh = [this](const ssh_profile::Profile &host, GtkWindow *picker) -> string {
+        auto ssh_path = take(g_find_program_in_path("ssh"));
+        if (ssh_path.empty())
+            return "Install the OpenSSH client to connect.";
+        ssh_session::Target session{ssh_path,       host.target,   host.port, g_get_user_runtime_dir(),
+                                    host.multiplex, host.reconnect};
+        auto args = session.arguments();
+        if (!args)
+            return "Check the SSH profile and private runtime directory for connection reuse.";
+        if (picker)
+            gtk_window_destroy(picker);
+        if (closing || !active())
+            return {};
+        auto dir = cwd();
+        new_tab("shell", dir, std::move(*args));
+        auto *p = active();
+        ssh_session::watch(session, dir, p->term, p->root, [this, p, weak = std::weak_ptr(p->term)] {
+            auto owner = weak.lock();
+            return owner && !closing && has(p) && p->term == owner;
+        });
+        return {};
+    };
+    if (profile) {
+        auto host = ssh_profile::indexed(launch.config, profile);
+        if (!host)
+            return notify("SSH profile " + std::to_string(profile) +
+                          " is missing or unsupported. Check [[remote_hosts]].");
+        if (auto error = connect_ssh(*host, nullptr); !error.empty())
+            notify(error);
+        return;
+    }
     auto *body = pad(column(12), 18);
     auto *d = dialog(win, "Connect over SSH", 525, 510, body);
     auto *fields = add(body, row());
@@ -117,7 +69,7 @@ void Window::ssh() {
     gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(filter), "Find a profile or SSH alias");
     auto *list = column(4);
     add(body, scroll(list));
-    auto items = hosts(launch.config);
+    auto items = ssh_profile::picker(launch.config, string(g_get_home_dir()) + "/.ssh/config");
     if (items.empty())
         add(list, label("No profiles in config.toml or aliases in ~/.ssh/config", "muted"));
     for (const auto &item : items) {
@@ -148,7 +100,7 @@ void Window::ssh() {
             visible(w, take(g_utf8_casefold(title, -1)).find(query) != string::npos);
         }
     });
-    auto open = [this, d, target, port, hint, reuse, retry](bool files) {
+    auto open = [connect_ssh, d, target, port, hint, reuse, retry](bool files) {
         string address = gtk_editable_get_text(GTK_EDITABLE(target));
         string number = gtk_editable_get_text(GTK_EDITABLE(port));
         if (!sftp::root_uri(address, {}))
@@ -161,29 +113,11 @@ void Window::ssh() {
                                           "SFTP needs the GVfs SFTP backend (gvfs-backends).");
             return sftp::browse(d, address, number);
         }
-        auto ssh_path = take(g_find_program_in_path("ssh"));
-        if (ssh_path.empty())
-            return gtk_label_set_text(GTK_LABEL(hint), "Install the OpenSSH client to connect.");
-        ssh_session::Target session{ssh_path,
-                                    address,
-                                    number,
-                                    g_get_user_runtime_dir(),
-                                    bool(gtk_check_button_get_active(GTK_CHECK_BUTTON(reuse))),
-                                    bool(gtk_check_button_get_active(GTK_CHECK_BUTTON(retry)))};
-        auto args = session.arguments();
-        if (!args)
-            return gtk_label_set_text(GTK_LABEL(hint),
-                                      "No suitable private runtime directory. Turn off SSH reuse.");
-        gtk_window_destroy(d);
-        if (closing || !active())
-            return;
-        auto dir = cwd();
-        new_tab("shell", dir, std::move(*args));
-        auto *p = active();
-        ssh_session::watch(session, dir, p->term, p->root, [this, p, weak = std::weak_ptr(p->term)] {
-            auto owner = weak.lock();
-            return owner && !closing && has(p) && p->term == owner;
-        });
+        ssh_profile::Profile host{"", address, number,
+                                  bool(gtk_check_button_get_active(GTK_CHECK_BUTTON(reuse))),
+                                  bool(gtk_check_button_get_active(GTK_CHECK_BUTTON(retry)))};
+        if (auto error = connect_ssh(host, d); !error.empty())
+            gtk_label_set_text(GTK_LABEL(hint), error.c_str());
     };
     auto accept = [open] { open(false); };
     connect(target, "activate", accept);

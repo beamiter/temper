@@ -1,10 +1,12 @@
 #include "agent_cli.hpp"
 #include "diagnostics.hpp"
+#include "key_aliases.hpp"
 #include "managed.hpp"
 #include "notebook.hpp"
 #include "phone.hpp"
 #include "quick.hpp"
 #include "remote.hpp"
+#include "review.hpp"
 #include "tasks.hpp"
 #include "wallpaper.hpp"
 #include "window.hpp"
@@ -47,10 +49,20 @@ pair<guint, guint> binding(const string &chord) {
 void Window::setup_commands() {
     commands.clear();
     shortcuts.clear();
-    auto bind = [this](string id, string title, string keys, Action action) {
+    set<string> overridden;
+    auto bind = [this, &overridden](string id, string title, string keys, Action action) {
         auto i = cfg.keybindings.find(id);
-        if (i != cfg.keybindings.end())
+        if (i == cfg.keybindings.end()) {
+            for (const auto &alias : aliases_for(id)) {
+                i = cfg.keybindings.find(alias);
+                if (i != cfg.keybindings.end())
+                    break;
+            }
+        }
+        if (i != cfg.keybindings.end()) {
             keys = i->second;
+            overridden.insert(id);
+        }
         commands.push_back({id, title, keys, action});
     };
     bind("new_tab", "New tab · 新建标签", "Ctrl+Shift+T", [this] { new_tab(); });
@@ -61,6 +73,15 @@ void Window::setup_commands() {
             bind("new_" + m + "_tab", "New " + name + " tab", "", [this, m] { new_tab(m); });
         }
     bind("close_pane_or_tab", "Close pane or tab · 关闭窗格", "Ctrl+Shift+W", [this] { close(active()); });
+    bind("close_tab", "Close entire tab · 关闭整个标签", "", [this] { confirm_close_tab(current); });
+    for (auto [action, title] :
+         vector<pair<string, string>>{{"cycle_pane_focus_forward", "Focus next pane · 下一窗格"},
+                                      {"cycle_pane_focus_backward", "Focus previous pane · 上一窗格"},
+                                      {"equalize_panes", "Equalize pane sizes · 均分窗格"},
+                                      {"swap_panes", "Swap with next pane · 交换窗格"},
+                                      {"move_tab_left", "Move tab left · 左移标签"},
+                                      {"move_tab_right", "Move tab right · 右移标签"}})
+        bind(action, title, "", [this, action] { rearrange(action); });
     bind("copy", "Copy · 复制", "Ctrl+Shift+C",
          [this] { vte_terminal_copy_clipboard_format(active()->term->vte, VTE_FORMAT_TEXT); });
     bind("paste", "Paste · 粘贴", "Ctrl+Shift+V",
@@ -79,8 +100,40 @@ void Window::setup_commands() {
          [this] { diagnostics(win, groups, active()); });
     bind("open_history_palette", "Command history · 命令历史", "Ctrl+Shift+H", [this] { palette("@"); });
     bind("cross_block_search", "Search blocks · 跨块搜索", "Ctrl+Shift+G", [this] { browse(active(), -1); });
-    bind("compare_command_output", "Review and compare command output · 比较输出", "",
-         [this] { browse(active(), active()->index); });
+    bind("compare_selected_outputs", "Review and compare command output · 比较输出", "",
+         [this] { browse(active(), review_compare); });
+    bind("export_selected_markdown", "Export selected commands as Markdown · 导出所选记录", "",
+         [this] { browse(active(), review_markdown); });
+    bind("export_selected_json", "Export selected commands as JSON · 导出所选记录", "",
+         [this] { browse(active(), review_json); });
+    bind("export_session_markdown", "Export pane as Markdown · 导出窗格记录", "",
+         [this] { browse(active(), review_session_markdown); });
+    bind("export_session_json", "Export pane as JSON · 导出窗格记录", "",
+         [this] { browse(active(), review_session_json); });
+    bind("previous_command", "Previous command · 上一命令", "", [this] {
+        auto *p = active();
+        if (!p->blocks.empty())
+            navigate(p, p->index < 0 ? int(p->blocks.size()) - 1 : max(0, p->index - 1));
+    });
+    bind("next_command", "Next command · 下一命令", "", [this] {
+        auto *p = active();
+        if (p->index >= 0)
+            navigate(p, p->index + 1);
+    });
+    bind("return_to_live", "Return to live · 返回实时终端", "", [this] { navigate(active(), -1); });
+    bind("copy_current_command", "Copy current command · 复制当前命令", "", [this] {
+        auto *p = active();
+        if (!p->tab->privacy && p->index >= 0 && p->index < int(p->blocks.size()))
+            copy(stack, p->blocks[p->index].command);
+        else
+            notify("Select a command in a non-private tab");
+    });
+    bind("toggle_current_command_bookmark", "Bookmark current command · 当前命令书签", "", [this] {
+        if (active()->index >= 0)
+            jump_block("toggle", 0);
+        else
+            notify("Navigate to a command first");
+    });
     bind("split_horizontal", "Split left/right · 左右分屏", "Ctrl+Shift+E",
          [this] { split(GTK_ORIENTATION_HORIZONTAL); });
     bind("split_vertical", "Split top/bottom · 上下分屏", "Ctrl+Shift+D",
@@ -109,6 +162,10 @@ void Window::setup_commands() {
         dirty = true;
     });
     bind("toggle_tab_privacy", "Toggle private title · 私密标题", "", [this] {
+        for (auto &p : current->panes) {
+            g_object_set_data(G_OBJECT(p->root), "temper-last-clear", nullptr);
+            clear_block_selection(p.get());
+        }
         current->privacy = !current->privacy;
         focus(active());
         save_session();
@@ -165,15 +222,17 @@ void Window::setup_commands() {
     });
     bind("select_all_blocks", "Select all blocks · 全选命令块", "Ctrl+Shift+A",
          [this] { browse(active(), -2); });
-    bind("clear_blocks", "Clear finished blocks · 清除命令块", "Ctrl+Shift+K", [this] {
-        auto *p = active();
-        p->blocks.clear();
-        p->rows.clear();
-        p->unread = 0;
-        p->index = -1;
-        clear(p->list);
-        layout(p);
-    });
+    bind("clear_blocks", "Clear finished blocks · 清除命令块", "Ctrl+Shift+K",
+         [this] { edit_blocks("clear_blocks"); });
+    for (auto [action, title] :
+         vector<pair<string, string>>{{"undo_clear_blocks", "Undo clear · 撤销清除"},
+                                      {"delete_selected_blocks", "Delete selected commands · 删除所选命令"},
+                                      {"toggle_block_collapsed", "Toggle output · 折叠或展开输出"},
+                                      {"collapse_all_blocks", "Collapse all outputs · 折叠全部"},
+                                      {"expand_all_blocks", "Expand all outputs · 展开全部"},
+                                      {"collapse_selected_blocks", "Collapse selected outputs · 折叠所选"},
+                                      {"expand_selected_blocks", "Expand selected outputs · 展开所选"}})
+        bind(action, title, "", [this, action] { edit_blocks(action); });
     bind("clear_block_filter", "Go to oldest command · 最早记录", "Ctrl+Shift+N",
          [this] { navigate(active(), 0); });
     bind("toggle_block_pinned", "Pin or unpin selected block · 书签", "Ctrl+Shift+B",
@@ -209,11 +268,8 @@ void Window::setup_commands() {
         for (string provider : {"codex", "agy"}) {
             for (bool resume : {false, true}) {
                 auto id = (resume ? "resume_" : "open_") + provider + "_cli";
-                auto alias = (resume ? "agent:resume:" : "agent:launch:") + provider;
                 auto name = (resume ? "Resume "s : "Open "s) + (provider == "codex" ? "Codex" : "agy") +
                             " CLI in new tab" + (provider == "agy" ? " · Antigravity" : "");
-                if (!cfg.keybindings.contains(id) && cfg.keybindings.contains(alias))
-                    id = alias;
                 bind(id, name, "", [this, local_shell, provider, resume] {
                     if (!local_shell())
                         return notify("Choose a non-private local shell");
@@ -243,7 +299,7 @@ void Window::setup_commands() {
                 });
             });
         }
-        bind("open_agent", "Agent Workspace · 本地任务队列", "Ctrl+Alt+G", [this] {
+        bind("toggle_tasks_panel", "Agent Workspace · 本地任务队列", "Ctrl+Alt+Shift+G", [this] {
             if (!active()->external && !current->privacy)
                 tasks(win, cwd());
             else
@@ -259,6 +315,10 @@ void Window::setup_commands() {
             quick_select(win, active()->term->text(), active()->external || current->privacy ? "" : cwd());
         });
         bind("remote_desktop", "Remote desktop · 远程桌面", "", [this] { remote_desktop(win); });
+        for (unsigned i = 1; i <= 9; ++i)
+            bind("connect_remote_" + to_string(i), "Connect to SSH profile " + to_string(i) + " · 远程主机",
+                 "", [this, i] { ssh(i); });
+        bind("saved_windows", "Saved windows · 已保存窗口", "", [this] { saved_windows(); });
         bind("show_remote_picker", "Connect over SSH · 远程主机", "Ctrl+Shift+S", [this] { ssh(); });
         bind("open_workflows", "Workflows · 工作流", "Ctrl+Shift+M", [this] {
             if (current->privacy)
@@ -274,6 +334,7 @@ void Window::setup_commands() {
         });
         bind("open_vim9_ide", "Open Vim · 编辑器", "Ctrl+Alt+I",
              [this] { new_tab("shell", cwd(), {"vim"}); });
+        bind("open_agent", "Shell Agent · 审阅终端命令", "Ctrl+Alt+G", [this] { ai({}, true); });
         bind("toggle_ai_panel", "Ask AI · 询问 AI", "Ctrl+Shift+Alt+A", [this] { ai(); });
         bind("ask_ai_about_selected_block", "Ask AI about selected block · 询问命令", "Ctrl+Shift+Q",
              [this] { ai(); });
@@ -335,7 +396,7 @@ void Window::setup_commands() {
     shortcuts[binding("Ctrl+Shift+Tab")] = [this] { cycle(-1); };
     for (bool custom : {false, true})
         for (auto &cmd : commands) {
-            if (cmd.keys.empty() || custom != cfg.keybindings.contains(cmd.id))
+            if (cmd.keys.empty() || custom != overridden.contains(cmd.id))
                 continue;
             shortcuts[binding(cmd.keys)] = cmd.run;
         }
