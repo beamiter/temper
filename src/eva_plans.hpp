@@ -1,5 +1,6 @@
 #pragma once
 #include "eva_channel.hpp"
+#include "eva_plan_proofs.hpp"
 #include <functional>
 #include <memory>
 #include <string>
@@ -19,11 +20,12 @@ std::string encode(const Graph &tasks);
 Graph decode(const std::string &json);
 
 // One request at a time. A complete, scoped review is required for export.
-// This component never constructs task approval or execution requests.
+// Draft approval is scoped to one prepared selection. Commands are entered and
+// approved separately in the task composer.
 class Session {
   public:
     Session(EvaContext context, std::function<bool(JsonObject *)> send, bool recovery_supported = false,
-            bool reports_supported = false);
+            bool reports_supported = false, bool plan_actions_supported = false);
     void refresh();
     void create(const Graph &graph);
     void review(const std::string &plan);
@@ -39,6 +41,16 @@ class Session {
     const std::string &report_digest() const { return report; }
     const std::string &retirement_digest() const { return retirement; }
     const std::string &evidence_digest() const { return digest; }
+    struct Draft {
+        std::string node, selection, proposal, title, goal;
+    };
+    std::vector<std::string> ready_nodes() const;
+    const std::vector<Failure> &repairs() const { return proofs.failures; }
+    const Draft &draft() const { return prepared; }
+    void prepare(const std::string &node);
+    void approve(const std::string &selection);
+    void forget_draft();
+    void propose_repair(const std::string &node, const std::string &repair_digest);
     void offer(const std::string &address);
     void claim(const std::string &code);
     void export_recovery();
@@ -65,6 +77,7 @@ class Session {
   private:
     struct Node {
         std::string id, state, operation;
+        std::string prerequisite = {};
     };
     EvaContext context;
     std::function<bool(JsonObject *)> send;
@@ -74,7 +87,14 @@ class Session {
     std::string ticket, request_id, recovered;
     std::string retirement, report, retention, retired;
     bool kept = false;
-    bool recovery_enabled, reports_enabled;
+    bool recovery_enabled, reports_enabled, actions_enabled;
+    Graph reviewed_graph;
+    ProofReview proofs;
+    Draft prepared;
+    std::string action_node, expected_selection, expected_proposal;
+    int64_t draft_until = 0;
+    bool action_reply(JsonObject *reply, const std::string &type, const std::string &status);
+    void check_draft(const Draft &draft) const;
     size_t offset = 0;
     bool ready = false;
     int64_t deadline = 0, expires = 0;

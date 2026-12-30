@@ -252,11 +252,13 @@ string evidence(JsonObject *item, const EvaContext &context, bool terminal) {
                 (task.empty() || field(r, "reference") == task));
         verified = flag(r, "verified");
     }
+    constexpr const char *owners[]{"proposed", "authorized", "dispatched", "running",
+                                   "unknown",  "succeeded",  "failed",     "cancelled"};
     require((state == "completed" && owner == "succeeded" && !task.empty() && verified) ||
             (state == "failed" && owner == "failed" && receipt) ||
             (state == "cancelled" && owner == "cancelled") ||
             (!terminal && state == "in_flight" && (owner == "dispatched" || owner == "running")) ||
-            (!terminal && state == "unknown" && identifier(owner)));
+            (!terminal && state == "unknown" && ranges::find(owners, owner) != end(owners)));
     return field(origin, "host_id") + " · " + owner + " · report " + to_string(number(p, "report_revision")) +
            (verified ? " · verified receipt" : "");
 }
@@ -273,10 +275,11 @@ string task_text(const Task &task) {
 } // namespace
 
 Session::Session(EvaContext source, function<bool(JsonObject *)> transmit, bool recovery_supported,
-                 bool reports_supported)
+                 bool reports_supported, bool plan_actions_supported)
     : context(move(source)), send(move(transmit)),
       recovery_enabled(recovery_supported && identifier(context.project_id)),
-      reports_enabled(reports_supported && recovery_enabled) {
+      reports_enabled(reports_supported && recovery_enabled),
+      actions_enabled(plan_actions_supported && reports_enabled) {
 }
 
 string Session::address() const {
@@ -288,6 +291,13 @@ void Session::discard() {
     target.clear();
     text.clear();
     nodes.clear();
+    reviewed_graph.clear();
+    proofs = {};
+    prepared = {};
+    draft_until = 0;
+    action_node.clear();
+    expected_selection.clear();
+    expected_proposal.clear();
     digest.clear();
     retirement.clear();
     retention.clear();
@@ -315,7 +325,9 @@ void Session::request(const char *type, JsonObject *body) {
         body = json_object_new();
     put(body, "type", type);
     json_object_set_object_member(body, "context", context.encode());
-    // Any intervening request consumes a prepared retention review.
+    // Selection and retention authorizations belong to exactly one review.
+    prepared = {};
+    draft_until = 0;
     retention.clear();
     report.clear();
     pending = type;
@@ -434,6 +446,166 @@ bool Session::change_reply(JsonObject *reply, const string &type, const string &
     }
     return true;
 }
+vector<string> Session::ready_nodes() const {
+    vector<string> ids;
+    if (actions_enabled && ready && !busy() && !selected.empty())
+        for (const auto &n : nodes)
+            if (n.state == "ready" && n.operation.empty())
+                ids.push_back(n.id);
+    return ids;
+}
+
+void Session::prepare(const string &id) {
+    auto available = ready_nodes();
+    require(ranges::find(available, id) != available.end(), "Select a ready task after reviewing the plan.");
+    request_id = ui::take(g_uuid_string_random());
+    action_node = id;
+    auto *body = json_object_new();
+    put(body, "request_id", request_id);
+    put(body, "plan_id", selected);
+    put(body, "node_id", id);
+    put(body, "evidence_digest", digest);
+    message = "Preparing the task for review…";
+    request("plan_prepare_node", body);
+}
+
+void Session::forget_draft() {
+    prepared = {};
+    draft_until = 0;
+    ++generation;
+    message = "Draft dismissed. No approval sent.";
+}
+
+void Session::approve(const string &selection) {
+    require(actions_enabled && ready && !busy() && !selected.empty() && !selection.empty() &&
+                selection == prepared.selection && g_get_monotonic_time() < draft_until,
+            "This draft is no longer current. Prepare it again.");
+    expected_selection = prepared.selection;
+    expected_proposal = prepared.proposal;
+    auto *body = json_object_new();
+    put(body, "selection_id", selection);
+    message = "Requesting handoff to the local task composer…";
+    request("plan_approve_selected", body);
+}
+
+void Session::propose_repair(const string &id, const string &approval) {
+    require(actions_enabled && ready && !busy() && !selected.empty() &&
+                ranges::any_of(proofs.failures,
+                               [&](const Failure &f) { return f.node == id && f.digest == approval; }),
+            "Review this exact validation failure before preparing a repair.");
+    auto *body = json_object_new();
+    put(body, "plan_id", selected);
+    put(body, "node_id", id);
+    put(body, "evidence_digest", digest);
+    put(body, "repair_digest", approval);
+    message = "Requesting a separate repair proposal…";
+    request("plan_repair_propose_reviewed", body);
+}
+
+namespace {
+string trim_task(const string &s, bool leading = true) {
+    const char *first = s.c_str(), *last = first + s.size();
+    if (leading)
+        while (first < last && g_unichar_isspace(g_utf8_get_char(first)))
+            first = g_utf8_next_char(first);
+    while (last > first) {
+        auto *p = g_utf8_find_prev_char(first, last);
+        if (!g_unichar_isspace(g_utf8_get_char(p)))
+            break;
+        last = p;
+    }
+    return string(first, last);
+}
+} // namespace
+
+// The daemon drafts the goal from the saved plan. Match it to this complete
+// review, including the optional ordered list of verified dependencies.
+void Session::check_draft(const Draft &draft) const {
+    auto task = ranges::find(reviewed_graph, draft.node, &Task::id);
+    auto n = ranges::find(nodes, draft.node, &Node::id);
+    require(task != reviewed_graph.end() && n != nodes.end() && n->state == "ready" && n->operation.empty() &&
+            identifier(draft.selection) && identifier(draft.proposal) && safe(draft.title, 256) &&
+            safe(draft.goal, 4096, true) && draft.goal.find('\t') == string::npos);
+    auto title = trim_task(task->description);
+    title = trim_task(title.substr(0, title.find('\n')));
+    const char *first = title.c_str(), *end = first;
+    for (int i = 0; *end && i < 80; ++i) {
+        auto *next = g_utf8_next_char(end);
+        if (next - first > 256)
+            break;
+        end = next;
+    }
+    require(draft.title == string(first, end), "The prepared title does not match the reviewed node.");
+    string goal = "Plan role: " + task->role + "\nPlan task: " + trim_task(task->description, false);
+    if (!task->dependencies.empty()) {
+        string evidence = "[";
+        for (const auto &id : task->dependencies) {
+            auto dep = ranges::find(nodes, id, &Node::id);
+            require(dep != nodes.end() && dep->state == "completed" && !dep->prerequisite.empty());
+            if (evidence.size() > 1)
+                evidence += ',';
+            evidence += dep->prerequisite;
+        }
+        evidence += ']';
+        string prefix = "Verified plan prerequisites\n";
+        auto summary = prefix + evidence + "\n\n";
+        if (summary.size() + goal.size() > 4096) {
+            auto hash =
+                ui::take(g_compute_checksum_for_string(G_CHECKSUM_SHA256, evidence.c_str(), evidence.size()));
+            summary = prefix + "{\"count\":" + to_string(task->dependencies.size()) + ",\"sha256\":\"" +
+                      hash + "\"}\n\n";
+        }
+        if (summary.size() + goal.size() <= 4096)
+            goal = summary + goal;
+    }
+    require(draft.goal == goal, "The prepared goal does not match the reviewed task and prerequisites.");
+}
+
+bool Session::action_reply(JsonObject *reply, const string &type, const string &status) {
+    if (pending == "plan_prepare_node") {
+        if (type != "plan_node_preparation_result" || optional_text(reply, "request_id") != request_id)
+            return false;
+        require(field(reply, "plan_id") == selected && field(reply, "node_id") == action_node &&
+                field(reply, "evidence_digest") == digest && !status.empty());
+        if (status != "plan_node_prepared") {
+            fail("Draft unavailable · " + status + ". Refresh and review again.");
+            return true;
+        }
+        auto *o = object(member(reply, "prepared"));
+        require(json_object_get_size(o) == 4);
+        Draft draft{action_node, field(o, "selection_id"), field(o, "proposal_id"), field(o, "title"),
+                    field(o, "goal")};
+        check_draft(draft);
+        prepared = move(draft);
+        draft_until = g_get_monotonic_time() + 60 * G_USEC_PER_SEC;
+        request_id.clear();
+        pending.clear();
+        message = "Draft ready. Review its exact goal before approving the handoff.";
+    } else if (pending == "plan_approve_selected") {
+        if (type != "plan_approval_result" || optional_text(reply, "selection_id") != expected_selection)
+            return false;
+        require(!status.empty());
+        if (status == "handoff_sent") {
+            require(field(reply, "proposal_id") == expected_proposal);
+            // agent_handoff is delivered separately, often before this reply.
+            // Only the regular composer handles it and creates a local task.
+            fail("Handoff sent. Refresh for verified progress. Local success alone cannot complete a plan "
+                 "node.");
+        } else
+            fail("Approval unavailable · " + status + ". Refresh and review again.");
+    } else {
+        // The unscoped acknowledgment cannot authorize anything or identify
+        // a proposal. Each proposal still needs a separate inbox decision.
+        if (type != "plan_result" || optional_text(reply, "plan_id") != selected || status.empty())
+            return false;
+        if (status == "plan_repair_proposed")
+            fail("Check Needs you for the repair proposal. The original task has not changed.");
+        else
+            fail("Repair unavailable · " + status + ". Refresh and review again.");
+    }
+    return true;
+}
+
 void Session::offer(const string &address) {
     require(!busy() && !selected.empty(), "Review a plan before creating a code.");
     g_autoptr(JsonObject) other = parse(address, 2048);
@@ -537,7 +709,9 @@ void Session::proof() {
     put(body, "plan_id", target);
     put(body, "digest", digest);
     json_object_set_int_member(body, "offset", offset);
-    request("plan_proof_read", body);
+    if (actions_enabled && offset)
+        put(body, "repair_snapshot", proofs.snapshot);
+    request(actions_enabled ? "plan_repair_proof_read" : "plan_proof_read", body);
 }
 void Session::view(JsonObject *reply) {
     auto graph = decode(field(reply, "plan_json"));
@@ -561,6 +735,7 @@ void Session::view(JsonObject *reply) {
         require(n != nodes.end());
         text += n->state + "  ·  " + task_text(task) + "\n";
     }
+    reviewed_graph = move(graph);
     proof();
 }
 void Session::page(JsonObject *reply) {
@@ -569,18 +744,38 @@ void Session::page(JsonObject *reply) {
             !items.empty() && items.size() <= nodes.size() - offset);
     for (auto *n : items) {
         auto *o = object(n);
-        const auto &node = nodes[offset++];
+        auto &node = nodes[offset++];
         require(node.id == field(o, "node_id") && node.state == field(o, "state") &&
                 node.operation == optional_text(o, "operation_id"));
         auto details = evidence(o, context, !retirement.empty());
+        if (actions_enabled && node.state == "completed") {
+            auto *proof = object(member(o, "proof"));
+            auto *receipt = object(member(proof, "receipt"));
+            g_autoptr(JsonObject) row = json_object_new();
+            put(row, "node_id", node.id);
+            put(row, "operation_id", node.operation);
+            put(row, "task_id", field(receipt, "reference"));
+            put(row, "executor", field(receipt, "executor"));
+            json_object_set_int_member(row, "report_revision", number(proof, "report_revision"));
+            node.prerequisite = dump(row);
+        }
         if (!details.empty())
             text += node.id + " · " + details + "\n";
+    }
+    if (actions_enabled) {
+        require(offset == nodes.size() || items.size() == 8);
+        proofs.accept(reply);
     }
     if (offset < nodes.size()) {
         require(number(reply, "next_offset") == int64_t(offset));
         return proof();
     }
     require(missing(member(reply, "next_offset")));
+    for (const auto &[node, verdict] : proofs.goals)
+        text += node + " · saved goal " + verdict + "\n";
+    for (const auto &failure : proofs.failures)
+        text += failure.node + " · validation attempt " + to_string(failure.attempt) + " · exit " +
+                to_string(failure.exit_code) + "\n";
     selected = target;
     pending.clear();
     message = "Reviewed " + selected;
@@ -590,6 +785,11 @@ bool Session::tick() {
     auto now = g_get_monotonic_time();
     if (busy() && now >= deadline) {
         fail("No reply. Refresh the catalog to check the current state.");
+        return true;
+    }
+    if (draft_until && now >= draft_until) {
+        forget_draft();
+        message = "Draft review expired. Prepare the task again.";
         return true;
     }
     if (expires && now >= expires) {
@@ -612,6 +812,9 @@ bool Session::observe(JsonObject *reply) try {
     auto status = optional_text(reply, "status");
     if (!status.empty())
         require(identifier(status));
+    if (type == "plan_result" && status.starts_with("plan_repair_") &&
+        pending != "plan_repair_propose_reviewed" && pending != "plan_repair_proof_read")
+        return false;
     if (type == "plan_recovery_offer" || type == "plan_recovery_result") {
         if (!recovery_reply(reply, type))
             return false;
@@ -621,6 +824,10 @@ bool Session::observe(JsonObject *reply) try {
             return false;
         receiver_key(object(member(reply, "receiver")), context);
         fail("Plan control moved to another pane. Refresh the catalog.");
+    } else if (pending == "plan_prepare_node" || pending == "plan_approve_selected" ||
+               pending == "plan_repair_propose_reviewed") {
+        if (!action_reply(reply, type, status))
+            return false;
     } else if (pending == "plan_retire" || pending == "plan_retire_retaining_report" ||
                pending == "plan_report_seal" || pending == "plan_report_retention_preview") {
         if (!change_reply(reply, type, status))
@@ -650,13 +857,15 @@ bool Session::observe(JsonObject *reply) try {
             refresh();
         } else
             fail("Could not save plan · " + status);
-    } else if ((pending == "plan_review" || pending == "plan_proof_read") &&
+    } else if ((pending == "plan_review" || pending == "plan_proof_read" ||
+                pending == "plan_repair_proof_read") &&
                optional_text(reply, "plan_id") == target) {
         if (type == "plan_result")
             fail("Review unavailable · " + status);
         else if (pending == "plan_review" && type == "plan_view")
             view(reply);
-        else if (pending == "plan_proof_read" && type == "plan_proof_page")
+        else if ((pending == "plan_proof_read" && type == "plan_proof_page") ||
+                 (pending == "plan_repair_proof_read" && type == "plan_repair_proof_page"))
             page(reply);
         else
             return false;
@@ -723,7 +932,7 @@ struct Panel : enable_shared_from_this<Panel> {
     GtkWidget *list{}, *detail{}, *draft{}, *save{}, *status{}, *refresh{}, *offer{}, *receiver{}, *code{},
         *claim{}, *claim_button{}, *plan_name{};
     GtkWidget *recovery_plan{}, *issue{}, *revoke{}, *saved{}, *recovery_input{}, *recover{};
-    GtkWidget *reports{}, *seal{}, *preview{}, *retain{}, *retire{}, *review_title{};
+    GtkWidget *actions{}, *reports{}, *seal{}, *preview{}, *retain{}, *retire{}, *review_title{};
     bool closed = false;
     struct Row {
         GtkWidget *box, *id, *role, *description, *deps;
@@ -734,7 +943,7 @@ struct Panel : enable_shared_from_this<Panel> {
         : channel(channel),
           session(
               channel->context(), [channel](JsonObject *body) { return channel->send(body); },
-              channel->extended(), channel->reports()) {}
+              channel->extended(), channel->reports(), channel->plan_actions()) {}
 
     void say(const string &s) { gtk_label_set_text(GTK_LABEL(status), s.c_str()); }
     void attempt(Action fn) {
@@ -775,6 +984,7 @@ struct Panel : enable_shared_from_this<Panel> {
                                                      : "Reviewed plan  ·  " + session.reviewed();
         gtk_label_set_text(GTK_LABEL(review_title), reviewed.c_str());
         gtk_widget_set_tooltip_text(review_title, reviewed.c_str());
+        render_nodes();
         bool approved = !session.retention_digest().empty();
         visible(retire, session.can_retire() && !approved);
         if (reports) {
@@ -871,6 +1081,97 @@ struct Panel : enable_shared_from_this<Panel> {
         return "Project  " + channel->context().project_id + "\nPlan  " + session.reviewed() + "\nPane  " +
                channel->context().pane_id + "\n\n";
     }
+    void render_nodes() {
+        if (!actions)
+            return;
+        clear(actions);
+        visible(actions, false);
+        if (closed || session.busy() || session.reviewed().empty())
+            return;
+        auto self = shared_from_this();
+        auto version = session.version();
+        auto draft = session.draft();
+        if (!draft.selection.empty()) {
+            visible(actions, true);
+            add(actions, expand(label(draft.node + "  ·  " + draft.title)));
+            add(actions, button("Dismiss", [self, version] {
+                    if (version == self->session.version())
+                        self->attempt([&] { self->session.forget_draft(); });
+                }));
+            add(actions, button("Review draft…", [self, version, draft] {
+                    if (version != self->session.version())
+                        return;
+                    self->confirm("Approve this task handoff?",
+                                  self->review_summary() + "Task  " + draft.node + "\nTitle  " + draft.title +
+                                      "\n\n" + draft.goal +
+                                      "\n\nThis sends the approved goal to the local composer. Enter "
+                                      "commands and approve execution separately. "
+                                      "The coordinator needs a matching saved goal and validation from the "
+                                      "project Workspace to complete this task."
+                                      "\n\nEvidence digest\n" +
+                                      self->session.evidence_digest(),
+                                  "Approve handoff",
+                                  [self, selection = draft.selection] { self->session.approve(selection); });
+                }));
+            return;
+        }
+        auto ids = session.ready_nodes();
+        auto repairs = session.repairs();
+        if (ids.empty() && repairs.empty())
+            return;
+        visible(actions, true);
+        g_autoptr(GtkStringList) names = gtk_string_list_new(nullptr);
+        auto append = [&](const string &s) {
+            auto name =
+                g_utf8_strlen(s.c_str(), -1) > 36 ? take(g_utf8_substring(s.c_str(), 0, 35)) + "…" : s;
+            gtk_string_list_append(names, name.c_str());
+        };
+        for (const auto &id : ids)
+            append("Ready  ·  " + id);
+        for (const auto &f : repairs)
+            append("Repair  ·  " + f.node);
+        auto *picker = GTK_DROP_DOWN(
+            add(actions, expand(gtk_drop_down_new(G_LIST_MODEL(g_object_ref(names)), nullptr))));
+        gtk_widget_set_name(GTK_WIDGET(picker), "temper-plan-node");
+        auto *prepare = add(actions, button("Prepare task draft", [self, picker, ids, version] {
+                                if (self->closed || version != self->session.version())
+                                    return;
+                                auto index = gtk_drop_down_get_selected(picker);
+                                if (index < ids.size())
+                                    self->attempt([&] { self->session.prepare(ids[index]); });
+                            }));
+        auto *repair = add(
+            actions, button("Prepare repair proposal…", [self, picker, count = ids.size(), repairs, version] {
+                if (self->closed || version != self->session.version())
+                    return;
+                auto i = gtk_drop_down_get_selected(picker);
+                if (i < count || i - count >= repairs.size())
+                    return;
+                auto f = repairs[i - count];
+                self->confirm("Request a repair proposal?",
+                              self->review_summary() + "Task  " + f.node + "\nValidation attempt  " +
+                                  to_string(f.attempt) + "\nExit code  " + to_string(f.exit_code) +
+                                  "\n\nReview the new proposal in Needs you. The failed task and its "
+                                  "dependencies will not change."
+                                  "\n\nFailure digest\n" +
+                                  f.digest + "\n\nEvidence digest\n" + self->session.evidence_digest(),
+                              "Request proposal",
+                              [self, f] { self->session.propose_repair(f.node, f.digest); });
+            }));
+        auto update = [picker, prepare, repair, count = ids.size()] {
+            auto i = gtk_drop_down_get_selected(picker);
+            visible(prepare, i < count);
+            visible(repair, i >= count);
+        };
+        using Update = decltype(update);
+        g_signal_connect_data(
+            picker, "notify::selected",
+            G_CALLBACK(+[](GObject *, GParamSpec *, gpointer fn) { (*static_cast<Update *>(fn))(); }),
+            new Update(update), +[](gpointer p, GClosure *) { delete static_cast<Update *>(p); },
+            GConnectFlags(0));
+        update();
+    }
+
     void build_retirement(GtkWidget *catalog) {
         auto self = shared_from_this();
         auto *actions = add(catalog, row());
@@ -1015,6 +1316,8 @@ struct Panel : enable_shared_from_this<Panel> {
         add(catalog, scroll(list));
         review_title = add(catalog, label("", "caption"));
         detail = reader(catalog);
+        if (channel->plan_actions())
+            actions = add(catalog, row());
         build_retirement(catalog);
         auto *author = page("Author");
         add(author, label("Use a unique task ID. Dependencies can refer to any other row.", "muted"));

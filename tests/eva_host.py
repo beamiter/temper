@@ -112,9 +112,10 @@ FEATURES = ["withdrawal_resume_v1", "dialogue_history_v1", "voice_text_v1", "cog
             "cognition_proposal_v1", "cognition_delegation_v1", "conversation_context_v1",
             "conversation_transfer_v1", "provider_controls_v1", "conversation_sources_v1",
             "memory_management_metadata_v1", "memory_confidence_v1", "workspace_context_v1",
-            "memory_typed_v1", "retained_plan_reports_v1", "plan_report_retention_v1",
+            "memory_typed_v1", "plan_repair_v1", "retained_plan_reports_v1", "plan_report_retention_v1",
             "plan_report_release_v1", "plan_recovery_v1", "plan_report_recovery_v1",
-            "transferred_dialogue_history_v1"]
+            "transferred_dialogue_history_v1", "plan_node_preparation_v1",
+            "plan_prepared_goal_evidence_v1", "plan_repair_evidence_v1"]
 
 
 class Workspace(Coordinator):

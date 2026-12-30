@@ -22,18 +22,23 @@ string value(JsonObject *obj, const char *key) {
     return json_object_get_string_member(obj, key);
 }
 string features(unsigned count) {
-    assert(count == 10 || count == 16 || count == 20);
+    assert(count == 10 || count == 16 || count == 20 || count == 24);
     string list =
         R"(["withdrawal_resume_v1","dialogue_history_v1","voice_text_v1","cognition_notice_v1","cognition_proposal_v1","cognition_delegation_v1","conversation_context_v1","conversation_transfer_v1","provider_controls_v1","conversation_sources_v1")";
     if (count >= 16) {
         list +=
             R"(,"memory_management_metadata_v1","memory_confidence_v1","workspace_context_v1","memory_typed_v1")";
-        if (count == 20)
+        if (count == 24)
+            list += R"(,"plan_repair_v1")";
+        if (count >= 20)
             list +=
                 R"(,"retained_plan_reports_v1","plan_report_retention_v1","plan_report_release_v1","plan_recovery_v1","plan_report_recovery_v1")";
         else
             list += R"(,"plan_recovery_v1")";
         list += R"(,"transferred_dialogue_history_v1")";
+        if (count == 24)
+            list +=
+                R"(,"plan_node_preparation_v1","plan_prepared_goal_evidence_v1","plan_repair_evidence_v1")";
     }
     return list + "]";
 }
@@ -73,12 +78,12 @@ struct Mock {
         buffer.clear();
         seq = 0;
     }
-    void hello(EvaLink &link, bool modern = false, unsigned feature_count = 20) {
+    void hello(EvaLink &link, bool modern = false, unsigned feature_count = 24) {
         link.tick();
         peer = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
         assert(peer >= 0 && !link.ready());
         g_autoptr(JsonObject) msg = next(modern ? "hello_with_features" : "hello");
-        assert(!link.reports_supported());
+        assert(!link.reports_supported() && !link.plan_actions_supported());
         if (modern) {
             g_autoptr(JsonNode) expected = json_from_string(features(feature_count).c_str(), nullptr);
             assert(expected && json_node_equal(json_object_get_member(msg, "features"), expected));
@@ -158,11 +163,12 @@ string ack(const Mock &s, string nonce = "current") {
     return R"("host_id":")" + s.host +
            R"(","incarnation":1,"surface_id":"eva-overlay","connection_nonce":")" + nonce + "\"";
 }
-void admitted(Mock &s, EvaLink &link, bool activation = true, unsigned count = 20) {
+void admitted(Mock &s, EvaLink &link, bool activation = true, unsigned count = 24) {
     s.hello(link, true, count);
     s.boot = "boot";
     s.reply(link, host_accepted(features(count)));
-    assert(!link.ready() && !link.workspace_ready() && !link.reports_supported());
+    assert(!link.ready() && !link.workspace_ready() && !link.reports_supported() &&
+           !link.plan_actions_supported());
     if (!activation)
         return;
     g_autoptr(JsonObject) activate = s.next("activate_host");
@@ -170,7 +176,8 @@ void admitted(Mock &s, EvaLink &link, bool activation = true, unsigned count = 2
     s.quiet();
     s.reply(link, R"({"type":"host_activated","admission_epoch":3,)" + ack(s) + "}");
     assert(link.workspace_ready() && link.extended_workspace() == (count > 10) &&
-           link.reports_supported() == (count == 20) && link.ready() && !link.authorized());
+           link.reports_supported() == (count >= 20) && link.plan_actions_supported() == (count == 24) &&
+           link.ready() && !link.authorized());
 }
 void workspace() {
     Mock s;
@@ -343,7 +350,7 @@ void reject(Mock &s, EvaLink &link, unsigned count) {
     auto wire = frame(R"({"type":"rejected","reason":"invalid_schema"})");
     s.transmit(wire + wire);
     link.tick();
-    assert(!link.ready() && !link.reports_supported());
+    assert(!link.ready() && !link.reports_supported() && !link.plan_actions_supported());
     s.drop();
     g_usleep(1050000);
 }
@@ -352,6 +359,8 @@ void report_workspace(unsigned count) {
     EvaLink link(s.path, "test-sid");
     vector<string> received;
     link.enable_workspace([&](JsonObject *message) { received.push_back(value(message, "type")); });
+    if (count < 24)
+        reject(s, link, 24);
     if (count < 20)
         reject(s, link, 20);
     if (count < 16)
@@ -369,13 +378,45 @@ void report_workspace(unsigned count) {
     send("plan_report_catalog", false); // Missing required context.
     json_object_set_object_member(body, "context", json_object_new());
     send("plan_retire", true);
+    send("plan_proof_read", true);
+    send("plan_prepare_node", false); // An empty object is not a project context.
+    string context = R"({"host_id":")" + s.host +
+                     R"(","pane_id":"pane","project_id":"project","task_id":null,"revision":2})";
+    g_autoptr(JsonNode) scope = json_from_string(context.c_str(), nullptr);
+    json_object_set_object_member(body, "context", json_node_dup_object(scope));
+    for (auto kind : {"plan_prepare_node", "plan_approve_selected", "plan_repair_proof_read",
+                      "plan_repair_propose_reviewed"})
+        send(kind, count == 24);
+    for (auto kind : {"plan_repair_propose", "plan_select", "plan_select_reviewed", "plan_approval_result",
+                      "plan_node_preparation_result", "plan_repair_proof_page", "plan_other"})
+        send(kind, false);
+    for (auto kind : {"plan_node_preparation_result", "plan_approval_result", "plan_repair_proof_page"}) {
+        s.reply(link, R"({"type":")" + string(kind) + R"(","context":)" + context + "}");
+        if (count == 24) {
+            assert(received == vector<string>{kind});
+            received.clear();
+        } else
+            assert(received.empty());
+    }
+    s.reply(link, R"({"type":"plan_prepare_node","context":)" + context + "}");
+    s.reply(link, R"({"type":"plan_selection_result","context":)" + context + "}");
+    s.reply(link, R"({"type":"plan_approval_result"})");
+    auto foreign = context;
+    foreign.replace(foreign.find(s.host), s.host.size(), "another-host");
+    s.reply(link, R"({"type":"plan_approval_result","context":)" + foreign + "}");
+    s.reply(link, R"({"type":"plan_proof_page","prepared_goal_checks":[]})");
+    s.reply(link, R"({"type":"plan_proof_page","context":)" + foreign + R"(,"prepared_goal_checks":[]})");
+    assert(received.empty());
+    s.reply(link, R"({"type":"plan_proof_page","context":)" + context + R"(,"prepared_goal_checks":[]})");
+    assert(received.size() == size_t(count == 24));
+    received.clear();
     for (auto kind : {"workspace_context_begin", "dialogue_start_workspace", "plan_recovery_export"})
         send(kind, count >= 16);
     for (auto kind :
          {"plan_report_catalog", "plan_report_read", "plan_report_seal", "plan_report_retention_preview",
           "plan_retire_retaining_report", "plan_report_release_preview", "plan_report_release",
           "plan_report_recovery_export", "plan_report_recovery_cancel", "plan_report_recovery_claim"})
-        send(kind, count == 20);
+        send(kind, count >= 20);
     send("plan_report_procedure_review", false);
     send("plan_report_page", false);
     send("dialogue_start", true);
@@ -387,7 +428,7 @@ void report_workspace(unsigned count) {
           "plan_report_retention_review", "plan_report_release_review", "plan_report_release_result",
           "retained_plan_report_released", "plan_report_recovery_offer", "plan_report_recovery_result"}) {
         s.reply(link, R"({"type":")" + string(kind) + R"(","context":{}})");
-        if (count == 20) {
+        if (count >= 20) {
             assert(received == vector<string>{kind});
             received.clear();
         } else
@@ -396,38 +437,39 @@ void report_workspace(unsigned count) {
     s.reply(link, R"({"type":"plan_result","status":"plan_retired"})");
     assert(received == vector<string>{"plan_result"});
     link.withdraw();
-    assert(!link.reports_supported());
+    assert(!link.reports_supported() && !link.plan_actions_supported());
 }
 void fallback() {
     Mock s;
     EvaLink link(s.path, "test-sid");
     link.enable_workspace([](JsonObject *) { assert(false); });
-    for (auto count : {20, 16, 10})
+    for (auto count : {24, 20, 16, 10})
         reject(s, link, count);
     s.accept_host(link);
     assert(link.ready() && !link.workspace_ready() && !link.extended_workspace() &&
-           !link.reports_supported());
+           !link.reports_supported() && !link.plan_actions_supported());
 }
 
 void strict_handshake() {
     Mock s;
     EvaLink link(s.path, "test-sid");
     link.enable_workspace([](JsonObject *) { assert(false); });
-    auto wrong = features(20);
-    string pair = R"("plan_report_release_v1","plan_recovery_v1")";
-    wrong.replace(wrong.find(pair), pair.size(), R"("plan_recovery_v1","plan_report_release_v1")");
-    for (auto &bad : {host_accepted(wrong), host_accepted(features(16)),
+    auto wrong = features(24);
+    string pair = R"("plan_prepared_goal_evidence_v1","plan_repair_evidence_v1")";
+    wrong.replace(wrong.find(pair), pair.size(),
+                  R"("plan_repair_evidence_v1","plan_prepared_goal_evidence_v1")");
+    for (auto &bad : {host_accepted(wrong), host_accepted(features(20)),
                       string(R"({"type":"rejected","reason":"invalid_schema","unexpected":true})")}) {
         s.hello(link, true);
         s.reply(link, bad);
-        assert(!link.workspace_ready() && !link.reports_supported());
+        assert(!link.workspace_ready() && !link.reports_supported() && !link.plan_actions_supported());
         s.drop();
         g_usleep(1050000);
     }
     admitted(s, link);
     // A rejection after identity acceptance is never a downgrade signal.
     s.reply(link, R"({"type":"rejected","reason":"invalid_schema"})");
-    assert(!link.reports_supported());
+    assert(!link.reports_supported() && !link.plan_actions_supported());
     s.drop();
     g_usleep(1050000);
     admitted(s, link);
@@ -602,7 +644,7 @@ int main() {
     clearance();
     queued_grant();
     stalled_retirement();
-    for (auto count : {20, 16, 10})
+    for (auto count : {24, 20, 16, 10})
         report_workspace(count);
     strict_handshake();
     fallback();

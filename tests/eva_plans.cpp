@@ -296,6 +296,156 @@ JsonObject *result(const char *action, const char *status) {
     return o;
 }
 
+JsonObject *modern(bool proof, bool failed = false, bool dependent = false) {
+    auto *o = view();
+    if (proof) {
+        json_object_set_string_member(o, "type", "plan_repair_proof_page");
+        json_object_set_int_member(o, "offset", 0);
+        json_object_set_null_member(o, "next_offset");
+        json_object_set_string_member(o, "digest", digest.c_str());
+        json_object_set_string_member(o, "repair_snapshot", report.c_str());
+        json_object_set_array_member(o, "prepared_goal_checks", json_array_new());
+        json_object_set_array_member(o, "repair_failures", json_array_new());
+    }
+    if (failed || dependent) {
+        auto *nodes = json_object_get_array_member(o, "nodes");
+        auto *n = json_array_get_object_element(nodes, 0);
+        json_object_set_string_member(n, "state", failed ? "failed" : "completed");
+        json_object_set_string_member(n, "operation_id", "op");
+        if (dependent)
+            json_object_set_string_member(json_array_get_object_element(nodes, 1), "state", "ready");
+        if (proof) {
+            auto *p = json_object_new();
+            json_object_set_object_member(n, "proof", p);
+            json_object_set_object_member(p, "origin", source.encode());
+            json_object_set_string_member(p, "owner_state", failed ? "failed" : "succeeded");
+            json_object_set_string_member(p, "task_id", "one");
+            json_object_set_int_member(p, "report_revision", 5);
+            auto *r = json_object_new();
+            json_object_set_object_member(p, "receipt", r);
+            json_object_set_string_member(r, "executor", "desktop");
+            json_object_set_string_member(r, "reference", "one");
+            json_object_set_boolean_member(r, "verified", !failed);
+            auto *check = json_object_new();
+            json_object_set_string_member(check, "operation_id", "op");
+            json_object_set_string_member(check, "node_id", "inspect");
+            json_object_set_string_member(check, "verdict", "matched");
+            json_array_add_object_element(json_object_get_array_member(o, "prepared_goal_checks"), check);
+            if (failed) {
+                auto *f = json_object_new();
+                json_object_set_string_member(f, "operation_id", "op");
+                json_object_set_string_member(f, "node_id", "inspect");
+                json_object_set_string_member(f, "repair_digest", retention.c_str());
+                json_object_set_int_member(f, "validation_attempt", 2);
+                json_object_set_int_member(f, "exit_code", 17);
+                json_array_add_object_element(json_object_get_array_member(o, "repair_failures"), f);
+            }
+        }
+    }
+    return o;
+}
+JsonObject *draft_reply(const string &request, bool dependent = false) {
+    auto *reply = packet(
+        "plan_node_preparation_result",
+        R"({"plan_id":"p","node_id":"inspect","status":"plan_node_prepared","prepared":{"selection_id":"selection","proposal_id":"proposal","title":"Inspect a local file","goal":"Plan role: research\nPlan task: Inspect a local file"}})");
+    json_object_set_string_member(reply, "request_id", request.c_str());
+    json_object_set_string_member(reply, "evidence_digest", digest.c_str());
+    if (dependent) {
+        auto *p = json_object_get_object_member(reply, "prepared");
+        json_object_set_string_member(reply, "node_id", "verify");
+        json_object_set_string_member(p, "title", "Verify the result");
+        json_object_set_string_member(
+            p, "goal",
+            "Verified plan prerequisites\n"
+            R"([{"node_id":"inspect","operation_id":"op","task_id":"one","executor":"desktop","report_revision":5}])"
+            "\n\nPlan role: testing\nPlan task: Verify the result");
+    }
+    return reply;
+}
+void actions_protocol() {
+    vector<shared_ptr<JsonObject>> sent;
+    Session s(
+        source,
+        [&](JsonObject *o) {
+            sent.emplace_back(o, json_object_unref);
+            assert(source.matches(o));
+            return true;
+        },
+        true, true, true);
+    auto receive = [&](JsonObject *m) {
+        g_autoptr(JsonObject) owned = m;
+        return s.observe(m);
+    };
+    auto last = [&] { return sent.back().get(); };
+    auto load = [&](bool failure = false, bool dependent = false) {
+        s.refresh();
+        assert(receive(catalog()));
+        s.review("p");
+        assert(receive(modern(false, failure, dependent)) && s.ready_nodes().empty());
+        assert(text(last(), "type") == "plan_repair_proof_read" &&
+               !json_object_has_member(last(), "repair_snapshot"));
+        assert(!receive(page(0)) && s.busy());
+        assert(receive(modern(true, failure, dependent)) && !s.busy() && s.reviewed() == "p");
+    };
+    load();
+    assert(s.ready_nodes() == vector<string>{"inspect"});
+    rejects([&] { s.prepare("verify"); });
+    rejects([&] { s.propose_repair("inspect", retention); });
+    s.prepare("inspect");
+    auto first = text(last(), "request_id");
+    assert(!first.empty() && text(last(), "type") == "plan_prepare_node" &&
+           text(last(), "evidence_digest") == digest);
+    assert(!receive(draft_reply("stale")) && s.busy());
+    assert(receive(draft_reply(first)) && s.draft().selection == "selection" && !s.busy());
+    rejects([&] { s.approve("different"); });
+    s.forget_draft();
+    rejects([&] { s.approve("selection"); });
+    s.prepare("inspect");
+    assert(first != text(last(), "request_id"));
+    assert(!receive(draft_reply(first)) && s.draft().selection.empty());
+    auto *bad = draft_reply(text(last(), "request_id"));
+    json_object_set_string_member(json_object_get_object_member(bad, "prepared"), "goal", "Another goal");
+    assert(receive(bad) && !s.loaded() && s.draft().selection.empty());
+    load();
+    s.prepare("inspect");
+    bad = draft_reply(text(last(), "request_id"));
+    json_object_set_string_member(json_object_get_object_member(bad, "prepared"), "title", "Another title");
+    assert(receive(bad) && !s.loaded());
+    load();
+    s.prepare("inspect");
+    bad = draft_reply(text(last(), "request_id"));
+    json_object_set_string_member(bad, "evidence_digest", retirement.c_str());
+    assert(receive(bad) && !s.loaded());
+    load(false, true);
+    assert(s.ready_nodes() == vector<string>{"verify"} &&
+           s.detail().find("saved goal matched") != string::npos);
+    s.prepare("verify");
+    assert(receive(draft_reply(text(last(), "request_id"), true)) && s.draft().node == "verify");
+    s.approve(s.draft().selection);
+    assert(s.draft().selection.empty() && text(last(), "type") == "plan_approve_selected" &&
+           text(last(), "selection_id") == "selection" && json_object_get_size(last()) == 3);
+    rejects([&] { s.approve("selection"); });
+    assert(
+        !receive(packet("plan_approval_result", R"({"selection_id":"different","status":"handoff_sent"})")) &&
+        s.busy());
+    assert(receive(packet("plan_approval_result",
+                          R"({"selection_id":"selection","proposal_id":"other","status":"handoff_sent"})")));
+    assert(!s.loaded() && s.status().find("Handoff sent") == string::npos);
+    load(true);
+    assert(s.ready_nodes().empty() && s.repairs().at(0).exit_code == 17);
+    rejects([&] { s.propose_repair("inspect", report); });
+    s.propose_repair("inspect", retention);
+    assert(text(last(), "type") == "plan_repair_propose_reviewed" &&
+           text(last(), "repair_digest") == retention && text(last(), "node_id") == "inspect" &&
+           text(last(), "evidence_digest") == digest);
+    auto count = sent.size();
+    assert(!receive(packet("cognition_proposal")) && s.busy());
+    assert(!receive(packet("plan_result", R"({"plan_id":"other","status":"plan_repair_proposed"})")));
+    assert(receive(packet("plan_result", R"({"plan_id":"p","status":"plan_repair_proposed"})")) &&
+           !s.loaded());
+    assert(s.status().find("Needs you") != string::npos && sent.size() == count && s.repairs().empty());
+}
+
 void retirement_protocol() {
     vector<shared_ptr<JsonObject>> sent;
     auto send = [&](JsonObject *o) {
@@ -423,6 +573,80 @@ GtkWindow *child(GtkWindow *parent) {
     }
     return result;
 }
+void node_gui() {
+    if (!gtk_init_check())
+        return;
+    auto *parent = GTK_WINDOW(gtk_window_new());
+    vector<string> sent;
+    string request;
+    auto link = make_shared<EvaChannel>(
+        source,
+        [&](JsonObject *o) {
+            sent.push_back(text(o, "type"));
+            if (sent.back() == "plan_prepare_node")
+                request = text(o, "request_id");
+            return true;
+        },
+        true, true, true);
+    eva_plans(parent, link);
+    auto *panel = child(parent);
+    auto *w = GTK_WIDGET(panel);
+    auto accept = [&](JsonObject *msg) {
+        g_autoptr(JsonObject) owned = msg;
+        link->receive(msg);
+    };
+    auto click = [](GtkWidget *w, const char *name) {
+        auto *button = find(w, name);
+        assert(button && gtk_widget_is_sensitive(button) && gtk_widget_get_visible(button));
+        g_signal_emit_by_name(button, "clicked");
+    };
+    auto prepare = [&] {
+        accept(catalog());
+        click(w, "Review");
+        accept(modern(false));
+        accept(modern(true));
+        click(w, "Prepare task draft");
+        assert(sent.back() == "plan_prepare_node");
+        accept(draft_reply(request));
+        click(w, "Review draft…");
+    };
+    prepare();
+    auto count = sent.size();
+    click(GTK_WIDGET(child(panel)), "Cancel");
+    assert(sent.size() == count);
+    click(w, "Review draft…");
+    auto *moved = packet("plan_control_transferred", R"({"plan_id":"p"})");
+    json_object_set_object_member(moved, "receiver", receiver.encode());
+    accept(moved);
+    click(GTK_WIDGET(child(panel)), "Approve handoff");
+    assert(sent.size() == count && !find(w, "Review draft…"));
+    click(w, "Refresh");
+    prepare();
+    count = sent.size();
+    click(GTK_WIDGET(child(panel)), "Approve handoff");
+    assert(sent.size() == count + 1 && sent.back() == "plan_approve_selected");
+    accept(packet("plan_approval_result",
+                  R"({"selection_id":"selection","proposal_id":"proposal","status":"handoff_sent"})"));
+    assert(!find(w, "Review draft…") && sent.size() == count + 1);
+    click(w, "Refresh");
+    accept(catalog());
+    click(w, "Review");
+    accept(modern(false, true));
+    accept(modern(true, true));
+    count = sent.size();
+    click(w, "Prepare repair proposal…");
+    click(GTK_WIDGET(child(panel)), "Cancel");
+    assert(sent.size() == count);
+    click(w, "Prepare repair proposal…");
+    click(GTK_WIDGET(child(panel)), "Request proposal");
+    assert(sent.size() == count + 1 && sent.back() == "plan_repair_propose_reviewed");
+    accept(packet("plan_result", R"({"plan_id":"p","status":"plan_repair_proposed"})"));
+    assert(sent.size() == count + 1);
+    link->invalidate();
+    assert(!child(parent));
+    gtk_window_destroy(parent);
+}
+
 void gui() {
     if (!gtk_init_check())
         return;
@@ -629,6 +853,8 @@ int main() {
     });
     protocol();
     recovery();
+    actions_protocol();
     retirement_protocol();
     gui();
+    node_gui();
 }

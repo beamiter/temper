@@ -10,17 +10,63 @@
 
 namespace temper {
 namespace eva_protocol {
+inline bool identifier(std::string_view name) {
+    return !name.empty() && name.size() <= 128 && std::ranges::all_of(name, [](unsigned char c) {
+        return g_ascii_isalnum(c) || c == '-' || c == '_' || c == '.' || c == ':';
+    });
+}
+
+// Only the pane knows its active revision. The transport can independently
+// reject malformed contexts, foreign hosts and actions outside a project.
+inline bool project_context(JsonNode *node, std::string_view host) {
+    if (!node || !JSON_NODE_HOLDS_OBJECT(node))
+        return false;
+    auto *context = json_node_get_object(node);
+    auto field = [context](const char *key) -> std::string_view {
+        auto *v = json_object_get_member(context, key);
+        return v && json_node_get_value_type(v) == G_TYPE_STRING ? json_node_get_string(v) : "";
+    };
+    auto *revision = json_object_get_member(context, "revision");
+    auto *task = json_object_get_member(context, "task_id");
+    return json_object_get_size(context) == 5 && identifier(host) && field("host_id") == host &&
+           identifier(field("pane_id")) && identifier(field("project_id")) && task &&
+           (JSON_NODE_HOLDS_NULL(task) || identifier(field("task_id"))) && revision &&
+           json_node_get_value_type(revision) == G_TYPE_INT64 && json_node_get_int(revision) > 0;
+}
+
 // Both transport and pane channels enforce the negotiated request/reply boundary.
-inline bool allowed(JsonObject *message, bool reports, bool outgoing) {
+inline bool allowed(JsonObject *message, std::string_view host, bool reports, bool actions, bool outgoing) {
     auto *v = json_object_get_member(message, "type");
     if (!v || json_node_get_value_type(v) != G_TYPE_STRING)
         return true;
     std::string_view type = json_node_get_string(v);
-    // Ordinary plan_retire is part of the existing delegation protocol.
-    if (!type.starts_with("plan_report_") && !type.starts_with("retained_plan_report_") &&
-        type != "plan_retire_retaining_report")
+    if (!type.starts_with("plan_") && !type.starts_with("retained_plan_report_"))
         return true;
+
+    // The v1 plan_result is unscoped. Only a pending session may interpret it.
+    if (type == "plan_catalog")
+        return true;
+    if (type == "plan_create" || type == "plan_review" || type == "plan_proof_read" ||
+        type == "plan_retire" || type == "plan_transfer_export" || type == "plan_transfer_claim" ||
+        type == "plan_recovery_export" || type == "plan_recovery_cancel" || type == "plan_recovery_claim")
+        return outgoing;
+    if (type == "plan_result" || type == "plan_view" || type == "plan_catalog_result" ||
+        type == "plan_transfer_offer" || type == "plan_transfer_result" ||
+        type == "plan_control_transferred" || type == "plan_recovery_offer" || type == "plan_recovery_result")
+        return !outgoing;
     auto *context = json_object_get_member(message, "context");
+    if (type == "plan_proof_page")
+        return !outgoing && (!json_object_has_member(message, "prepared_goal_checks") ||
+                             (actions && project_context(context, host)));
+
+    // Never substitute the unreviewed repair or generic selection routes.
+    if (type == "plan_prepare_node" || type == "plan_approve_selected" || type == "plan_repair_proof_read" ||
+        type == "plan_repair_propose_reviewed")
+        return outgoing && actions && project_context(context, host);
+    if (type == "plan_node_preparation_result" || type == "plan_approval_result" ||
+        type == "plan_repair_proof_page")
+        return !outgoing && actions && project_context(context, host);
+
     if (!reports || !context || !JSON_NODE_HOLDS_OBJECT(context))
         return false;
     // Procedure reviews require a different, unadvertised feature. Unknown
@@ -62,6 +108,7 @@ class EvaLink {
     bool workspace_ready() const;
     bool extended_workspace() const;
     bool reports_supported() const;
+    bool plan_actions_supported() const;
     uint64_t connection_serial() const;
     const std::string &host_id() const;
     bool send_workspace(JsonObject *body);

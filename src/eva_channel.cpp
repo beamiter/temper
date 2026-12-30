@@ -55,9 +55,9 @@ struct EvaChannel::Slot {
 };
 
 EvaChannel::EvaChannel(EvaContext context, std::function<bool(JsonObject *)> transmit, bool extended,
-                       bool reports)
+                       bool reports, bool plan_actions)
     : context_(std::move(context)), extended_(extended), reports_(extended && reports),
-      transmit_(std::move(transmit)) {
+      plan_actions_(reports_ && plan_actions), transmit_(std::move(transmit)) {
 }
 EvaChannel::~EvaChannel() {
     invalidate();
@@ -65,7 +65,8 @@ EvaChannel::~EvaChannel() {
 
 bool EvaChannel::send(JsonObject *body) {
     g_autoptr(JsonObject) owned = body;
-    if (!active() || !owned || !eva_protocol::allowed(body, reports(), true) ||
+    if (!active() || !owned ||
+        !eva_protocol::allowed(body, context_.host_id, reports(), plan_actions(), true) ||
         (json_object_has_member(body, "context") && !context_.matches(body)))
         return false;
     auto transmit = transmit_;
@@ -98,7 +99,8 @@ void EvaChannel::drain_report(std::function<bool(JsonObject *)> consume) {
 }
 
 void EvaChannel::receive(JsonObject *message) {
-    if (!message || !active() || !eva_protocol::allowed(message, reports(), false) ||
+    if (!message || !active() ||
+        !eva_protocol::allowed(message, context_.host_id, reports(), plan_actions(), false) ||
         (json_object_has_member(message, "context") && !context_.matches(message)))
         return;
     // A desktop withdrawal also revokes pending reviews and local snapshots.

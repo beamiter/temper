@@ -21,9 +21,9 @@ string field(JsonObject *o, const char *key) {
 struct Host {
     EvaLink link;
     EvaContext context{link.host_id(), "test-pane", "test-project", 1};
-    shared_ptr<EvaChannel> channel =
-        make_shared<EvaChannel>(context, [this](auto *o) { return link.send_workspace(o); }, true, true);
-    plans::Session plans{context, [this](auto *o) { return channel->send(o); }, true, true};
+    shared_ptr<EvaChannel> channel = make_shared<EvaChannel>(
+        context, [this](auto *o) { return link.send_workspace(o); }, true, true, true);
+    plans::Session plans{context, [this](auto *o) { return channel->send(o); }, true, true, true};
     eva_dialogue_detail::Dialogue dialogue{context, [this](auto *o) { return channel->send(o); }};
     eva_dialogue_detail::Conversation conversation{channel};
     materials::Upload upload{channel};
@@ -248,6 +248,14 @@ void exercise() {
     auto id = a.plans.catalog()[0].id;
     a.plans.review(id);
     wait("reviewed plan", [&] { return !a.plans.busy() && a.plans.reviewed() == id; });
+    assert(a.link.plan_actions_supported() && b.link.plan_actions_supported());
+    assert(a.plans.ready_nodes() == vector<string>{"read"});
+    a.plans.prepare("read");
+    wait("read-only plan draft", [&] { return !a.plans.busy(); });
+    assert(a.plans.draft().title == "Read sample" &&
+           a.plans.draft().goal == "Plan role: research\nPlan task: Read sample");
+    assert(!a.replies.contains("agent_handoff"));
+    a.plans.forget_draft();
     a.plans.offer(b.plans.address());
     wait("transfer offer", [&] { return !a.plans.busy() && !a.plans.code().empty(); });
     b.plans.claim(a.plans.code());
@@ -306,6 +314,29 @@ void exercise() {
         assert(json_array_get_length(json_object_get_array_member(page, "reports")) == 0);
         puts("Reviewed retirement and empty retained report catalog passed");
     }
+    // Explicitly approve one harmless test draft, then close its composer.
+    // No task, command, validation receipt or model call is created.
+    a.plans.create({{"review", "review", "Review an offline fixture", {}}});
+    wait("handoff test catalog", [&] { return !a.plans.busy() && a.plans.catalog().size() == 1; });
+    a.plans.review(a.plans.catalog()[0].id);
+    wait("handoff review", [&] { return !a.plans.busy(); });
+    a.plans.prepare("review");
+    wait("handoff draft", [&] { return !a.plans.busy(); });
+    auto draft = a.plans.draft();
+    assert(draft.node == "review" && !draft.selection.empty());
+    a.plans.approve(draft.selection);
+    wait("handoff sent", [&] { return !a.plans.busy() && a.replies.contains("agent_handoff"); });
+    assert(field(a.replies.at("plan_approval_result").get(), "status") == "handoff_sent");
+    auto *handoff = json_object_get_object_member(a.replies.at("agent_handoff").get(), "handoff");
+    assert(a.context.matches(handoff) && field(handoff, "title") == draft.title &&
+           field(handoff, "goal") == draft.goal);
+    auto *receipt = json_object_new(), *outcome = json_object_new();
+    json_object_set_string_member(receipt, "type", "agent_handoff_receipt");
+    json_object_set_string_member(receipt, "operation_id", field(handoff, "operation_id").c_str());
+    json_object_set_object_member(receipt, "outcome", outcome);
+    json_object_set_string_member(outcome, "outcome", "composer_closed");
+    assert(a.channel->send(receipt));
+    puts("Scoped node preparation, dismissal and explicitly approved handoff passed");
     // A watch binds only an opaque ID and two explicit status observations.
     // Neither a command string nor any output appears on this path.
     a.context.task_id = "shell-test";
