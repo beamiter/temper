@@ -125,7 +125,7 @@ void Window::ssh(unsigned profile) {
     auto *actions = add(body, row());
     add(actions, expand(button(
                      "Browse files via SFTP", [open] { open(true); },
-                     "Read-only access via the system file manager")));
+                     "Browse, preview and transfer single files via the system SFTP backend")));
     add(actions, expand(styled(button("Connect in new tab", accept), "suggested-action")));
     gtk_window_present(d);
     gtk_widget_grab_focus(target);

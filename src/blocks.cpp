@@ -1,6 +1,7 @@
 #include "block_filter.hpp"
 #include "block_menu.hpp"
 #include "eva_ui.hpp"
+#include "gitbar.hpp"
 #include "phone.hpp"
 #include "review.hpp"
 #include "window.hpp"
@@ -80,7 +81,31 @@ void show_pin(GtkWidget *button, bool pinned) {
     gtk_widget_set_tooltip_text(button, pinned ? "Unpin command" : "Pin command");
 }
 
+constexpr auto branch_key = "temper-card-branch";
+void show_branch(GtkWidget *card, const Block &record, bool hidden) {
+    auto *chip = GTK_WIDGET(g_object_get_data(G_OBJECT(card), branch_key));
+    const bool show = !hidden && !record.private_record && !record.branch.empty();
+    gtk_label_set_text(GTK_LABEL(chip), show ? ("Git  " + record.branch).c_str() : "");
+    gtk_widget_set_tooltip_text(
+        chip, show ? ("Git HEAD observed after completion in the command directory\n" + record.branch).c_str()
+                   : nullptr);
+    visible(chip, show);
+}
+
 } // namespace
+
+void set_card_branch_privacy(Pane *p, bool hidden) {
+    if (!cards(p))
+        return;
+    cancel_card_branches(G_OBJECT(p->root));
+    auto *card = gtk_widget_get_first_child(p->list);
+    for (const auto &record : p->blocks) {
+        if (!card)
+            break;
+        show_branch(card, record, hidden);
+        card = gtk_widget_get_next_sibling(card);
+    }
+}
 
 bool Window::toggle_pin(Pane *p, int index) {
     auto &block = p->blocks[index];
@@ -101,7 +126,9 @@ namespace {
 // Compact in chronological order so retained cards keep their existing widgets.
 bool trim(Pane *p, size_t limit) {
     constexpr size_t max_bytes = 16 * 1024 * 1024;
-    auto size = [](const Block &b) { return b.command.size() + b.cwd.size() + b.output.size(); };
+    auto size = [](const Block &b) {
+        return b.command.size() + b.cwd.size() + b.output.size() + b.branch.size();
+    };
     size_t count = p->blocks.size(), bytes = 0;
     for (const auto &b : p->blocks)
         bytes += size(b);
@@ -425,8 +452,34 @@ void Window::complete(Pane *p, Block b, long first) {
     p->blocks.push_back(std::move(b));
     p->rows.push_back(first);
     bool remove = trim(p, std::clamp(cfg.max_visible_blocks, 1, 1024));
-    if (cards(p))
+    if (cards(p)) {
         place_card(p);
+        // A cd may already have changed the live CWD. Resolve the recorded
+        // starting directory once, never the footer or a later prompt.
+        const auto &record = p->blocks.back();
+        if (!launch.safe && !p->external && !record.private_record && record.id)
+            request_card_branch(
+                G_OBJECT(p->root), record.cwd,
+                [this, p, weak = std::weak_ptr(p->term), id = record.id, cwd = record.cwd](string name) {
+                    auto owner = weak.lock();
+                    if (!owner || !has(p) || p->term != owner || p->tab->privacy || p->external ||
+                        !cards(p) || !gtk_widget_get_root(p->root))
+                        return;
+                    int index = block_menu::retained(p->blocks, id);
+                    if (index < 0)
+                        return;
+                    auto &target = p->blocks[index];
+                    if (target.private_record || !target.branch.empty() || target.cwd != cwd)
+                        return;
+                    auto *card = gtk_widget_get_first_child(p->list);
+                    for (int i = 0; card && i < index; ++i)
+                        card = gtk_widget_get_next_sibling(card);
+                    if (card) {
+                        target.branch = std::move(name);
+                        show_branch(card, target, false);
+                    }
+                });
+    }
     layout(p);
     if (cards(p) && (follow || (remove && p->index >= 0))) {
         // GTK must allocate the new card before the upper scroll bound changes.
@@ -650,6 +703,11 @@ void Window::place_card(Pane *p) {
     gtk_label_set_single_line_mode(GTK_LABEL(text), true);
     gtk_label_set_xalign(GTK_LABEL(text), chat ? 1.f : 0.f);
     gtk_button_set_child(GTK_BUTTON(title), text);
+    auto *branch = add(head, label("", "caption"));
+    gtk_label_set_single_line_mode(GTK_LABEL(branch), true);
+    gtk_label_set_max_width_chars(GTK_LABEL(branch), 14);
+    g_object_set_data(G_OBJECT(card), branch_key, branch);
+    show_branch(card, b, p->tab->privacy);
     add(head, styled(label(outcome(b), b.status == 0          ? "good"
                                        : is_failure(b.status) ? "bad"
                                                               : "muted"),

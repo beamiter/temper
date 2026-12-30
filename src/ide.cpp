@@ -286,7 +286,7 @@ void project(shared_ptr<Terminal> term, GtkWindow *parent, bool text) {
 }
 } // namespace
 
-GtkWidget *ide_toolbar(shared_ptr<Terminal> term, GtkWindow *parent) {
+GtkWidget *ide_toolbar(shared_ptr<Terminal> term, GtkWindow *parent, function<void()> changes) {
     auto *bar = row(2);
     auto *status = add(bar, expand(label("Vim 9", "dim-label")));
     auto *scroller = add(bar, expand(gtk_scrolled_window_new()));
@@ -295,6 +295,8 @@ GtkWidget *ide_toolbar(shared_ptr<Terminal> term, GtkWindow *parent) {
     auto *controls = row(1);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), controls);
     add(controls, vim_render_switch(term->vte));
+    add(controls, vim_language_menu(term, parent, status));
+    add(controls, button("Git", std::move(changes), "Review working tree and staged changes"));
     add(controls,
         icon("folder-open-symbolic", "Quick open in Vim", [term, parent] { project(term, parent, false); }));
     add(controls,

@@ -17,7 +17,7 @@ struct Pane {
     std::vector<long> rows;
     std::string mode;
     int index = -1, unread = 0;
-    bool running = false, external = false;
+    bool running = false, external = false, vim_ide = false;
 };
 struct Tab {
     std::string custom;
@@ -86,7 +86,7 @@ class Window {
     bool matches(Tab *, bool cycling = false) const;
     void refresh_tabs();
     void status_line();
-    void sidebar_files(bool show);
+    void sidebar_files(bool show, bool focus_path = false);
     void rename();
     void notify(std::string text);
     void confirm(std::string text, ui::Action callback);

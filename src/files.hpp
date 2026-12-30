@@ -6,7 +6,13 @@
 namespace temper {
 // If the current pane cannot open a notebook, fall back to a read-only preview.
 GtkWidget *files_panel(const std::string &root, std::function<void(std::string)> open_directory,
-                       std::function<bool(std::string)> open_notebook = {});
+                       std::function<bool(std::string)> open_notebook = {},
+                       std::function<std::string()> current_directory = {}, bool writable = true,
+                       std::function<void(std::string)> edit_file = {});
+// On focus, follow a change of shell directory without losing the local
+// navigation stack, file clipboard or a manually chosen browsing location.
+void focus_file_location(GtkWidget *panel);
+void follow_files(GtkWidget *panel, const std::string &cwd);
 // The first read of a terminal-reported path requires confirmation.
 void preview_file(GtkWindow *parent, const std::string &absolute_path, int line = 1, int column = 0);
 } // namespace temper

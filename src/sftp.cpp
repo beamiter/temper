@@ -163,23 +163,42 @@ namespace {
 struct Browser : std::enable_shared_from_this<Browser> {
     GtkWindow *window{};
     GtkWidget *controls{}, *path{}, *filter{}, *hidden{}, *list{}, *status{}, *retry{}, *previous{}, *next{};
+    GtkWidget *upload{}, *cancel{}, *notice{};
     Ref<GFile> root{nullptr, g_object_unref};
     Ref<GCancellable> stop = own(g_cancellable_new());
-    bool mounted = false, busy = false;
-    string current = "/", home = "/", pending = "/";
+    Ref<GCancellable> copying{nullptr, g_object_unref};
+    bool mounted = false, busy = false, closed = false, restore_path = false;
+    string server, current = "/", home = "/", pending = "/";
     std::vector<string> history;
     int index = -1;
     Result listing;
     bool retry_file = false;
     int retry_index = -1;
 
-    ~Browser() { g_cancellable_cancel(stop.get()); }
+    ~Browser() { close(); }
+    void close() {
+        closed = true;
+        g_cancellable_cancel(stop.get());
+        if (copying)
+            g_cancellable_cancel(copying.get());
+    }
 
     void message(const string &msg) { gtk_label_set_text(GTK_LABEL(status), msg.c_str()); }
     void set_busy(bool loading) {
         busy = loading;
+        // A path submitted with Return still owns the editable's input method.
+        // Let it receive focus-out before disabling the whole toolbar.
+        if (busy) {
+            auto *focus = gtk_window_get_focus(window);
+            restore_path = focus && (focus == path || gtk_widget_is_ancestor(focus, path));
+            if (focus && gtk_widget_is_ancestor(focus, controls))
+                gtk_window_set_focus(window, nullptr);
+        }
         gtk_widget_set_sensitive(controls, !busy && mounted);
+        gtk_widget_set_sensitive(upload, index >= 0);
         visible(retry, false);
+        if (!busy && mounted && std::exchange(restore_path, false))
+            gtk_widget_grab_focus(path);
     }
     void fail(const string &msg) {
         set_busy(false);
@@ -201,7 +220,7 @@ struct Browser : std::enable_shared_from_this<Browser> {
                 ok = ok || g_error_matches(error, G_IO_ERROR, G_IO_ERROR_ALREADY_MOUNTED);
                 g_clear_error(&error);
                 auto view = weak->lock();
-                if (!view)
+                if (!view || view->closed)
                     return;
                 if (!ok)
                     return view->fail(
@@ -222,8 +241,9 @@ struct Browser : std::enable_shared_from_this<Browser> {
         Result result;
     };
     void request(string target, bool preview = false, int history_index = -1, bool initial = false) {
-        if (busy || !mounted)
+        if (closed || busy || !mounted)
             return;
+        visible(notice, false);
         if (!valid_path(target))
             return message("Enter an absolute path with no dot segments or control characters.");
         pending = target;
@@ -237,7 +257,7 @@ struct Browser : std::enable_shared_from_this<Browser> {
                 auto *t = G_TASK(result);
                 auto *j = static_cast<Job *>(g_task_get_task_data(t));
                 auto view = j->view.lock();
-                if (!view || !g_task_propagate_boolean(t, nullptr))
+                if (!view || view->closed || !g_task_propagate_boolean(t, nullptr))
                     return;
                 if (j->initial)
                     view->home = j->target;
@@ -263,6 +283,7 @@ struct Browser : std::enable_shared_from_this<Browser> {
                 }
                 gtk_widget_set_sensitive(view->previous, view->index > 0);
                 gtk_widget_set_sensitive(view->next, view->index + 1 < int(view->history.size()));
+                gtk_widget_set_sensitive(view->upload, true);
                 gtk_editable_set_text(GTK_EDITABLE(view->path), j->target.c_str());
                 view->listing = std::move(j->result);
                 view->render();
@@ -309,6 +330,154 @@ struct Browser : std::enable_shared_from_this<Browser> {
         add(body, scroll(area));
         gtk_window_present(d);
     }
+
+    struct CopyJob {
+        std::weak_ptr<Browser> view;
+        Ref<GFile> local, remote;
+        bool uploading;
+        Transfer result;
+    };
+    void start_copy(bool uploading, const string &local, const string &remote) {
+        if (closed || busy || !mounted || index < 0)
+            return;
+        auto file = own(g_file_resolve_relative_path(root.get(), remote.c_str() + 1));
+        if (!g_file_has_prefix(file.get(), root.get()) ||
+            take(g_file_get_relative_path(root.get(), file.get())) != remote.substr(1))
+            return message("Cannot verify this path on the selected SFTP server.");
+        set_busy(true);
+        visible(cancel, true);
+        gtk_widget_set_sensitive(cancel, true);
+        message(uploading ? "Uploading one file…" : "Downloading one file…");
+        copying = own(g_cancellable_new());
+        auto *task = g_task_new(
+            root.get(), copying.get(),
+            [](GObject *, GAsyncResult *result, gpointer) {
+                auto *t = G_TASK(result);
+                auto *job = static_cast<CopyJob *>(g_task_get_task_data(t));
+                auto b = job->view.lock();
+                if (!b || b->closed || b->copying.get() != g_task_get_cancellable(t))
+                    return;
+                b->copying.reset();
+                visible(b->cancel, false);
+                b->set_busy(false);
+                b->message("");
+                auto text = job->result.error;
+                if (text.empty()) {
+                    text = (job->uploading ? "Uploaded " : "Downloaded ") +
+                           std::to_string(job->result.bytes) + " bytes.";
+                    if (job->uploading)
+                        b->request(b->current);
+                }
+                gtk_label_set_text(GTK_LABEL(b->notice), text.c_str());
+                visible(b->notice, true);
+            },
+            nullptr);
+        // Report the actual close result even when a late cancel races success.
+        g_task_set_check_cancellable(task, false);
+        g_task_set_task_data(
+            task,
+            new CopyJob{
+                weak_from_this(), own(g_file_new_for_path(local.c_str())), std::move(file), uploading, {}},
+            [](gpointer data) { delete static_cast<CopyJob *>(data); });
+        g_task_run_in_thread(task, [](GTask *t, gpointer, gpointer data, GCancellable *stop) {
+            auto *job = static_cast<CopyJob *>(data);
+            auto *from = job->local.get(), *to = job->remote.get();
+            if (!job->uploading)
+                std::swap(from, to);
+            job->result = transfer(from, to, stop);
+            g_task_return_boolean(t, true);
+        });
+        g_object_unref(task);
+    }
+
+    void confirm_copy(bool uploading, const string &local, const string &remote) {
+        auto *box = pad(column(10), 16);
+        auto *d = dialog(window, uploading ? "Upload one file?" : "Download one file?", 560, 370, box);
+        auto *details = column(6);
+        add(box, scroll(details));
+        auto show = [details](const char *title, const string &value) {
+            add(details, label(title, "dim-label"));
+            auto *text = GTK_LABEL(add(details, label(value, "monospace")));
+            gtk_label_set_ellipsize(text, PANGO_ELLIPSIZE_NONE);
+            gtk_label_set_wrap(text, true);
+            gtk_label_set_wrap_mode(text, PANGO_WRAP_CHAR);
+            gtk_label_set_selectable(text, true);
+        };
+        show("SFTP server", server);
+        show(uploading ? "Local source" : "Local destination", local);
+        show(uploading ? "Remote destination" : "Remote source", remote);
+        auto *warning =
+            GTK_LABEL(add(box, label("One regular file up to 16 MiB. Existing files are never overwritten. "
+                                     "Cancelling a write may leave an incomplete new file.")));
+        gtk_label_set_ellipsize(warning, PANGO_ELLIPSIZE_NONE);
+        gtk_label_set_wrap(warning, true);
+        auto *actions = add(box, row());
+        add(actions, expand(label("")));
+        auto *back = add(actions, button("Cancel", [d] { gtk_window_destroy(d); }));
+        auto open = std::make_shared<bool>(true);
+        connect(GTK_WIDGET(d), "unmap", [open] { *open = false; });
+        add(actions, button(uploading ? "Upload" : "Download",
+                            [weak = weak_from_this(), d, open, uploading, local, remote, folder = current] {
+                                if (!std::exchange(*open, false))
+                                    return;
+                                gtk_window_destroy(d);
+                                if (auto b = weak.lock(); b && b->current == folder)
+                                    b->start_copy(uploading, local, remote);
+                            }));
+        gtk_window_present(d);
+        gtk_widget_grab_focus(back);
+    }
+
+    void choose(bool uploading, const string &remote) {
+        if (closed || busy || !mounted || index < 0)
+            return;
+        if (current != gtk_editable_get_text(GTK_EDITABLE(path)))
+            return message("Open the folder in the path bar before transferring a file.");
+        visible(notice, false);
+        set_busy(true);
+        message(uploading ? "Choose one local file." : "Choose a local destination folder.");
+        struct Choice {
+            std::weak_ptr<Browser> view;
+            bool uploading;
+            string remote;
+        };
+        auto *choice = new Choice{weak_from_this(), uploading, remote};
+        auto done = +[](GObject *source, GAsyncResult *result, gpointer data) {
+            std::unique_ptr<Choice> c(static_cast<Choice *>(data));
+            auto *dialog = GTK_FILE_DIALOG(source);
+            g_autoptr(GError) error = nullptr;
+            auto file = own(c->uploading ? gtk_file_dialog_open_finish(dialog, result, &error)
+                                         : gtk_file_dialog_select_folder_finish(dialog, result, &error));
+            auto b = c->view.lock();
+            if (!b || b->closed)
+                return;
+            b->set_busy(false);
+            if (!file)
+                return b->message(g_error_matches(error, GTK_DIALOG_ERROR, GTK_DIALOG_ERROR_DISMISSED)
+                                      ? "Selection cancelled."
+                                      : "Could not select a local path.");
+            if (!g_file_is_native(file.get()) || !g_file_has_uri_scheme(file.get(), "file"))
+                return b->message("Choose a local filesystem path.");
+            auto local = take(g_file_get_path(file.get()));
+            auto remote = c->remote;
+            if (!valid_path(local) || !valid_path(remote))
+                return b->message("Unsupported path. Check names and length.");
+            if (c->uploading)
+                remote = join(remote, local.substr(local.rfind('/') + 1));
+            else
+                local = join(local, remote.substr(remote.rfind('/') + 1));
+            if (!valid_path(local) || !valid_path(remote) || local == "/" || remote == "/")
+                return b->message("Choose a valid file path up to 4,096 bytes.");
+            b->message("");
+            b->confirm_copy(c->uploading, local, remote);
+        };
+        g_autoptr(GtkFileDialog) dialog = gtk_file_dialog_new();
+        gtk_file_dialog_set_title(dialog, uploading ? "Choose file to upload" : "Choose download folder");
+        if (uploading)
+            gtk_file_dialog_open(dialog, window, stop.get(), done, choice);
+        else
+            gtk_file_dialog_select_folder(dialog, window, stop.get(), done, choice);
+    }
     void render() {
         clear(list);
         auto query = take(g_utf8_casefold(gtk_editable_get_text(GTK_EDITABLE(filter)), -1));
@@ -335,6 +504,9 @@ struct Browser : std::enable_shared_from_this<Browser> {
                                              : regular ? "Preview UTF-8 text"
                                                        : "Links and special files cannot be opened"));
             gtk_widget_set_sensitive(go, (regular || folder) && valid_path(full));
+            if (regular && valid_path(full))
+                add(line, icon("folder-download-symbolic", "Download to a local folder…",
+                               [this, full] { choose(false, full); }));
             add(line, icon("edit-copy-symbolic", "Copy remote path", [this, full] {
                     if (valid_path(full))
                         copy(list, full);
@@ -350,9 +522,11 @@ struct Browser : std::enable_shared_from_this<Browser> {
     }
 
     void build(GtkWindow *parent, const string &address) {
+        server = address;
         auto *body = pad(column(8), 12);
         window = dialog(parent, "SFTP · Browse remote files", 660, 520, body);
-        add(body, label(address + "   ·   Read only   ·   UTF-8 previews up to 256 KiB", "caption"));
+        add(body,
+            label(address + "   ·   UTF-8 preview up to 256 KiB   ·   Transfer up to 16 MiB", "caption"));
         controls = add(body, expand(column(8), true));
         auto *nav = add(controls, row(4));
         previous = add(nav, icon("go-previous-symbolic", "Back", [this] {
@@ -375,6 +549,9 @@ struct Browser : std::enable_shared_from_this<Browser> {
         filter = add(find, expand(gtk_search_entry_new()));
         gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(filter), "Filter this folder");
         hidden = add(find, gtk_check_button_new_with_label("Show hidden"));
+        upload =
+            add(find,
+                button("Upload…", [this] { choose(true, current); }, "Upload one local file to this folder"));
         list = column(2);
         add(controls, scroll(list));
         connect(filter, "search-changed", [this] {
@@ -382,8 +559,20 @@ struct Browser : std::enable_shared_from_this<Browser> {
                 render();
         });
         connect(hidden, "toggled", [this] { render(); });
+        notice = add(body, label(""));
+        gtk_label_set_ellipsize(GTK_LABEL(notice), PANGO_ELLIPSIZE_NONE);
+        gtk_label_set_wrap(GTK_LABEL(notice), true);
+        visible(notice, false);
         auto *foot = add(body, row(6));
         status = add(foot, expand(label("", "caption")));
+        cancel = add(foot, button("Cancel transfer", [this] {
+                         if (copying) {
+                             gtk_widget_set_sensitive(cancel, false);
+                             message("Cancelling transfer…");
+                             g_cancellable_cancel(copying.get());
+                         }
+                     }));
+        visible(cancel, false);
         retry = add(foot, button("Retry", [this] {
                         if (mounted)
                             request(pending, retry_file, retry_index);
@@ -405,6 +594,10 @@ struct Browser : std::enable_shared_from_this<Browser> {
                          }),
                          this);
         gtk_widget_add_controller(GTK_WIDGET(window), keys);
+        connect(GTK_WIDGET(window), "unrealize", [weak = weak_from_this()] {
+            if (auto b = weak.lock())
+                b->close();
+        });
         g_object_set_data_full(G_OBJECT(window), "temper-sftp",
                                new std::shared_ptr<Browser>(shared_from_this()),
                                [](gpointer data) { delete static_cast<std::shared_ptr<Browser> *>(data); });

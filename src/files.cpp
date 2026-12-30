@@ -1,13 +1,11 @@
 #include "files.hpp"
-#include "notebook.hpp"
+#include "file_access.hpp"
 #include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <fcntl.h>
 #include <filesystem>
-#include <map>
 #include <memory>
-#include <set>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
@@ -44,78 +42,7 @@ GtkWidget *entry(GtkWidget *row, const char *hint) {
     gtk_entry_set_placeholder_text(GTK_ENTRY(e), hint);
     return e;
 }
-string fold(const string &s) {
-    auto *data = g_utf8_casefold(s.c_str(), -1);
-    string result(data);
-    g_free(data);
-    return result;
-}
-bool unsafe(gunichar c) {
-    return g_unichar_iscntrl(c) || c == 0x2028 || c == 0x2029 || g_unichar_type(c) == G_UNICODE_FORMAT;
-}
-bool valid_path(const string &path) {
-    if (!path.starts_with('/') || !g_utf8_validate(path.data(), path.size(), nullptr))
-        return false;
-    for (auto p = path.c_str(); *p; p = g_utf8_next_char(p))
-        if (unsafe(g_utf8_get_char(p)))
-            return false;
-    for (const auto &part : fs::path(path))
-        if (part == "..")
-            return false;
-    return true;
-}
-
-// Work on immutable input off the GTK thread. Only deliver to a live view.
-template <class T>
-void background(GtkWidget *owner, std::function<T()> work, std::function<void(T)> deliver) {
-    struct Job {
-        GWeakRef owner;
-        std::function<T()> work;
-        std::function<void(T)> deliver;
-        ~Job() { g_weak_ref_clear(&owner); }
-    };
-    auto *job = new Job{{}, std::move(work), std::move(deliver)};
-    g_weak_ref_init(&job->owner, owner);
-    auto *task = g_task_new(
-        nullptr, nullptr,
-        [](GObject *, GAsyncResult *res, gpointer) {
-            auto *j = static_cast<Job *>(g_task_get_task_data(G_TASK(res)));
-            std::unique_ptr<T> value(static_cast<T *>(g_task_propagate_pointer(G_TASK(res), nullptr)));
-            if (auto *widget = g_weak_ref_get(&j->owner)) {
-                if (gtk_widget_get_first_child(GTK_WIDGET(widget)))
-                    j->deliver(std::move(*value));
-                g_object_unref(widget);
-            }
-        },
-        nullptr);
-    g_task_set_task_data(task, job, [](gpointer p) { delete static_cast<Job *>(p); });
-    g_task_run_in_thread(task, [](GTask *t, gpointer, gpointer p, GCancellable *) {
-        auto *j = static_cast<Job *>(p);
-        g_task_return_pointer(t, new T(j->work()), [](gpointer q) { delete static_cast<T *>(q); });
-    });
-    g_object_unref(task);
-}
-
-struct Fd {
-    int fd;
-    ~Fd() {
-        if (fd >= 0)
-            close(fd);
-    }
-};
-// O_PATH does not open a device or wait for a writer on a FIFO. Follow no
-// symlinks, even in parent directories, and keep the same inode for the read.
-int lookup(const string &path) {
-    Fd dir{open("/", O_PATH | O_DIRECTORY | O_CLOEXEC)};
-    for (const auto &part : fs::path(path).relative_path()) {
-        int next = openat(dir.fd, part.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
-        if (next < 0)
-            return -1;
-        close(dir.fd);
-        dir.fd = next;
-    }
-    return std::exchange(dir.fd, -1);
-}
+using namespace local;
 
 struct Source {
     string text, error;
@@ -588,156 +515,14 @@ struct Preview {
     }
 };
 
-struct Tree {
-    struct Item {
-        string path;
-        bool dir;
-    };
-    using Listing = std::vector<Item>;
-    GtkWidget *panel{}, *rows{}, *filter{}, *hidden{}, *status{};
-    std::function<void(string)> open;
-    std::function<bool(string)> open_notebook;
-    string root;
-    std::map<string, Listing> loaded;
-    std::set<string> expanded;
-    unsigned generation = 0;
-
-    void fetch(const string &path) {
-        expanded.insert(path);
-        gtk_label_set_text(GTK_LABEL(status), "Loading…");
-        background<Listing>(
-            panel,
-            [path] {
-                Listing items;
-                std::error_code ec;
-                fs::directory_iterator iter(path, ec);
-                for (; !ec && iter != fs::directory_iterator{} && items.size() < 1024; iter.increment(ec)) {
-                    auto p = iter->path().string();
-                    auto type = iter->symlink_status(ec);
-                    if (valid_path(p) && (fs::is_directory(type) || fs::is_regular_file(type)))
-                        items.push_back({p, fs::is_directory(type)});
-                }
-                std::sort(items.begin(), items.end(),
-                          [](auto &a, auto &b) { return a.dir != b.dir ? a.dir : a.path < b.path; });
-                return items;
-            },
-            [this, path, epoch = generation](Listing items) {
-                if (epoch != generation)
-                    return;
-                gtk_label_set_text(GTK_LABEL(status), items.empty()          ? "Empty or unavailable"
-                                                      : items.size() == 1024 ? "Showing first 1024 entries"
-                                                                             : "");
-                loaded[path] = std::move(items);
-                render();
-            });
-    }
-    void render() {
-        while (auto *child = gtk_widget_get_first_child(rows))
-            gtk_box_remove(GTK_BOX(rows), child);
-        auto query = fold(gtk_editable_get_text(GTK_EDITABLE(filter)));
-        bool paths = false;
-        for (string prefix : {"path:", "路径：", "路径:"}) {
-            if (query.starts_with(prefix)) {
-                paths = true;
-                query.erase(0, prefix.size());
-                break;
-            }
-        }
-        bool show = gtk_check_button_get_active(GTK_CHECK_BUTTON(hidden));
-        std::vector<std::pair<Item, int>> visible;
-        auto visit = [&](auto &&self, const string &dir, int depth) -> void {
-            if (!loaded.contains(dir) || depth > 64)
-                return;
-            for (auto &item : loaded.at(dir)) {
-                string name = fs::path(item.path).filename();
-                if (!show && name.starts_with('.'))
-                    continue;
-                size_t before = visible.size();
-                visible.emplace_back(item, depth);
-                if (item.dir && (expanded.contains(item.path) || !query.empty()))
-                    self(self, item.path, depth + 1);
-                auto target = paths ? fs::path(item.path).lexically_relative(root).string() : name;
-                if (before + 1 == visible.size() && fold(target).find(query) == string::npos)
-                    visible.pop_back();
-            }
-        };
-        visit(visit, root, 0);
-        for (auto &[item, depth] : visible) {
-            auto *row = add(rows, box());
-            gtk_widget_set_margin_start(row, std::min(70, depth * 12));
-            auto name = fs::path(item.path).filename().string();
-            if (item.dir)
-                name = (expanded.contains(item.path) ? "▾  " : "▸  ") + name;
-            auto *b = button(row, name.c_str(), [this, it = item] {
-                if (!it.dir) {
-                    if (open_notebook && is_notebook_path(it.path)) {
-                        auto launch = open_notebook;
-                        if (launch(it.path))
-                            return;
-                    }
-                    auto *preview = new Preview;
-                    preview->path = it.path;
-                    preview->build(GTK_WINDOW(gtk_widget_get_root(panel)), false);
-                } else if (!loaded.contains(it.path))
-                    fetch(it.path);
-                else {
-                    if (!expanded.erase(it.path))
-                        expanded.insert(it.path);
-                    render();
-                }
-            });
-            gtk_widget_set_hexpand(b, true);
-            gtk_widget_add_css_class(b, "flat");
-            gtk_widget_set_tooltip_text(b, item.path.c_str());
-            auto *label = GTK_LABEL(gtk_button_get_child(GTK_BUTTON(b)));
-            gtk_label_set_xalign(label, 0);
-            gtk_label_set_ellipsize(label, PANGO_ELLIPSIZE_MIDDLE);
-            if (item.dir && open) {
-                auto *launch = button(row, "↗", [this, p = item.path] {
-                    auto fn = open;
-                    fn(p);
-                });
-                gtk_widget_add_css_class(launch, "flat");
-                gtk_widget_set_tooltip_text(launch, "New shell here");
-            }
-        }
-    }
-};
 } // namespace
 
-GtkWidget *files_panel(const string &root, std::function<void(string)> open_directory,
-                       std::function<bool(string)> open_notebook) {
-    auto *t = new Tree;
-    t->root = root;
-    t->open = std::move(open_directory);
-    t->open_notebook = std::move(open_notebook);
-    t->panel = box(true);
-    g_object_set_data_full(G_OBJECT(t->panel), "tree", t, [](gpointer p) { delete static_cast<Tree *>(p); });
-    if (!valid_path(root)) {
-        add(t->panel, gtk_label_new("A local directory is required."));
-        return t->panel;
-    }
-    auto *location = add(t->panel, gtk_label_new(root.c_str()));
-    gtk_label_set_ellipsize(GTK_LABEL(location), PANGO_ELLIPSIZE_MIDDLE);
-    gtk_widget_set_tooltip_text(location, root.c_str());
-    t->filter = entry(t->panel, "Filter files or path:…");
-    auto *row = add(t->panel, box());
-    t->hidden = add(row, gtk_check_button_new_with_label("Hidden"));
-    button(row, "Refresh", [t] {
-        ++t->generation;
-        t->loaded.clear();
-        t->expanded.clear();
-        t->fetch(t->root);
-    });
-    t->status = add(t->panel, gtk_label_new(""));
-    auto *scroll = add(t->panel, gtk_scrolled_window_new());
-    gtk_widget_set_vexpand(scroll, true);
-    t->rows = box(true);
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), t->rows);
-    g_signal_connect(t->hidden, "toggled", G_CALLBACK(+[](GtkWidget *, Tree *s) { s->render(); }), t);
-    g_signal_connect(t->filter, "changed", G_CALLBACK(+[](GtkWidget *, Tree *s) { s->render(); }), t);
-    t->fetch(root);
-    return t->panel;
+void local::preview_selected_file(GtkWindow *parent, const string &path) {
+    if (!valid_path(path))
+        return;
+    auto *preview = new Preview;
+    preview->path = path;
+    preview->build(parent, false);
 }
 
 void preview_file(GtkWindow *parent, const string &path, int line, int column) {

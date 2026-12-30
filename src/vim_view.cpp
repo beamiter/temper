@@ -1,7 +1,10 @@
 #include "vim_view.hpp"
 #include "ide.hpp"
+#include "ui.hpp"
 #include "vim_bridge.hpp"
+#include "vim_language.hpp"
 #include <fcntl.h>
+#include <sstream>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -10,6 +13,15 @@
 namespace temper {
 namespace {
 using namespace std;
+using vim::LanguageAction;
+using vim::LanguageReply;
+constexpr char viewer_key[] = "temper-vim-viewer";
+
+void deliver(function<void(LanguageReply)> callback, LanguageReply reply) {
+    // A reply may dismiss a window. Finish draining the socket first.
+    if (callback)
+        ui::later([callback = std::move(callback), reply = std::move(reply)] { callback(reply); });
+}
 
 struct Switch {
     GWeakRef button;
@@ -27,6 +39,25 @@ struct Viewer {
     pid_t vim_pid = 0;
     bool native = false;
     vim::Frame frame;
+    unsigned serial = 0;
+    gint64 deadline = 0;
+    function<void(LanguageReply)> pending;
+
+    void finish(LanguageReply result) { deliver(exchange(pending, {}), std::move(result)); }
+    void receive_reply(string_view line) {
+        if (!pending || line.size() > 224)
+            return;
+        istringstream stream{string(line.substr(1))};
+        LanguageReply result;
+        string extra;
+        if (!(stream >> result.ticket >> result.status >> result.capabilities >> result.symbol) ||
+            result.ticket != serial || stream >> extra)
+            return;
+        if (result.capabilities.size() != 5 || result.capabilities.find_first_not_of("012") != string::npos ||
+            (result.symbol != "-" && !vim::identifier(result.symbol)))
+            return finish({"error"});
+        finish(std::move(result));
+    }
 
     void clean() {
         if (listener >= 0)
@@ -43,6 +74,7 @@ struct Viewer {
         directory.clear();
     }
     ~Viewer() {
+        finish({"offline"});
         if (timer)
             g_source_remove(timer);
         if (peer >= 0)
@@ -75,9 +107,10 @@ struct Viewer {
         int file = open(script.c_str(), O_CREAT | O_WRONLY | O_EXCL | O_CLOEXEC, 0600);
         if (file < 0)
             return false;
-        auto written = write(file, vim_bridge, sizeof(vim_bridge) - 1);
+        auto source = string(vim_bridge) + vim_language;
+        auto written = write(file, source.data(), source.size());
         close(file);
-        if (written != ssize_t(sizeof(vim_bridge) - 1))
+        if (written != ssize_t(source.size()))
             return false;
         string escaped;
         constexpr char hex[] = "0123456789abcdef";
@@ -126,9 +159,15 @@ struct Viewer {
                 auto end = incoming.find('\n', start);
                 if (end == string::npos)
                     break;
+                auto line = string_view(incoming).substr(start, end - start);
+                if (line.starts_with('T')) {
+                    receive_reply(line);
+                    start = end + 1;
+                    continue;
+                }
                 auto old_x = frame.x, old_y = frame.y;
                 string old_mode = frame.mode;
-                if (!frame.receive(string_view(incoming).substr(start, end - start)))
+                if (!frame.receive(line))
                     return false;
                 changed |= old_x != frame.x || old_y != frame.y || old_mode != frame.mode ||
                            incoming[start + 1] != '2';
@@ -151,11 +190,14 @@ struct Viewer {
         bool changed = false;
         bool connected = peer < 0 ? g_get_monotonic_time() - launched < 15 * G_USEC_PER_SEC : drain(changed);
         if (!connected) {
+            finish({"offline"});
             if (peer >= 0)
                 close(peer);
             peer = -1;
             clean();
         }
+        if (pending && g_get_monotonic_time() > deadline)
+            finish({"timeout"});
         bool visible = connected && last && g_get_monotonic_time() - last < 600000 && frame.fits(t->vte);
         if (visible) {
             auto *pty = vte_terminal_get_pty(t->vte);
@@ -189,6 +231,43 @@ struct Viewer {
 };
 } // namespace
 
+bool vim::identifier(string_view name) {
+    if (name.empty() || name.size() > 128 || g_ascii_isdigit(name.front()))
+        return false;
+    for (char c : name)
+        if (c != '_' && !g_ascii_isalnum(c))
+            return false;
+    return true;
+}
+
+void vim::language_request(VteTerminal *vte, LanguageAction action, unsigned ticket, string_view name,
+                           function<void(LanguageReply)> reply) {
+    auto *handle = static_cast<weak_ptr<Viewer> *>(g_object_get_data(G_OBJECT(vte), viewer_key));
+    auto view = handle ? handle->lock() : nullptr;
+    auto *pty = vte_terminal_get_pty(vte);
+    if (!view || view->peer < 0 || !pty || tcgetpgrp(vte_pty_get_fd(pty)) != view->vim_pid)
+        return deliver(std::move(reply), {"offline"});
+    if (view->pending)
+        return deliver(std::move(reply), {"busy"});
+    if (action < LanguageAction::Inspect || action > LanguageAction::Rename ||
+        (action == LanguageAction::Rename ? !identifier(name) : !name.empty()))
+        return deliver(std::move(reply), {"invalid"});
+    // A short deadline also travels to Vim. A blocked editor must not apply
+    // an old confirmed edit after the UI has reported a timeout.
+    auto request = "T" + to_string(++view->serial) + " " + to_string(int(action)) + " " + to_string(ticket) +
+                   " " + to_string(g_get_real_time() / G_USEC_PER_SEC + 3) + " " +
+                   (name.empty() ? "-" : string(name)) + "\n";
+    auto n = send(view->peer, request.data(), request.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (n != ssize_t(request.size())) {
+        // Never append another frame to an incomplete command.
+        if (n > 0)
+            shutdown(view->peer, SHUT_RDWR);
+        return deliver(std::move(reply), {"offline"});
+    }
+    view->deadline = g_get_monotonic_time() + 4 * G_USEC_PER_SEC;
+    view->pending = std::move(reply);
+}
+
 GtkWidget *vim_render_switch(VteTerminal *vte) {
     auto *button = gtk_toggle_button_new_with_label("VTE");
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(button), true);
@@ -206,10 +285,12 @@ GtkWidget *vim_render_switch(VteTerminal *vte) {
 void ide_native(const shared_ptr<Terminal> &term, GtkOverlay *surface, vector<string> &argv) {
     if (!term || argv.empty() || argv.front() != "vim" || (argv.size() > 1 && argv[1] != "--"))
         return;
-    auto state = make_unique<Viewer>();
+    auto state = make_shared<Viewer>();
     if (!state->prepare(argv))
         return;
-    auto *view = state.release();
+    auto *view = state.get();
+    g_object_set_data_full(G_OBJECT(term->vte), viewer_key, new weak_ptr<Viewer>(state),
+                           [](gpointer data) { delete static_cast<weak_ptr<Viewer> *>(data); });
     view->terminal = term;
     view->area = gtk_drawing_area_new();
     gtk_widget_set_name(view->area, "vim-buffer");
@@ -219,11 +300,11 @@ void ide_native(const shared_ptr<Terminal> &term, GtkOverlay *surface, vector<st
     gtk_drawing_area_set_draw_func(
         GTK_DRAWING_AREA(view->area),
         [](GtkDrawingArea *area, cairo_t *cr, int, int, gpointer data) {
-            auto *self = static_cast<Viewer *>(data);
+            auto *self = static_cast<shared_ptr<Viewer> *>(data)->get();
             if (auto term = self->terminal.lock())
                 self->frame.draw(GTK_WIDGET(area), cr, term->vte);
         },
-        view, [](gpointer data) { delete static_cast<Viewer *>(data); });
+        new shared_ptr<Viewer>(state), [](gpointer data) { delete static_cast<shared_ptr<Viewer> *>(data); });
     g_signal_connect_object(
         term->vte, "notify::has-focus",
         G_CALLBACK(+[](GObject *, GParamSpec *, GtkWidget *area) { gtk_widget_queue_draw(area); }),

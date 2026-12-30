@@ -77,6 +77,10 @@ unsigned painted(GtkWidget *widget, Ink *ink = nullptr) {
 }
 
 void parse() {
+    assert(vim::identifier("_value9") && vim::identifier(string(128, 'a')));
+    for (auto *bad : {"", "9abc", "a b", "name|quit", "one\rtwo", "a\nb", "a.b", "é"})
+        assert(!vim::identifier(bad));
+    assert(!vim::identifier(string(129, 'a')) && !vim::identifier(string("a\0b", 3)));
     vim::Frame frame;
     const char *snapshot =
         R"([1,[1,1,"n",1,1],80,24,{"0":["#cccccc","#212334",0],"7":["#cc8040","",3]},[[1,1,80,[[0,2,0,"a "],[2,2,7,"文"]]]]])";
@@ -101,6 +105,98 @@ void parse() {
         assert(!frame.receive(bad) && frame.rows.empty());
     assert(frame.receive(snapshot));
     assert(frame.receive("[0]") && frame.rows.empty());
+}
+
+GtkWidget *child(GtkWidget *root, const char *caption) {
+    if (!caption ? GTK_IS_ENTRY(root)
+                 : GTK_IS_BUTTON(root) && !g_strcmp0(gtk_button_get_label(GTK_BUTTON(root)), caption))
+        return root;
+    for (auto *w = gtk_widget_get_first_child(root); w; w = gtk_widget_get_next_sibling(w))
+        if (auto *result = child(w, caption))
+            return result;
+    return nullptr;
+}
+
+void language(VteTerminal *vte, GtkMenuButton *code, const string &dir) {
+    using A = vim::LanguageAction;
+    auto request = [&](A action = A::Inspect, unsigned ticket = 0, string_view name = {}) {
+        vim::LanguageReply reply;
+        vim::language_request(vte, action, ticket, name, [&](vim::LanguageReply r) { reply = r; });
+        assert(until([&] { return !reply.status.empty(); }));
+        return reply;
+    };
+    auto send = [vte](const char *keys) { vte_terminal_feed_child(vte, keys, -1); };
+    auto wait_for = [&](const string &symbol, const string &caps) {
+        vim::LanguageReply reply;
+        assert(until([&] {
+            reply = request();
+            return reply.status == "ready" && reply.symbol == symbol && reply.capabilities == caps;
+        }));
+        return reply.ticket;
+    };
+    send(":only!\r:enew!\r:set hidden tags=./tags\r:call setline(1, ['alpha', 'beta', 'gamma'])\rgg0");
+    wait_for("alpha", "00000");
+    ofstream(dir + "/tags") << "alpha\tright.txt\t2;\"\tf\n";
+    auto ticket = wait_for("alpha", "20000");
+    assert(request(A::Definition, ticket).status == "tag");
+    wait_for("second", "20000");
+    send(":pop\r");
+    wait_for("alpha", "20000");
+
+    // Real Vim commands, no language server, changes in the scratch buffer only.
+    send(":command! LspGotoDefinition call cursor(2,1)\r"
+         ":command! LspHover call cursor(3,1)\r"
+         ":command! LspShowReferences call cursor(1,1)\r"
+         ":command! LspFormat call setline(1,'formatted')\r"
+         ":command! -nargs=1 LspRename call setline(1,<q-args>)\r");
+    ticket = wait_for("alpha", "11111");
+    assert(request(A::Definition, ticket).status == "sent");
+    ticket = wait_for("beta", "11111");
+    assert(request(A::Hover, ticket).status == "sent");
+    ticket = wait_for("gamma", "11111");
+    assert(request(A::References, ticket).status == "sent");
+    ticket = wait_for("alpha", "11111");
+    assert(request(A::Rename, ticket, "name|quit").status == "invalid");
+    assert(request(A::Format, ticket).status == "sent");
+    assert(request(A::Rename, ticket, "wrong").status == "changed");
+    wait_for("formatted", "11111");
+    send("u");
+    wait_for("alpha", "11111");
+    send(":set readonly\r");
+    wait_for("alpha", "11100");
+    send(":set noreadonly\r");
+    wait_for("alpha", "11111");
+    send(":");
+    assert(until([&] { return request().status == "busy"; }));
+    send("\033");
+    wait_for("alpha", "11111");
+
+    auto open = [&](const char *title) {
+        auto *windows = gtk_window_get_toplevels();
+        auto count = g_list_model_get_n_items(windows);
+        gtk_menu_button_popup(code);
+        auto *popup = GTK_WIDGET(gtk_menu_button_get_popover(code));
+        GtkWidget *button = nullptr;
+        assert(until([&] { return (button = child(popup, title)) && gtk_widget_is_sensitive(button); }));
+        g_signal_emit_by_name(button, "clicked");
+        assert(until([&] { return g_list_model_get_n_items(windows) == count + 1; }));
+        return GTK_WIDGET(g_list_model_get_item(windows, count));
+    };
+    g_autoptr(GtkWidget) format = open("Format buffer…");
+    g_signal_emit_by_name(child(format, "Cancel"), "clicked");
+    wait_for("alpha", "11111");
+    g_autoptr(GtkWidget) rename = open("Rename symbol…");
+    auto *entry = child(rename, nullptr);
+    auto *apply = child(rename, "Rename");
+    assert(entry && apply && !gtk_widget_is_sensitive(apply));
+    gtk_editable_set_text(GTK_EDITABLE(entry), "bad|quit");
+    assert(!gtk_widget_is_sensitive(apply));
+    gtk_editable_set_text(GTK_EDITABLE(entry), "new_name");
+    assert(gtk_widget_is_sensitive(apply));
+    g_signal_emit_by_name(apply, "clicked");
+    wait_for("new_name", "11111");
+    send("u");
+    wait_for("alpha", "11111");
 }
 
 void mapped() {
@@ -134,7 +230,13 @@ void mapped() {
     auto *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     auto *button = vim_render_switch(term->vte);
     gtk_window_set_child(window, box);
-    gtk_box_append(GTK_BOX(box), button);
+    auto *bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_box_append(GTK_BOX(box), bar);
+    gtk_box_append(GTK_BOX(bar), button);
+    auto *status_label = gtk_label_new("Vim");
+    gtk_box_append(GTK_BOX(bar), status_label);
+    auto *code = vim_language_menu(term, window, status_label);
+    gtk_box_append(GTK_BOX(bar), code);
     auto *overlay = GTK_OVERLAY(gtk_overlay_new());
     gtk_box_append(GTK_BOX(box), GTK_WIDGET(overlay));
     gtk_widget_set_vexpand(GTK_WIDGET(overlay), true);
@@ -224,6 +326,7 @@ void mapped() {
     send(":call popup_show(g:panel)\r");
     assert(until([&] { return !gtk_widget_get_visible(view); }));
     expect(":call popup_clear()\r", native_splits);
+    language(term->vte, GTK_MENU_BUTTON(code), dir);
     send(":qa!\r");
     assert(until([&] { return !term->alive(); }));
     gtk_window_destroy(window);

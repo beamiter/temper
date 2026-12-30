@@ -1,5 +1,7 @@
 #include "gitbar.hpp"
+#include "history.hpp"
 
+#include <deque>
 #include <git2.h>
 #include <memory>
 
@@ -27,9 +29,9 @@ struct Probe {
     ~Probe() { g_weak_ref_clear(&label); }
 };
 
-// libgit2 reads the index and worktree directly. No Git subprocess,
-// repository hooks, user-defined external filters or pager run here.
-string describe(const string &cwd) {
+// Only the footer reads the index and worktree. A card needs just the
+// symbolic HEAD (also works before the first commit) or a detached short ID.
+string describe(const string &cwd, bool include_status) {
     if (git_libgit2_init() < 0)
         return {};
     struct Shutdown {
@@ -52,11 +54,16 @@ string describe(const string &cwd) {
         name = symbolic;
         if (name.starts_with("refs/heads/"))
             name.erase(0, 11);
+        else if (!include_status)
+            return {};
     } else if (const auto *oid = git_reference_target(head)) {
-        name = string(git_oid_tostr_s(oid), 8);
+        char short_id[9]{};
+        name = git_oid_tostr(short_id, sizeof short_id, oid);
     }
-    if (name.empty() || !g_utf8_validate(name.c_str(), -1, nullptr))
+    if (!safe_history_text(name))
         return {};
+    if (!include_status)
+        return name.size() <= 512 ? name : string{};
     if (g_utf8_strlen(name.c_str(), -1) > 36) {
         name.resize(g_utf8_offset_to_pointer(name.c_str(), 35) - name.c_str());
         name += "…";
@@ -74,7 +81,7 @@ string describe(const string &cwd) {
 
 void probe(GTask *task, gpointer, gpointer data, GCancellable *) {
     auto *request = static_cast<Probe *>(data);
-    request->result = describe(request->cwd);
+    request->result = describe(request->cwd, true);
     g_task_return_boolean(task, true);
 }
 
@@ -92,7 +99,84 @@ void finished(GObject *, GAsyncResult *result, gpointer) {
     g_object_unref(label);
 }
 
+constexpr auto epoch_key = "temper-card-git-epoch";
+struct CardProbe {
+    GWeakRef owner;
+    GCancellable *epoch;
+    string cwd, result;
+    std::function<void(string)> apply;
+    CardProbe(GObject *pane, GCancellable *token, const string &cwd, std::function<void(string)> fn)
+        : epoch(G_CANCELLABLE(g_object_ref(token))), cwd(cwd), apply(std::move(fn)) {
+        g_weak_ref_init(&owner, pane);
+    }
+    ~CardProbe() {
+        g_object_unref(epoch);
+        g_weak_ref_clear(&owner);
+    }
+};
+
+// GTK owns the FIFO. Limit the number of outstanding lookups and run only
+// one at a time, even when several panes complete a batch of commands.
+std::deque<std::unique_ptr<CardProbe>> pending;
+bool probing = false;
+
+void card_finished(GObject *, GAsyncResult *, gpointer);
+void next_card() {
+    while (!probing && !pending.empty()) {
+        auto item = std::move(pending.front());
+        pending.pop_front();
+        if (g_cancellable_is_cancelled(item->epoch))
+            continue;
+        probing = true;
+        auto *task = g_task_new(nullptr, item->epoch, card_finished, nullptr);
+        g_task_set_task_data(task, item.release(),
+                             [](gpointer ptr) { delete static_cast<CardProbe *>(ptr); });
+        g_task_run_in_thread(task, [](GTask *task, gpointer, gpointer data, GCancellable *epoch) {
+            auto *request = static_cast<CardProbe *>(data);
+            if (!g_cancellable_is_cancelled(epoch))
+                request->result = describe(request->cwd, false);
+            g_task_return_boolean(task, true);
+        });
+        g_object_unref(task);
+    }
+}
+
+void card_finished(GObject *, GAsyncResult *result, gpointer) {
+    auto *task = G_TASK(result);
+    auto *request = static_cast<CardProbe *>(g_task_get_task_data(task));
+    if (auto *owner = g_weak_ref_get(&request->owner)) {
+        auto *epoch = g_task_get_cancellable(task);
+        if (!request->result.empty() && !g_cancellable_is_cancelled(epoch) &&
+            g_object_get_data(G_OBJECT(owner), epoch_key) == epoch)
+            request->apply(std::move(request->result));
+        g_object_unref(owner);
+    }
+    probing = false;
+    next_card();
+}
+
 } // namespace
+
+void request_card_branch(GObject *owner, const string &cwd, std::function<void(string)> apply) {
+    if (!owner || !apply || pending.size() >= 32 || !cwd.starts_with('/') || cwd.size() > 16384 ||
+        !safe_history_text(cwd))
+        return;
+    auto *epoch = static_cast<GCancellable *>(g_object_get_data(owner, epoch_key));
+    if (!epoch) {
+        epoch = g_cancellable_new();
+        g_object_set_data_full(owner, epoch_key, epoch, [](gpointer ptr) {
+            g_cancellable_cancel(G_CANCELLABLE(ptr));
+            g_object_unref(ptr);
+        });
+    }
+    pending.push_back(std::make_unique<CardProbe>(owner, epoch, cwd, std::move(apply)));
+    next_card();
+}
+
+void cancel_card_branches(GObject *owner) {
+    g_object_set_data(owner, epoch_key, nullptr);
+    std::erase_if(pending, [](const auto &item) { return g_cancellable_is_cancelled(item->epoch); });
+}
 
 void git_status(GtkWidget *label, const string &cwd) {
     auto *state = static_cast<State *>(g_object_get_data(G_OBJECT(label), key));

@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -9,6 +10,15 @@ namespace temper {
 GtkWidget *vim_render_switch(VteTerminal *vte);
 
 namespace vim {
+enum class LanguageAction { Inspect, Definition, Hover, References, Format, Rename };
+struct LanguageReply {
+    std::string status, capabilities = "00000", symbol = "-";
+    unsigned ticket = 0;
+};
+bool identifier(std::string_view name);
+void language_request(VteTerminal *vte, LanguageAction action, unsigned ticket, std::string_view name,
+                      std::function<void(LanguageReply)> reply);
+
 struct Style {
     std::string fg, bg;
     int flags;

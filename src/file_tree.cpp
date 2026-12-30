@@ -1,0 +1,943 @@
+#include "file_access.hpp"
+#include "file_ops.hpp"
+#include "files.hpp"
+#include "notebook.hpp"
+#include "ui.hpp"
+#include <algorithm>
+#include <dirent.h>
+#include <map>
+#include <optional>
+#include <set>
+#include <sys/stat.h>
+#include <vector>
+
+namespace temper {
+namespace {
+using namespace std;
+using namespace local;
+using namespace ui;
+using Operation = file_ops::Action;
+using Request = file_ops::Request;
+constexpr size_t max_selected = 128, max_entries = 1024;
+constexpr auto tree_key = "temper-local-files";
+
+struct Item {
+    string path;
+    bool dir{};
+    uint64_t device{}, inode{};
+    string name() const { return fs::path(path).filename().string(); }
+    bool operator==(const Item &) const = default;
+};
+
+struct Listing {
+    Item base;
+    vector<Item> entries;
+    bool clipped = false;
+    string error;
+};
+
+Listing scan(const string &path) {
+    Listing result;
+    auto fail = [&](const char *message) {
+        result.error = message;
+        return std::move(result);
+    };
+    if (!valid_path(path))
+        return fail("Enter a valid local path.");
+    Fd ref{lookup(path)};
+    struct stat st{};
+    if (fstat(ref.fd, &st) || (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)))
+        return fail("Cannot open this path. Check permissions and avoid links.");
+    result.base = {path, S_ISDIR(st.st_mode), st.st_dev, st.st_ino};
+    if (!result.base.dir)
+        return result;
+    Fd dir{openat(ref.fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    auto close_dir = [](DIR *p) { closedir(p); };
+    unique_ptr<DIR, decltype(close_dir)> stream(fdopendir(dir.fd), close_dir);
+    if (!stream)
+        return fail("Cannot read this directory.");
+    dir.fd = -1; // fdopendir took ownership
+    while (true) {
+        errno = 0;
+        auto *entry = readdir(stream.get());
+        if (!entry) {
+            if (errno)
+                return fail("Directory changed while reading.");
+            break;
+        }
+        string name(entry->d_name);
+        if (name == "." || name == "..")
+            continue;
+        if (result.entries.size() == max_entries) {
+            result.clipped = true;
+            break;
+        }
+        auto child = (fs::path(path) / name).string();
+        if (!valid_path(child) || fstatat(dirfd(stream.get()), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) ||
+            (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)))
+            continue;
+        result.entries.push_back({std::move(child), S_ISDIR(st.st_mode), st.st_dev, st.st_ino});
+    }
+    ranges::sort(result.entries,
+                 [](const Item &a, const Item &b) { return a.dir != b.dir ? a.dir : a.path < b.path; });
+    return result;
+}
+
+string resolve(const string &base, const string &entry) {
+    if (entry.empty())
+        return {};
+    fs::path path(entry);
+    if (entry == "~" || entry.starts_with("~/"))
+        path = fs::path(g_get_home_dir()) / (entry == "~" ? "" : entry.substr(2));
+    if (path.is_relative())
+        path = fs::path(base) / path;
+    path = path.lexically_normal();
+    if (!path.has_filename())
+        path = path.parent_path();
+    return path.string();
+}
+
+bool single_name(const string &name) {
+    return !name.empty() && name != "." && name != ".." && name.find('/') == name.npos &&
+           name.size() <= 255 && valid_path("/" + name);
+}
+
+// Collapse nested selections. Moving or trashing a selected directory already
+// covers its children. Never apply an operation twice to overlapping paths.
+vector<Item> top_level(vector<Item> selected) {
+    set<string> directories;
+    for (auto &item : selected)
+        if (item.dir)
+            directories.insert(item.path);
+    erase_if(selected, [&](const Item &item) {
+        auto parent = fs::path(item.path).parent_path();
+        while (!parent.empty() && parent != parent.root_path()) {
+            if (directories.contains(parent.string()))
+                return true;
+            parent = parent.parent_path();
+        }
+        return false;
+    });
+    return selected;
+}
+
+struct Batch {
+    vector<Request> jobs;
+    size_t done = 0;
+    string message;
+
+    Batch execute() && {
+        for (const auto &request : jobs) {
+            message = file_ops::run(request);
+            if (!message.empty())
+                break;
+            ++done;
+        }
+        if (message.empty())
+            message = done == 1 ? "Done" : to_string(done) + " items completed";
+        else if (jobs.size() > 1)
+            message = to_string(done) + "/" + to_string(jobs.size()) + " completed. " + message;
+        return std::move(*this);
+    }
+};
+
+struct Tree : enable_shared_from_this<Tree> {
+    GtkWidget *panel{}, *location{}, *filter{}, *rows{}, *hidden{}, *multiple{}, *status{}, *back{},
+        *forward{}, *up{}, *root_menu{}, *tools{}, *actions{}, *paste_button{};
+    function<void(string)> open, edit;
+    function<bool(string)> open_notebook;
+    function<string()> current;
+    bool writable = true, writing = false, navigating = false, cut = false;
+    string root, last_shell, pending_shell, following, notice;
+    vector<string> history;
+    size_t position = 0, generation = 0;
+    map<string, Listing> loaded;
+    set<string> expanded, fetching;
+    vector<Item> selected, clipboard;
+    map<GtkWidget *, Item> row_items;
+
+    bool ready() const { return !writing && !navigating && loaded.contains(root); }
+    bool live(size_t token) const { return token == generation && ready() && gtk_widget_get_mapped(panel); }
+    GtkWindow *parent() const { return GTK_WINDOW(gtk_widget_get_root(panel)); }
+
+    void note(const string &text, bool error = false) {
+        gtk_label_set_text(GTK_LABEL(status), text.c_str());
+        gtk_widget_set_tooltip_text(status, text.c_str());
+        if (error)
+            gtk_widget_add_css_class(status, "bad");
+        else
+            gtk_widget_remove_css_class(status, "bad");
+    }
+    void update() {
+        const bool active = ready();
+        gtk_widget_set_sensitive(back, !writing && position > 0);
+        gtk_widget_set_sensitive(forward, !writing && position + 1 < history.size());
+        gtk_widget_set_sensitive(up, !writing && !root.empty() && root != "/");
+        gtk_widget_set_sensitive(rows, active);
+        gtk_widget_set_sensitive(root_menu, active);
+        gtk_widget_set_sensitive(tools, !writing);
+        gtk_editable_set_editable(GTK_EDITABLE(location), !writing);
+        gtk_widget_set_sensitive(paste_button, active && !clipboard.empty());
+        gtk_widget_set_visible(paste_button, !clipboard.empty());
+        gtk_widget_set_visible(actions, writable);
+        if (!active)
+            return;
+        string summary;
+        if (!selected.empty())
+            summary = to_string(selected.size()) + " selected";
+        else if (!notice.empty())
+            summary = notice;
+        else if (!clipboard.empty())
+            summary = (cut ? "Move " : "Copy ") + to_string(clipboard.size()) + " · Choose a folder";
+        else if (loaded.at(root).clipped)
+            summary = "First 1024 entries";
+        else
+            summary = to_string(row_items.size()) + " shown";
+        note(summary);
+    }
+
+    // A displayed path may have been replaced before the next click.
+    // Discard the result after navigation, refresh or hiding the panel.
+    void checked(Item item, ui::Action launch) {
+        if (!ready())
+            return;
+        background<bool>(
+            panel,
+            [item] {
+                Fd ref{lookup(item.path)};
+                struct stat st{};
+                return !fstat(ref.fd, &st) && st.st_dev == item.device && st.st_ino == item.inode &&
+                       (item.dir ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode));
+            },
+            [this, launch = std::move(launch), token = generation](bool ok) {
+                if (!live(token))
+                    return;
+                if (ok)
+                    launch();
+                else
+                    note("Item changed or unavailable. Refresh and try again.", true);
+            });
+    }
+
+    void preview(const Item &item) {
+        if (open_notebook && is_notebook_path(item.path) && open_notebook(item.path))
+            return;
+        preview_selected_file(parent(), item.path);
+    }
+
+    void reset_navigation() {
+        ++generation;
+        following.clear();
+        fetching.clear();
+        navigating = false;
+        gtk_editable_set_text(GTK_EDITABLE(location), root.c_str());
+        update();
+    }
+    void follow_shell(const string &cwd) {
+        if (writing) {
+            pending_shell = cwd;
+            return;
+        }
+        if (!following.empty() && cwd == following)
+            return;
+        if (cwd.empty() || cwd == last_shell) {
+            if (!following.empty() && !root.empty())
+                reset_navigation();
+            return;
+        }
+        navigate(cwd, {}, false, true);
+    }
+
+    void navigate(string path, optional<size_t> step = {}, bool allow_file = false, bool follow = false) {
+        if (writing)
+            return;
+        if (path.empty()) {
+            reset_navigation();
+            note("No local directory available.", true);
+            return;
+        }
+        path = resolve(root, path);
+        following = follow ? path : "";
+        auto token = ++generation;
+        fetching.clear();
+        navigating = true;
+        update();
+        note("Opening…");
+        background<Listing>(
+            panel, [path] { return scan(path); },
+            [this, step, token, allow_file, follow,
+             draft = string(gtk_editable_get_text(GTK_EDITABLE(location)))](Listing listing) {
+                if (token != generation)
+                    return;
+                navigating = false;
+                following.clear();
+                bool editing = draft != gtk_editable_get_text(GTK_EDITABLE(location));
+                auto target = listing.base;
+                if (!listing.error.empty() || !target.dir) {
+                    if (!editing)
+                        gtk_editable_set_text(GTK_EDITABLE(location), root.c_str());
+                    update();
+                    if (!listing.error.empty() || !allow_file)
+                        note(listing.error.empty() ? "Choose a directory." : listing.error, true);
+                    else if (gtk_widget_get_mapped(panel))
+                        preview(target);
+                    return;
+                }
+                bool changed = root != target.path || history.empty();
+                if (step)
+                    position = *step;
+                else if (changed) {
+                    if (!history.empty())
+                        history.resize(position + 1);
+                    history.push_back(target.path);
+                    if (history.size() > 128)
+                        history.erase(history.begin());
+                    position = history.size() - 1;
+                }
+                root = target.path;
+                if (follow)
+                    last_shell = root;
+                loaded.clear();
+                selected.clear();
+                if (changed) {
+                    expanded.clear();
+                    notice.clear();
+                    gtk_editable_set_text(GTK_EDITABLE(filter), "");
+                }
+                loaded.emplace(root, std::move(listing));
+                gtk_widget_set_tooltip_text(location, root.c_str());
+                if (!editing) {
+                    gtk_editable_set_text(GTK_EDITABLE(location), root.c_str());
+                    auto *owner = gtk_widget_get_root(panel);
+                    auto *focus = owner ? gtk_root_get_focus(owner) : nullptr;
+                    if (focus && gtk_widget_is_ancestor(focus, location))
+                        gtk_editable_select_region(GTK_EDITABLE(location), 0, -1);
+                    else
+                        gtk_editable_set_position(GTK_EDITABLE(location), -1);
+                }
+                render();
+            });
+    }
+    void move_history(bool next) {
+        if (next ? position + 1 < history.size() : position > 0) {
+            const size_t target = next ? position + 1 : position - 1;
+            navigate(history[target], target);
+        }
+    }
+    void expand_directory(const Item &entry) {
+        if (loaded.contains(entry.path)) {
+            if (!expanded.erase(entry.path))
+                expanded.insert(entry.path);
+            render();
+        } else if (!fetching.contains(entry.path)) {
+            expanded.insert(entry.path);
+            fetch(entry);
+        }
+    }
+    void fetch(Item entry) {
+        if (fetching.size() >= 16 || !fetching.insert(entry.path).second)
+            return;
+        background<Listing>(
+            panel, [path = entry.path] { return scan(path); },
+            [this, entry, token = generation](Listing listing) {
+                if (token != generation)
+                    return;
+                fetching.erase(entry.path);
+                if (!listing.error.empty() || listing.base != entry) {
+                    expanded.erase(entry.path);
+                    note("Folder unavailable or changed. Refresh the list.", true);
+                    return;
+                }
+                loaded[entry.path] = std::move(listing);
+                render();
+            });
+    }
+
+    void submit(vector<Request> jobs) {
+        if (!ready() || !writable || jobs.empty())
+            return;
+        writing = true;
+        ++generation;
+        fetching.clear();
+        update();
+        note("Working…");
+        background<Batch>(
+            panel,
+            [request = Batch{std::move(jobs), 0, {}}]() mutable { return std::move(request).execute(); },
+            [this](Batch result) {
+                writing = false;
+                const bool move = result.jobs.front().action == Operation::Move;
+                for (size_t i = 0; i < result.done; ++i) {
+                    auto &job = result.jobs[i];
+                    if (move || job.action == Operation::Rename || job.action == Operation::Trash) {
+                        erase_if(clipboard, [&](const Item &item) { return item.path == job.source; });
+                    }
+                    if (!job.destination.empty()) {
+                        auto parent_dir = fs::path(job.destination).parent_path().string();
+                        if (parent_dir != root)
+                            expanded.insert(parent_dir);
+                    }
+                }
+                notice = result.message;
+                string pending = exchange(pending_shell, {});
+                if (!pending.empty() && pending != last_shell)
+                    navigate(pending, {}, false, true);
+                else
+                    navigate(root);
+                if (result.done < result.jobs.size() && gtk_widget_get_mapped(panel)) {
+                    auto *body = pad(column(12), 16);
+                    auto *win = dialog(parent(), "File operation stopped", 430, -1, body);
+                    auto *msg = add(body, label(result.message));
+                    gtk_label_set_wrap(GTK_LABEL(msg), true);
+                    gtk_label_set_ellipsize(GTK_LABEL(msg), PANGO_ELLIPSIZE_NONE);
+                    if (result.done)
+                        add(body, label("Earlier items were already processed.", "muted"));
+                    auto *close = add(body, button("Close", [win] { gtk_window_destroy(win); }));
+                    gtk_widget_set_halign(close, GTK_ALIGN_END);
+                    gtk_window_present(win);
+                }
+            });
+    }
+    // Mutating actions are rechecked against the same view and file identities
+    // after the user confirms. Never redirect a stale dialog to the new folder.
+    void prompt(Operation op, Item parent_dir, vector<Item> sources = {}) {
+        if (!ready() || !writable || !parent_dir.dir)
+            return;
+        const bool naming = op == Operation::NewFile || op == Operation::NewFolder || op == Operation::Rename;
+        if ((op != Operation::NewFile && op != Operation::NewFolder) && sources.empty())
+            return;
+        const char *title = op == Operation::NewFile     ? "New file"
+                            : op == Operation::NewFolder ? "New folder"
+                            : op == Operation::Rename    ? "Rename"
+                            : op == Operation::Trash     ? "Move to Trash"
+                            : op == Operation::Copy      ? "Copy here"
+                                                         : "Move here";
+        auto *body = pad(column(12), 18);
+        auto *win = dialog(parent(), title, 460, -1, body);
+        auto folder_label = [body](const string &path) {
+            auto *line = add(body, label(path, "caption"));
+            gtk_label_set_ellipsize(GTK_LABEL(line), PANGO_ELLIPSIZE_MIDDLE);
+            gtk_widget_set_tooltip_text(line, path.c_str());
+        };
+        if (op != Operation::Trash) {
+            add(body, label(naming ? "Folder" : "Destination", "sidehead"));
+            folder_label(parent_dir.path);
+        }
+        GtkWidget *field = nullptr;
+        if (naming) {
+            field = add(body, gtk_entry_new());
+            gtk_widget_set_name(field, "file-name");
+            gtk_entry_set_placeholder_text(GTK_ENTRY(field), "Name");
+            if (op == Operation::Rename) {
+                gtk_editable_set_text(GTK_EDITABLE(field), sources.front().name().c_str());
+                gtk_editable_select_region(GTK_EDITABLE(field), 0, -1);
+            }
+        } else {
+            string action = op == Operation::Trash  ? "Move to Trash"
+                            : op == Operation::Copy ? "Copy"
+                                                    : "Move";
+            add(body, label(action + " · " + to_string(sources.size()) +
+                            (sources.size() == 1 ? " item" : " items")));
+            auto *lines = column();
+            for (const auto &item : sources) {
+                auto *path = add(lines, label(item.path, "caption"));
+                gtk_label_set_ellipsize(GTK_LABEL(path), PANGO_ELLIPSIZE_MIDDLE);
+                gtk_widget_set_tooltip_text(path, item.path.c_str());
+            }
+            auto *view = add(body, scroll(lines));
+            gtk_widget_set_size_request(view, -1, min(180, int(sources.size()) * 28 + 8));
+        }
+        auto *hint =
+            add(body, label(op == Operation::Trash ? "Includes all contents of selected folders."
+                                                   : "Existing files and folders will not be replaced.",
+                            "muted"));
+        auto *buttons = add(body, row());
+        gtk_widget_set_halign(buttons, GTK_ALIGN_END);
+        auto *cancel = add(buttons, button("Cancel", [win] { gtk_window_destroy(win); }));
+        auto confirm = [weak = weak_from_this(), win, field, op, parent_dir, sources, token = generation,
+                        hint] {
+            auto self = weak.lock();
+            if (!self || !self->live(token)) {
+                gtk_label_set_text(GTK_LABEL(hint), "Folder changed. Close this dialog and try again.");
+                return;
+            }
+            vector<Request> jobs;
+            auto request = [&](Item source, const string &name) {
+                const string dest = op == Operation::Trash ? "" : (fs::path(parent_dir.path) / name).string();
+                const auto &base = op == Operation::Trash
+                                       ? self->loaded.at(fs::path(source.path).parent_path()).base
+                                       : parent_dir;
+                jobs.push_back({op, source.path, dest, source.device, source.inode, base.device, base.inode});
+            };
+            if (field) {
+                string name = gtk_editable_get_text(GTK_EDITABLE(field));
+                if (!single_name(name) || (op == Operation::Rename && sources.front().name() == name)) {
+                    gtk_label_set_text(GTK_LABEL(hint),
+                                       "Enter a new name without slashes or control characters.");
+                    gtk_widget_grab_focus(field);
+                    return;
+                }
+                request(sources.empty() ? Item{} : sources.front(), name);
+            } else {
+                set<string> names;
+                for (const auto &source : sources) {
+                    if (op != Operation::Trash && !names.insert(source.name()).second) {
+                        gtk_label_set_text(GTK_LABEL(hint),
+                                           "Several items have the same name. Paste separately.");
+                        return;
+                    }
+                    request(source, source.name());
+                }
+            }
+            self->submit(std::move(jobs));
+            gtk_window_destroy(win);
+            if (gtk_widget_get_mapped(self->panel))
+                gtk_widget_grab_focus(self->location);
+        };
+        auto *ok = add(buttons, styled(button(title, confirm),
+                                       op == Operation::Trash ? "destructive-action" : "suggested-action"));
+        if (field)
+            connect(field, "activate", confirm);
+        gtk_window_present(win);
+        gtk_widget_grab_focus(field ? field : op == Operation::Trash ? cancel : ok);
+    }
+
+    void stash(vector<Item> sources, bool moving) {
+        if (!ready() || !writable || sources.empty())
+            return;
+        clipboard = top_level(std::move(sources));
+        cut = moving;
+        selected.clear();
+        notice.clear();
+        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(multiple), false);
+        render();
+    }
+    void paste(const Item &folder) {
+        if (!clipboard.empty())
+            prompt(cut ? Operation::Move : Operation::Copy, folder, clipboard);
+    }
+    vector<Item> targets(const Item &clicked) const {
+        if (!selected.empty() && (clicked.path == root || ranges::find(selected, clicked) != selected.end()))
+            return top_level(selected);
+        if (clicked.path == root)
+            return {};
+        return {clicked};
+    }
+    void populate_menu(GtkWidget *popover, const Item &clicked) {
+        if (!ready())
+            return;
+        auto *content = column(1);
+        gtk_popover_set_child(GTK_POPOVER(popover), content);
+        auto item = [&](const string &title, ui::Action action, bool enabled = true) {
+            auto *b = add(content, styled(button(title,
+                                                 [weak = weak_from_this(), popover,
+                                                  action = std::move(action), token = generation] {
+                                                     auto self = weak.lock();
+                                                     gtk_popover_popdown(GTK_POPOVER(popover));
+                                                     if (self && self->live(token))
+                                                         action();
+                                                 }),
+                                          "flat"));
+            gtk_widget_set_sensitive(b, enabled);
+            gtk_label_set_xalign(GTK_LABEL(gtk_button_get_child(GTK_BUTTON(b))), 0);
+        };
+        auto divider = [&] { add(content, gtk_separator_new(GTK_ORIENTATION_HORIZONTAL)); };
+        const bool top = clicked.path == root;
+        auto selection = targets(clicked);
+        const bool many = selection.size() > 1;
+        const auto base = top ? clicked : loaded.at(fs::path(clicked.path).parent_path().string()).base;
+        const Item folder = clicked.dir ? clicked : base;
+        if (clicked.dir) {
+            if (!top)
+                item("Open folder",
+                     [this, clicked] { checked(clicked, [this, clicked] { navigate(clicked.path); }); });
+            if (open)
+                item("Open terminal here", [this, clicked] {
+                    checked(clicked, [launch = open, clicked] { launch(clicked.path); });
+                });
+        } else {
+            if (edit && writable)
+                item("Open in Vim", [this, clicked] {
+                    checked(clicked, [launch = edit, clicked] { launch(clicked.path); });
+                });
+            item("Preview file", [this, clicked] {
+                checked(clicked, [this, clicked] { preview_selected_file(parent(), clicked.path); });
+            });
+        }
+        item("Copy path", [this, clicked] {
+            copy(panel, clicked.path);
+            note("Path copied");
+        });
+        if (!writable)
+            return;
+        divider();
+        item("New file…", [this, folder] { prompt(Operation::NewFile, folder); });
+        item("New folder…", [this, folder] { prompt(Operation::NewFolder, folder); });
+        if (!top && !many && !selection.empty() && selection.front() == clicked)
+            item("Rename…", [this, clicked, base] { prompt(Operation::Rename, base, {clicked}); });
+        divider();
+        string suffix = many ? " " + to_string(selection.size()) + " items" : "";
+        if (!selection.empty()) {
+            item("Cut" + suffix, [this, selection] { stash(selection, true); });
+            item("Copy" + suffix, [this, selection] { stash(selection, false); });
+        }
+        item("Paste here…", [this, folder] { paste(folder); }, !clipboard.empty());
+        if (!clipboard.empty())
+            item("Clear file clipboard", [this] {
+                clipboard.clear();
+                notice.clear();
+                update();
+            });
+        if (!selection.empty()) {
+            divider();
+            item("Move" + suffix + " to Trash…",
+                 [this, base, selection] { prompt(Operation::Trash, base, selection); });
+        }
+    }
+
+    GtkWidget *menu_button(const Item &entry = {}) {
+        auto *b = gtk_menu_button_new();
+        gtk_menu_button_set_icon_name(GTK_MENU_BUTTON(b), "view-more-symbolic");
+        gtk_menu_button_set_has_frame(GTK_MENU_BUTTON(b), false);
+        gtk_widget_set_tooltip_text(b, entry.path.empty() ? "Folder actions" : "File actions");
+        // Most rows never open a menu. Create popovers only on demand.
+        using Factory = function<void(GtkMenuButton *)>;
+        auto create = new Factory([this, entry](GtkMenuButton *button) {
+            auto *popover = gtk_popover_new();
+            gtk_popover_set_has_arrow(GTK_POPOVER(popover), false);
+            gtk_menu_button_set_popover(button, popover);
+            connect(popover, "show", [this, popover, entry] {
+                if (ready())
+                    populate_menu(popover, entry.path.empty() ? loaded.at(root).base : entry);
+            });
+        });
+        gtk_menu_button_set_create_popup_func(
+            GTK_MENU_BUTTON(b),
+            +[](GtkMenuButton *button, gpointer data) {
+                auto build = *static_cast<Factory *>(data);
+                build(button);
+            },
+            create, [](gpointer data) { delete static_cast<Factory *>(data); });
+        return b;
+    }
+
+    void append(const Item &entry, int depth) {
+        auto *line = add(rows, row(1));
+        row_items.emplace(line, entry);
+        gtk_widget_set_margin_start(line, min(52, depth * 12));
+        auto *select = add(line, gtk_check_button_new());
+        visible(select, gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(multiple)));
+        gtk_check_button_set_active(GTK_CHECK_BUTTON(select),
+                                    ranges::find(selected, entry) != selected.end());
+        connect(select, "toggled", [this, entry, select] {
+            if (gtk_check_button_get_active(GTK_CHECK_BUTTON(select))) {
+                if (selected.size() >= max_selected) {
+                    gtk_check_button_set_active(GTK_CHECK_BUTTON(select), false);
+                    note("Select up to 128 items", true);
+                    return;
+                }
+                selected.push_back(entry);
+            } else
+                erase(selected, entry);
+            update();
+        });
+        string title = entry.name();
+        if (entry.dir)
+            title = (expanded.contains(entry.path) ? "▾  " : "▸  ") + title;
+        auto *name = add(line, expand(styled(button(title,
+                                                    [this, entry, select] {
+                                                        if (!ready())
+                                                            return;
+                                                        if (gtk_widget_get_visible(select)) {
+                                                            auto *check = GTK_CHECK_BUTTON(select);
+                                                            gtk_check_button_set_active(
+                                                                check, !gtk_check_button_get_active(check));
+                                                        } else if (entry.dir)
+                                                            expand_directory(entry);
+                                                        else
+                                                            checked(entry, [this, entry] { preview(entry); });
+                                                    }),
+                                             "flat")));
+        styled(name, entry.dir ? "directory" : "file");
+        gtk_widget_set_tooltip_text(name, entry.path.c_str());
+        auto *text = GTK_LABEL(gtk_button_get_child(GTK_BUTTON(name)));
+        gtk_label_set_xalign(text, 0);
+        gtk_label_set_ellipsize(text, PANGO_ELLIPSIZE_MIDDLE);
+        if (entry.dir && open) {
+            auto *shell = add(line, icon("utilities-terminal-symbolic", "New shell here", [this, entry] {
+                                  checked(entry, [launch = open, entry] { launch(entry.path); });
+                              }));
+            gtk_widget_set_focus_on_click(shell, false);
+        }
+        auto *menu = add(line, menu_button(entry));
+        auto *click = gtk_gesture_click_new();
+        gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), GDK_BUTTON_SECONDARY);
+        gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(click), GTK_PHASE_CAPTURE);
+        g_signal_connect_object(click, "pressed",
+                                G_CALLBACK(+[](GtkGestureClick *gesture, int, double, double, GtkWidget *m) {
+                                    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+                                    gtk_widget_grab_focus(m);
+                                    gtk_menu_button_popup(GTK_MENU_BUTTON(m));
+                                }),
+                                menu, G_CONNECT_DEFAULT);
+        gtk_widget_add_controller(line, GTK_EVENT_CONTROLLER(click));
+    }
+
+    void render() {
+        if (!loaded.contains(root))
+            return;
+        auto query = fold(gtk_editable_get_text(GTK_EDITABLE(filter)));
+        bool paths = false;
+        for (string prefix : {"path:", "路径：", "路径:"}) {
+            if (query.starts_with(prefix)) {
+                paths = true;
+                query.erase(0, prefix.size());
+                break;
+            }
+        }
+        bool show = gtk_check_button_get_active(GTK_CHECK_BUTTON(hidden));
+        vector<pair<Item, int>> entries;
+        auto visit = [&](auto &&self, const string &dir, int depth) -> void {
+            if (!loaded.contains(dir) || depth > 64)
+                return;
+            for (const auto &item : loaded.at(dir).entries) {
+                if (!show && item.name().starts_with('.'))
+                    continue;
+                size_t before = entries.size();
+                entries.emplace_back(item, depth);
+                if (item.dir && (expanded.contains(item.path) || !query.empty())) {
+                    if (!loaded.contains(item.path) && expanded.contains(item.path) && !navigating)
+                        fetch(item);
+                    self(self, item.path, depth + 1);
+                }
+                if (before + 1 == entries.size() && !query.empty()) {
+                    auto target = paths ? fs::path(item.path).lexically_relative(root).string() : item.name();
+                    if (fold(target).find(query) == string::npos)
+                        entries.pop_back();
+                }
+            }
+        };
+        visit(visit, root, 0);
+        // Never act on a selection that disappeared under a filter or collapse.
+        erase_if(selected, [&](auto &item) {
+            return ranges::none_of(entries, [&](auto &e) { return e.first == item; });
+        });
+        row_items.clear();
+        clear(rows);
+        for (auto &[entry, depth] : entries)
+            append(entry, depth);
+        if (entries.empty())
+            add(rows, pad(label(query.empty() ? "No visible files" : "No matching files", "muted"), 6));
+        update();
+    }
+
+    bool key(guint value, GdkModifierType state) {
+        auto mods = state & gtk_accelerator_get_default_mod_mask();
+        auto key = gdk_keyval_to_lower(value);
+        if (mods == GDK_ALT_MASK && (key == GDK_KEY_Left || key == GDK_KEY_Right))
+            move_history(key == GDK_KEY_Right);
+        else if (mods == GDK_ALT_MASK && key == GDK_KEY_Up)
+            navigate(fs::path(root).parent_path());
+        else if (mods == GDK_ALT_MASK && key == GDK_KEY_Home)
+            navigate(g_get_home_dir());
+        else if (mods == GDK_CONTROL_MASK && key == GDK_KEY_l) {
+            gtk_widget_grab_focus(location);
+            gtk_editable_select_region(GTK_EDITABLE(location), 0, -1);
+        } else if (mods == (GDK_CONTROL_MASK | GDK_SHIFT_MASK) && key == GDK_KEY_n && ready() && writable) {
+            prompt(Operation::NewFolder, loaded.at(root).base);
+        } else if (!mods && key == GDK_KEY_F5) {
+            notice.clear();
+            navigate(root);
+        } else {
+            auto *focus = gtk_window_get_focus(parent());
+            if (!focus || !ready() || !writable || gtk_widget_get_ancestor(focus, GTK_TYPE_ENTRY))
+                return false;
+            Item clicked = loaded.at(root).base;
+            for (auto &[row, item] : row_items)
+                if (focus == row || gtk_widget_is_ancestor(focus, row))
+                    clicked = item;
+            auto list = targets(clicked);
+            if (mods == GDK_CONTROL_MASK && key == GDK_KEY_v)
+                paste(clicked.dir ? clicked : loaded.at(fs::path(clicked.path).parent_path()).base);
+            else if (list.empty())
+                return false;
+            else if (mods == GDK_CONTROL_MASK && (key == GDK_KEY_c || key == GDK_KEY_x))
+                stash(list, key == GDK_KEY_x);
+            else if (!mods && key == GDK_KEY_F2 && list.size() == 1)
+                prompt(Operation::Rename, loaded.at(fs::path(list.front().path).parent_path()).base, list);
+            else if (!mods && key == GDK_KEY_Delete)
+                prompt(Operation::Trash, loaded.at(root).base, list);
+            else
+                return false;
+        }
+        return true;
+    }
+
+    bool drop(GdkFileList *list, double x, double y) {
+        if (!writable || !ready() || !list)
+            return false;
+        Item dest = loaded.at(root).base;
+        auto *hit = gtk_widget_pick(panel, x, y, GTK_PICK_DEFAULT);
+        for (auto *w = hit; w && w != panel; w = gtk_widget_get_parent(w)) {
+            if (auto found = row_items.find(w); found != row_items.end()) {
+                const auto &item = found->second;
+                dest = item.dir ? item : loaded.at(fs::path(item.path).parent_path()).base;
+                break;
+            }
+        }
+        set<string> paths;
+        for (auto *node = gdk_file_list_get_files(list); node; node = node->next) {
+            auto *file = G_FILE(node->data);
+            g_autofree char *path = g_file_get_path(file);
+            if (!path || !g_file_is_native(file) || !valid_path(path) || string_view(path) == "/" ||
+                paths.size() >= max_selected) {
+                note("Drop up to 128 local files or folders.", true);
+                return false;
+            }
+            paths.insert(path);
+        }
+        if (paths.empty())
+            return false;
+        // Negotiate COPY only. A drop never permits the source to remove the
+        // originals, and no file content is read until the user confirms.
+        note("Checking dropped items…");
+        background<vector<Item>>(
+            panel,
+            [paths = std::move(paths)] {
+                vector<Item> items;
+                for (auto &path : paths) {
+                    Fd handle{lookup(path)};
+                    struct stat st{};
+                    if (fstat(handle.fd, &st) || (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)))
+                        return vector<Item>{};
+                    items.push_back({path, S_ISDIR(st.st_mode), st.st_dev, st.st_ino});
+                }
+                return top_level(std::move(items));
+            },
+            [this, dest, token = generation](vector<Item> items) {
+                if (!live(token))
+                    return;
+                update();
+                if (items.empty())
+                    return note("Choose local files and folders without symbolic links.", true);
+                prompt(Operation::Copy, dest, std::move(items));
+            });
+        return true;
+    }
+
+    void install_drop() {
+        auto *target = gtk_drop_target_new(GDK_TYPE_FILE_LIST, GDK_ACTION_COPY);
+        g_signal_connect(
+            target, "drop",
+            G_CALLBACK(+[](GtkDropTarget *, const GValue *value, double x, double y, Tree *s) -> gboolean {
+                return s->drop(static_cast<GdkFileList *>(g_value_get_boxed(value)), x, y);
+            }),
+            this);
+        gtk_widget_add_controller(panel, GTK_EVENT_CONTROLLER(target));
+    }
+
+    void build(const string &directory) {
+        panel = pad(styled(column(6), "file-tree"), 8);
+        tools = add(panel, row(0));
+        auto tool = [this](const char *image, const char *tip, ui::Action action) {
+            return add(tools, expand(icon(image, tip, std::move(action))));
+        };
+        back = tool("go-previous-symbolic", "Back · Alt+Left", [this] { move_history(false); });
+        forward = tool("go-next-symbolic", "Forward · Alt+Right", [this] { move_history(true); });
+        up = tool("go-up-symbolic", "Up · Alt+Up", [this] { navigate(fs::path(root).parent_path()); });
+        tool("go-home-symbolic", "Home · Alt+Home", [this] { navigate(g_get_home_dir()); });
+        if (current)
+            tool("folder-symbolic", "Current terminal directory", [this] { navigate(current()); });
+        tool("view-refresh-symbolic", "Refresh · F5", [this] {
+            notice.clear();
+            navigate(root);
+        });
+        auto *path = add(panel, row(3));
+        location = add(path, expand(gtk_entry_new()));
+        gtk_widget_set_name(location, "file-location");
+        gtk_editable_set_width_chars(GTK_EDITABLE(location), 8);
+        gtk_entry_set_placeholder_text(GTK_ENTRY(location), "Local path · Ctrl+L");
+        connect(location, "activate",
+                [this] { navigate(gtk_editable_get_text(GTK_EDITABLE(location)), {}, true); });
+        root_menu = add(path, menu_button());
+        filter = add(panel, gtk_entry_new());
+        gtk_widget_set_name(filter, "file-filter");
+        gtk_entry_set_icon_from_icon_name(GTK_ENTRY(filter), GTK_ENTRY_ICON_PRIMARY, "edit-find-symbolic");
+        gtk_entry_set_placeholder_text(GTK_ENTRY(filter), "Filter files or path:…");
+        gtk_editable_set_width_chars(GTK_EDITABLE(filter), 8);
+        auto *bar = add(panel, row(4));
+        hidden = add(bar, expand(gtk_check_button_new_with_label("Hidden")));
+        actions = add(bar, row(3));
+        multiple = add(actions, gtk_toggle_button_new_with_label("Select"));
+        paste_button = add(actions, icon("edit-paste-symbolic", "Paste in current folder", [this] {
+                               if (ready())
+                                   paste(loaded.at(root).base);
+                           }));
+        connect(multiple, "toggled", [this] {
+            if (!gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(multiple)))
+                selected.clear();
+            for (auto &[line, item] : row_items)
+                visible(gtk_widget_get_first_child(line),
+                        gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(multiple)));
+            if (selected.empty())
+                for (auto &[line, item] : row_items)
+                    gtk_check_button_set_active(GTK_CHECK_BUTTON(gtk_widget_get_first_child(line)), false);
+            update();
+        });
+        rows = column(0);
+        add(panel, scroll(rows));
+        status = add(panel, label("", "caption"));
+        gtk_widget_set_name(status, "file-status");
+        connect(hidden, "toggled", [this] {
+            notice.clear();
+            render();
+        });
+        connect(filter, "changed", [this] {
+            notice.clear();
+            render();
+        });
+        auto *keys = gtk_event_controller_key_new();
+        gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
+        g_signal_connect(keys, "key-pressed",
+                         G_CALLBACK(+[](GtkEventControllerKey *, guint key, guint, GdkModifierType mods,
+                                        Tree *tree) -> gboolean { return tree->key(key, mods); }),
+                         this);
+        gtk_widget_add_controller(panel, keys);
+        if (writable)
+            install_drop();
+        navigate(directory, {}, false, true);
+    }
+};
+} // namespace
+
+GtkWidget *files_panel(const string &directory, function<void(string)> open_directory,
+                       function<bool(string)> open_notebook, function<string()> current_directory,
+                       bool writable, function<void(string)> edit_file) {
+    auto tree = make_shared<Tree>();
+    tree->open = std::move(open_directory);
+    tree->edit = std::move(edit_file);
+    tree->open_notebook = std::move(open_notebook);
+    tree->current = std::move(current_directory);
+    tree->writable = writable;
+    tree->build(directory);
+    g_object_set_data_full(G_OBJECT(tree->panel), tree_key, new shared_ptr<Tree>(tree),
+                           [](gpointer data) { delete static_cast<shared_ptr<Tree> *>(data); });
+    return tree->panel;
+}
+
+void focus_file_location(GtkWidget *panel) {
+    auto *holder = static_cast<shared_ptr<Tree> *>(g_object_get_data(G_OBJECT(panel), tree_key));
+    if (!holder)
+        return;
+    auto *location = (**holder).location;
+    gtk_widget_grab_focus(location);
+    gtk_editable_select_region(GTK_EDITABLE(location), 0, -1);
+}
+
+void follow_files(GtkWidget *panel, const string &cwd) {
+    auto *holder = static_cast<shared_ptr<Tree> *>(g_object_get_data(G_OBJECT(panel), tree_key));
+    if (!holder)
+        return;
+    (**holder).follow_shell(cwd);
+}
+} // namespace temper

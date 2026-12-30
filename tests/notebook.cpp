@@ -34,11 +34,16 @@ GtkWidget *wait_for(GtkWidget *root, GType type, const char *text) {
 
 GtkWidget *window(const char *title) {
     auto *windows = gtk_window_get_toplevels();
-    for (guint i = 0; i < g_list_model_get_n_items(windows); ++i) {
-        g_autoptr(GtkWindow) w = GTK_WINDOW(g_list_model_get_item(windows, i));
-        if (g_strcmp0(gtk_window_get_title(w), title) == 0)
-            return GTK_WIDGET(w);
-    }
+    auto end = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    do {
+        for (guint i = 0; i < g_list_model_get_n_items(windows); ++i) {
+            g_autoptr(GtkWindow) w = GTK_WINDOW(g_list_model_get_item(windows, i));
+            if (g_strcmp0(gtk_window_get_title(w), title) == 0)
+                return GTK_WIDGET(w);
+        }
+        g_main_context_iteration(nullptr, false);
+        g_usleep(1000);
+    } while (g_get_monotonic_time() < end);
     throw std::runtime_error(std::string("Missing window: ") + title);
 }
 

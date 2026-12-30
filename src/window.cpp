@@ -21,6 +21,9 @@ button:hover { background-color:alpha(#9eb7cf,.15); }
 button.suggested-action { background:#e69456; color:#161c26; font-weight:bold; }
 entry { border-radius:7px; }
 .sidebar { background:#171f2b; border-right:1px solid #2e3846; }
+.file-tree .directory { color:#b5d9ff; }
+.file-tree button.flat, .file-tree menubutton > button { padding:3px 5px; min-width:18px; }
+.file-tree entry { padding:4px 7px; }
 .sidehead { color:#96a8bd; font-weight:bold; font-size:11px; letter-spacing:1.2px; }
 .drop-left {box-shadow: inset 5px 0 #ffac70;} .drop-right {box-shadow: inset -5px 0 #ffac70;}
 .drop-top {box-shadow: inset 0 5px #ffac70;} .drop-bottom {box-shadow: inset 0 -5px #ffac70;}
@@ -169,7 +172,7 @@ void Window::build() {
     gtk_widget_set_hexpand(sidebar, false);
     auto *switcher = add(sidebar, pad(row(4), 8));
     add(switcher, expand(button("Tabs", [this] { sidebar_files(false); })));
-    add(switcher, expand(button("Files", [this] { sidebar_files(true); })));
+    add(switcher, expand(button("Files", [this] { sidebar_files(true, true); })));
     add(switcher, icon("list-add-symbolic", "New tab", [this] { new_tab(); }));
     side_tabs = add(sidebar, column(8));
     filter = add(side_tabs, pad(gtk_entry_new(), 8));

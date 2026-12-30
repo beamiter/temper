@@ -102,6 +102,15 @@ void Window::edit_blocks(const string &action) {
             return notify("No recent clear to undo in this pane");
         clear_block_selection(p);
         save_folds(p, *undo);
+        // Surviving cards may have received their HEAD observation since
+        // the snapshot. Keep it when rebuilding the list, without probing again.
+        auto survivor = p->blocks.begin();
+        for (auto &record : undo->blocks) {
+            if (survivor != p->blocks.end() && record.id == survivor->id) {
+                record.branch = std::move(survivor->branch);
+                ++survivor;
+            }
+        }
         clear(p->list);
         p->blocks.clear();
         p->rows = move(undo->rows);

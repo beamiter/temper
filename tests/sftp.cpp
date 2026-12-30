@@ -2,6 +2,7 @@
 #include <cassert>
 #include <filesystem>
 #include <fstream>
+#include <sys/stat.h>
 
 int main() {
     using namespace temper::sftp;
@@ -44,5 +45,60 @@ int main() {
     assert(test(dir / "a #1").text == text);
     for (auto invalid : {"binary", "control", "too big", "alias", "z", "missing"})
         assert(!test(dir / invalid).error.empty());
+
+    // Both endpoints are temporary local GFiles, exercising the same bounded
+    // GIO read and exclusive-create path without mounting or contacting a host.
+    auto copy_one = [](const fs::path &from, const fs::path &to, GCancellable *stop = nullptr) {
+        g_autoptr(GFile) source = g_file_new_for_path(from.c_str());
+        g_autoptr(GFile) destination = g_file_new_for_path(to.c_str());
+        return transfer(source, destination, stop);
+    };
+    auto contents = [](const fs::path &path) {
+        std::ifstream input(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(input), {});
+    };
+    auto other = dir / "z";
+    auto uploaded = other / "a #1";
+    auto delivered = copy_one(dir / "a #1", uploaded);
+    assert(delivered.error.empty() && delivered.bytes == text.size() && contents(uploaded) == text);
+    auto public_bits = fs::perms::group_all | fs::perms::others_all;
+    assert((fs::status(uploaded).permissions() & public_bits) == fs::perms::none);
+    assert(!copy_one(dir / "binary", uploaded).error.empty() && contents(uploaded) == text);
+    assert(!copy_one(uploaded, uploaded).error.empty() && contents(uploaded) == text);
+
+    auto binary = other / "二进制 # % '?";
+    std::ofstream(binary).write("\0abc\xff", 5);
+    auto downloaded = dir / binary.filename();
+    auto got = copy_one(binary, downloaded);
+    assert(got.error.empty() && got.bytes == 5 && contents(downloaded) == contents(binary));
+    std::ofstream(dir / "empty").close();
+    auto empty = copy_one(dir / "empty", other / "empty");
+    assert(empty.error.empty() && !empty.bytes && fs::file_size(other / "empty") == 0);
+
+    fs::create_directory_symlink("z", dir / "linkdir");
+    fs::create_symlink("absent", dir / "dangling");
+    assert(!mkfifo((dir / "pipe").c_str(), 0600));
+    for (auto name : {"alias", "linkdir/a #1", "dangling", "pipe", "z", "unsafe\n", "missing"}) {
+        assert(!copy_one(dir / name, other / "rejected").error.empty());
+        assert(!fs::exists(other / "rejected"));
+    }
+    for (auto name : {"alias", "linkdir/rejected", "dangling", "pipe", "z", "new\n", "missing/file"})
+        assert(!copy_one(dir / "binary", dir / name).error.empty());
+    assert(fs::is_symlink(dir / "alias") && contents(dir / "a #1") == text);
+    assert(fs::is_symlink(dir / "dangling") && !fs::exists(dir / "absent"));
+    assert(fs::is_fifo(dir / "pipe") && !fs::exists(other / "rejected"));
+    assert(!fs::exists(dir / "new\n") && !fs::exists(dir / "missing"));
+
+    g_autoptr(GCancellable) stop = g_cancellable_new();
+    g_cancellable_cancel(stop);
+    assert(copy_one(binary, other / "cancelled", stop).error.find("cancel") != std::string::npos);
+    assert(!fs::exists(other / "cancelled"));
+    fs::resize_file(dir / "empty", max_transfer + 1);
+    assert(!copy_one(dir / "empty", other / "limit").error.empty());
+    assert(!fs::exists(other / "limit"));
+    fs::resize_file(dir / "empty", max_transfer);
+    auto largest = copy_one(dir / "empty", other / "limit");
+    assert(largest.error.empty() && largest.bytes == max_transfer &&
+           fs::file_size(other / "limit") == max_transfer);
     fs::remove_all(dir);
 }

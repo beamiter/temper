@@ -4,7 +4,7 @@ Temper 是用 C++20、GTK 4 和 VTE 写的 Linux 桌面终端，参考 [Anvil](h
 
 ![Temper 中的命令卡片、Git 状态与 Winter 壁纸](docs/temper.png)
 
-当前版本为 0.9.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Eva 的跨应用材料同步和计划修复、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
+当前版本为 0.10.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Eva 的跨应用材料同步和计划修复、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
 
 ## 构建与安装
 
@@ -20,7 +20,7 @@ make -j4
 
 在 Debian 13 上执行 `make deb` 可在 `build/` 下生成安装包。也可以从 [GitHub Actions](https://github.com/beamiter/temper/actions/workflows/ci.yml) 中下载构建成功的 `temper-debian-13-amd64` 压缩包，解压后执行 `sudo apt install ./temper_*.deb`。
 
-用 `make install PREFIX="$HOME/.local"` 安装到用户目录。桌面入口、图标、AppStream 元数据和三个示例工作流会一起安装。使用 SSH、托管会话和终端 Vim 时分别需要 `openssh-client`、`tmux`、`vim`。只读 SFTP 浏览依赖 `gvfs-backends`，远程桌面需要带 `session` 子命令的 `jwm-remote`。
+用 `make install PREFIX="$HOME/.local"` 安装到用户目录。桌面入口、图标、AppStream 元数据和三个示例工作流会一起安装。使用 SSH、托管会话和终端 Vim 时分别需要 `openssh-client`、`tmux`、`vim`。SFTP 浏览和传输依赖 `gvfs-backends`，远程桌面需要带 `session` 子命令的 `jwm-remote`。
 
 ## 第一次使用
 
@@ -65,9 +65,17 @@ make -j4
 
 **分享前先预览。** 在 Ctrl+Shift+G 的审阅窗口中勾选 1 至 64 条记录，点击 **Preview export…**，选择 Markdown 或 JSON。默认 **Redacted** 会遮盖工作目录和常见敏感信息。**Commands** 只保留经过脱敏的命令和退出码。**Original** 显示原文，允许保存，禁用报告复制。脱敏可能有遗漏，分享前请逐页核对。直接点击 **Export Markdown**、**Export JSON** 或导出整个窗格都会写入原文。
 
+**本地文件。** 点击侧栏 **Files**，或在命令面板搜索 `Browse files`。焦点在文件树内时，Ctrl+L 定位到地址栏，可输入相对路径、绝对路径或 `~/` 下的路径。Alt+左、Alt+右、Alt+上依次为后退、前进、上一级。Alt+Home 回到主目录，F5 刷新，Esc 返回终端。工具栏的文件夹按钮可回到当前终端目录。
+
+右键打开文件菜单。用 Ctrl+Shift+N 新建目录，选中文件行后可用 F2 重命名、Delete 移到回收站、Ctrl+C/X/V 在本窗口内复制、剪切和粘贴。打开 **Select** 可同时操作最多 128 项。从桌面文件管理器拖入本地文件或目录时，确认后才复制。文件树不会覆盖同名目标，批量操作遇错停止，之前成功的操作仍然生效。剪切不支持跨文件系统，复制遇到符号链接或特殊文件时会停止。安全模式下文件树只读。
+
+**Git 差异。** 在非私密本地终端的命令面板搜索 `Git changes`，或点击 Vim 工具栏的 **Git**。输入路径片段，按回车预览。F7 和 Shift+F7 跳到下一处或上一处修改，F5 刷新。**Staged** 比较 HEAD 与暂存区，**Unstaged** 比较暂存区与磁盘原文，未保存的 Vim 编辑不会显示。窗口只读。Block 和 Chat 卡片会按命令的工作目录异步读取分支，切换分支后旧卡片保留之前读到的名称。
+
 用 `temper --ide PATH` 或 Ctrl+Alt+I 打开 Vim 9 时，GTK/Pango 会绘制普通缓冲区的文本、语法颜色和光标。输入和保存仍交给 Vim。可绘制水平和垂直分屏、折叠行、水平滚动及可视模式选区。遇到弹窗或不支持的窗口设置，整个编辑区自动切回 VTE。在 Shell 手动运行 `vim` 不会启用这层绘制。
 
 在 Vim 工具栏里可快速打开文件、搜索整个项目、切换缓冲区和分屏。点击 **Build** 后核对项目目录与命令，再点 **Run build** 启动本地构建。构建时可取消，结束后可从编译消息跳到项目内的文件位置。
+
+在 Vim 普通模式下打开 **Code**。查找定义优先使用 `LspGotoDefinition`，也可使用 Vim 的 tags 文件。悬停文档、引用、格式化和重命名需要 Vim 中已有的 `LspHover`、`LspShowReferences`、`LspFormat` 和 `LspRename` 命令。缺少命令时相应操作不可用。格式化和重命名需再次确认，重命名可能影响多个文件，请在 Vim 中检查插件的修改。
 
 在命令面板中试试 `@within:24h exit:1`、`壁纸：极光`、`Open notebook` 和 `Review and compare command output`。历史与工作流会回填命令，按回车后才执行。若原窗格已关闭、切换或忙碌，工作流会保留已填参数并显示原因。标签筛选支持 `panes:2+ -is:active`、`状态：标记` 等条件。按住 Ctrl 点击终端输出中的本地路径，确认后可按行列预览文件。
 
@@ -87,7 +95,9 @@ make -j4
 
 在本地任务队列中给命令添加验证步骤，逐条审阅并批准后点击启动。**Save list** 按工作目录把命令和验证步骤以明文保存到本机。重新载入后需要再次批准，运行日志与批准状态不会保存。
 
-按 Ctrl+Shift+S 选择主机，可连接交互终端或通过 **Browse files via SFTP** 浏览目录和预览文本。可以单独勾选 OpenSSH 连接复用，再按需开启自动重连。远程主机配置中相应字段为 `multiplex` 和 `reconnect`，默认关闭。重连仅在已观察到的主连接套接字消失且 SSH 异常退出时触发，最多尝试三次，可在倒计时期间取消。重连不会重放输入。可为 `connect_remote_1` 到 `connect_remote_9` 绑定快捷键，直接连接配置中的对应主机。编号按 `[[remote_hosts]]` 原始顺序计算。
+按 Ctrl+Shift+S 选择主机，可连接交互终端或通过 **Browse files via SFTP** 浏览目录和预览最多 256 KiB 的 UTF-8 文本。可以单独勾选 OpenSSH 连接复用，再按需开启自动重连。远程主机配置中相应字段为 `multiplex` 和 `reconnect`，默认关闭。重连仅在已观察到的主连接套接字消失且 SSH 异常退出时触发，最多尝试三次，可在倒计时期间取消。重连不会重放输入。可为 `connect_remote_1` 到 `connect_remote_9` 绑定快捷键，直接连接配置中的对应主机。编号按 `[[remote_hosts]]` 原始顺序计算。
+
+**SFTP 传输。** 在远程目录点击 **Upload…** 选择本地文件，或点击远程文件旁的下载按钮选择本地目录。核对主机和两端路径后确认。一次可传输一个最多 16 MiB 的普通文件，保留原文件名，拒绝覆盖已有文件。中途取消或连接断开可能留下不完整的新文件，重试前请检查目标目录。
 
 新建本地 Shell 默认显示 SIXEL、Kitty 直接传输的图片，以及 OSC 1337 内联 PNG、JPEG、GIF 和短视频。Kitty 图片可分块传输、使用 zlib 压缩、按图像和放置标识定位、裁剪和删除。MP4 与 WebM 静音预览需要 `/usr/bin/ffmpeg`。按 F12 可查看媒体支持情况。在设置里关闭内联媒体或设置 `terminal_media = false` 后，新建窗格直接使用 VTE。
 
@@ -147,7 +157,7 @@ python3 tests/phone_host.py
 python3 tests/shell_agent_host.py
 ```
 
-测试包含真实交互式 Bash、命令历史、配置与恢复、四种 Shell 补全入口、查找与提取、输出比较和导出、笔记本、工作流、壁纸、嵌套分屏、对话库和任务列表。Vim 测试检查语法着色、编辑、保存、中文选区、折叠与多窗口绘制。媒体测试检查图像像素、帧更新、放置和删除。SSH 使用模拟客户端，SFTP 使用本地文件样例，JWM 桌面使用模拟查看器，手机协议可用[真实本地代理](integration/jwm/#用真实本地代理验证)验证。Shared Eva 测试通过私有模拟协调器检查输入隐私、项目绑定、对话、命令状态、撤回和画面像素。使用真实协调器的独立验证命令见[联调说明](docs/shared-eva.zh-CN.md#兼容范围和验证)。Shell Agent 使用只监听本机的模拟接口，检查逐条批准、取消与请求内容。图形测试使用独立的用户目录。
+测试包含真实交互式 Bash、命令历史、配置与恢复、四种 Shell 补全入口、查找与提取、输出比较和导出、笔记本、工作流、壁纸、嵌套分屏、对话库和任务列表。Vim 测试检查语法着色、编辑、保存、中文选区、折叠与多窗口绘制。媒体测试检查图像像素、帧更新、放置和删除。文件树测试覆盖导航、批量操作、拖入确认与取消。Git 测试在临时仓库检查分支、差异和索引不变。常规 Vim 测试使用真实 tags 和模拟插件命令。另用 Vim 9.1、[yegappan/lsp](https://github.com/yegappan/lsp) 和 clangd 19 从 Code 菜单验证过定义跳转、重命名与格式化。常规 SSH 测试使用模拟客户端，SFTP 使用本地文件样例。另在本机回环地址使用 OpenSSH 和 GVfs 验证过连接复用及 SFTP 二进制文件往返。JWM 桌面使用模拟查看器，手机协议可用[真实本地代理](integration/jwm/#用真实本地代理验证)验证。Shared Eva 测试通过私有模拟协调器检查输入隐私、项目绑定、对话、命令状态、撤回和画面像素。使用真实协调器的独立验证命令见[联调说明](docs/shared-eva.zh-CN.md#兼容范围和验证)。Shell Agent 使用只监听本机的模拟接口，检查逐条批准、取消与请求内容。图形测试使用独立的用户目录。
 
 ## 许可证
 

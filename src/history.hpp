@@ -15,6 +15,8 @@ struct Block {
     bool pinned = false;
     // This follows the record even after the tab leaves private mode.
     bool private_record = false;
+    // One local HEAD observation after completion, never written to history.
+    std::string branch{};
 };
 
 bool is_interrupted(int status);

@@ -3,6 +3,8 @@
 #include "block_menu.hpp"
 #include "diagnostics.hpp"
 #include "eva_ui.hpp"
+#include "git_changes.hpp"
+#include "gitbar.hpp"
 #include "key_aliases.hpp"
 #include "managed.hpp"
 #include "notebook.hpp"
@@ -193,6 +195,7 @@ void Window::setup_commands() {
     bind("toggle_tab_privacy", "Toggle private title · 私密标题", "", [this] {
         for (auto &p : current->panes) {
             p->term->mark_running_private();
+            set_card_branch_privacy(p.get(), !current->privacy);
             g_object_set_data(G_OBJECT(p->root), "temper-last-clear", nullptr);
             clear_block_selection(p.get());
         }
@@ -226,7 +229,7 @@ void Window::setup_commands() {
     });
     bind("open_files", "Browse files · 文件浏览器", "", [this] {
         visible(sidebar, true);
-        sidebar_files(true);
+        sidebar_files(true, true);
     });
     bind("toggle_settings", "Settings · 设置", "Ctrl+Shift+O", [this] { settings(); });
     bind("reload_config", "Reload configuration · 重载配置", "Ctrl+Shift+R", [this] { reload(); });
@@ -350,6 +353,12 @@ void Window::setup_commands() {
             workflows(win, "", workflow_target(active()->term, [this] {
                           return !launch.safe && !closing && has(active()) ? active() : nullptr;
                       }));
+        });
+        bind("open_git_changes", "Git changes · 查看 Git 差异", "", [this] {
+            auto *p = active();
+            if (!has(p) || current->privacy || (p->external && !p->vim_ide))
+                return notify("Choose a non-private local shell or Vim editor");
+            git_changes(win, cwd());
         });
         bind("open_vim9_ide", "Open Vim · 编辑器", "Ctrl+Alt+I",
              [this] { new_tab("shell", cwd(), {"vim"}); });
@@ -476,6 +485,15 @@ bool Window::key(guint keyval, guint code, GdkModifierType state) {
     }
     if (gtk_window_get_focus(win) && gtk_widget_is_ancestor(gtk_window_get_focus(win), filter)) {
         if (keyval == GDK_KEY_Escape) {
+            gtk_widget_grab_focus(active()->term->widget());
+            return true;
+        }
+        return false;
+    }
+    // Leave local file navigation, text editing and selection to the sidebar.
+    // In particular, a Delete or paste here must never affect the terminal.
+    if (auto *w = gtk_window_get_focus(win); w && gtk_widget_is_ancestor(w, filebox)) {
+        if (keyval == GDK_KEY_Escape && !gtk_widget_get_ancestor(w, GTK_TYPE_POPOVER)) {
             gtk_widget_grab_focus(active()->term->widget());
             return true;
         }

@@ -1,4 +1,5 @@
 #include "files.hpp"
+#include "git_changes.hpp"
 #include "ide.hpp"
 #include "links.hpp"
 #include "media.hpp"
@@ -105,8 +106,18 @@ Pane *Window::make_pane(Tab *tab, string mode, string dir, Strings args) {
     gtk_paned_set_resize_end_child(GTK_PANED(p->divider), false);
     gtk_paned_set_shrink_end_child(GTK_PANED(p->divider), false);
     p->term = make_shared<Terminal>();
-    if (!launch.safe && !args.empty() && args.front() == "vim")
-        gtk_box_insert_child_after(GTK_BOX(p->root), ide_toolbar(p->term, win), p->nav);
+    p->vim_ide = !launch.safe && !args.empty() && args.front() == "vim";
+    if (p->vim_ide) {
+        auto *toolbar = ide_toolbar(p->term, win, [this, p, weak = weak_ptr(p->term)] {
+            auto owner = weak.lock();
+            if (!owner || !has(p) || p->term != owner)
+                return;
+            if (p->tab->privacy)
+                return notify("Git changes are hidden in private tabs");
+            git_changes(win, owner->cwd());
+        });
+        gtk_box_insert_child_after(GTK_BOX(p->root), toolbar, p->nav);
+    }
     auto *v = expand(p->term->widget(), true);
     // Draw the theme background behind the VTE glyph layer. Keeping it
     // separate leaves selected cells and applications' ANSI colors opaque.
@@ -128,7 +139,7 @@ Pane *Window::make_pane(Tab *tab, string mode, string dir, Strings args) {
         this, nullptr);
     gtk_overlay_set_child(surface, base);
     gtk_overlay_add_overlay(surface, v);
-    if (!launch.safe && !args.empty() && args.front() == "vim" && (args.size() == 1 || args[1] == "--"))
+    if (p->vim_ide && (args.size() == 1 || args[1] == "--"))
         ide_native(p->term, surface, args);
     if (!launch.safe && cfg.terminal_media && !p->external)
         attach_media(p->term->vte, surface);
@@ -547,18 +558,40 @@ void Window::refresh_tabs() {
         add(top, icon("list-add-symbolic", "New tab", [this] { new_tab(); }));
     gtk_window_set_title(win, (current->title() + " — Temper").c_str());
 }
-void Window::sidebar_files(bool show) {
+void Window::sidebar_files(bool show, bool focus_path) {
     visible(side_tabs, !show);
     visible(filebox, show);
-    clear(filebox);
-    if (show && current)
-        add(filebox, files_panel(
-                         cwd(), [this](string dir) { new_tab({}, dir); },
-                         [this](string file) {
-                             if (closing || launch.safe || !active() || active()->external)
-                                 return false;
-                             notebook(win, cwd(), std::move(file), cfg.shell);
-                             return true;
-                         }));
+    if (!show || !current)
+        return;
+    const auto here = [this]() -> string {
+        return !closing && active() && !current->privacy && (!active()->external || active()->vim_ide) ? cwd()
+                                                                                                       : "";
+    };
+    auto *panel = gtk_widget_get_first_child(filebox);
+    if (panel) {
+        follow_files(panel, here());
+    } else {
+        auto directory = here();
+        panel = add(filebox, files_panel(
+                                 directory.empty() ? g_get_home_dir() : directory,
+                                 [this](string dir) {
+                                     if (!closing)
+                                         new_tab({}, dir);
+                                 },
+                                 [this](string file) {
+                                     if (closing || launch.safe || !active() || active()->external)
+                                         return false;
+                                     notebook(win, cwd(), std::move(file), cfg.shell);
+                                     return true;
+                                 },
+                                 here, !launch.safe,
+                                 [this](string path) {
+                                     if (!closing && !launch.safe)
+                                         new_tab("shell", filesystem::path(path).parent_path(),
+                                                 {"vim", "--", path});
+                                 }));
+    }
+    if (focus_path)
+        focus_file_location(panel);
 }
 } // namespace temper
