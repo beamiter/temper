@@ -1,0 +1,274 @@
+#include "window.hpp"
+#include "review.hpp"
+
+#include <algorithm>
+#include <utility>
+
+namespace temper {
+namespace {
+using namespace ui;
+using std::string;
+using std::to_string;
+
+bool cards(const Pane* p) { return p->mode == "chat" || p->mode == "block"; }
+
+GtkAdjustment* scroll_offset(Pane* p) {
+    return cards(p) ? gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(p->feed))
+                    : gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(p->term->vte));
+}
+
+bool reading(Pane* p) {
+    auto* a = scroll_offset(p);
+    return p->index >= 0 || (a && gtk_adjustment_get_value(a) +
+        gtk_adjustment_get_page_size(a) + .5 < gtk_adjustment_get_upper(a));
+}
+
+string duration(const Block& b) {
+    if (b.duration_ms < 1000) return to_string(b.duration_ms) + " ms";
+    return to_string(b.duration_ms/1000) + "." + to_string(b.duration_ms%1000/100) + " s";
+}
+
+string outcome(const Block& b) {
+    if (b.status == 0) return "OK";
+    if (b.status < 0) return "Unknown";
+    if (is_interrupted(b.status)) return "Stopped";
+    return "Exit " + to_string(b.status);
+}
+
+void update_info(Pane* p) {
+    string info = reading(p) ? "Reading history" : "Live";
+    if (p->index >= 0 && p->index < int(p->blocks.size())) {
+        const auto& b = p->blocks[p->index];
+        info += "   " + to_string(p->index + 1) + "/" + to_string(p->blocks.size()) + "   " + b.command;
+    } else if (p->running) {
+        info += "   Running";
+    } else if (!p->blocks.empty()) {
+        info += "   " + to_string(p->blocks.size()) + (p->blocks.size()==1?" command":" commands");
+    }
+    if (p->unread) info = to_string(p->unread) + " unread   ·   " + info;
+    if (info != gtk_label_get_text(GTK_LABEL(p->info)))
+        gtk_label_set_text(GTK_LABEL(p->info), info.c_str());
+    gtk_widget_set_tooltip_text(p->live, "Return to live");
+}
+
+void mark_selection(Pane* p) {
+    int i = 0;
+    for (auto* w = gtk_widget_get_first_child(p->list); w; w = gtk_widget_get_next_sibling(w), ++i) {
+        if (i == p->index) gtk_widget_add_css_class(w, "selected");
+        else gtk_widget_remove_css_class(w, "selected");
+    }
+}
+
+void jump(Pane* p) {
+    auto* a = scroll_offset(p);
+    if (!a) return;
+    if (p->index < 0) {
+        gtk_adjustment_set_value(a, gtk_adjustment_get_upper(a));
+    } else if (cards(p)) {
+        auto* w = gtk_widget_get_first_child(p->list);
+        for (int i = 0; w && i < p->index; ++i) w = gtk_widget_get_next_sibling(w);
+        graphene_rect_t bounds;
+        if (w && gtk_widget_compute_bounds(w, p->list, &bounds))
+            gtk_adjustment_set_value(a, bounds.origin.y);
+    } else if (p->index < int(p->rows.size()) && p->rows[p->index] >= 1) {
+        gtk_adjustment_set_value(a, p->rows[p->index] - 1);
+    }
+}
+
+// A card only displays a preview. Review and Copy retain the original text.
+string preview(const Block& b) {
+    if (!b.output_available) return "No output snapshot available";
+    const auto& s = b.output;
+    size_t n = 0;
+    int lines = 0;
+    while (n < s.size() && n < 4096 && lines < 24)
+        if (s[n++] == '\n') ++lines;
+    if (n < s.size()) {
+        while (n && (static_cast<unsigned char>(s[n]) & 0xc0) == 0x80) --n;
+        return s.substr(0, n) + "\n… Open Review for retained output";
+    }
+    return s;
+}
+} // namespace
+
+void Window::complete(Pane* p, Block b, long first) {
+    if (!has(p)) return;
+    p->running = p->term->busy();
+    if (b.command.empty()) {
+        layout(p);
+        return;
+    }
+    const bool follow = !reading(p);
+    if (!follow) ++p->unread;
+    else p->unread = 0;
+    if (cfg.command_history_enabled && !launch.safe && !p->tab->privacy)
+        History(cfg.command_history_path).append(b);
+    if (cfg.notify_long_blocks && b.duration_ms >= cfg.notify_long_block_threshold_ms &&
+        (!gtk_window_is_active(win) || active() != p) && !launch.safe &&
+        g_application_get_dbus_connection(G_APPLICATION(app))) {
+        auto* n = g_notification_new("Temper · Command finished");
+        auto message = outcome(b) + "   ·   " + duration(b);
+        g_notification_set_body(n, message.c_str());
+        g_application_send_notification(G_APPLICATION(app), nullptr, n);
+        g_object_unref(n);
+    }
+
+    p->blocks.push_back(std::move(b));
+    p->rows.push_back(first);
+    // Bound widgets and output separately. Long outputs must not multiply
+    // into hundreds of megabytes per pane, even with a large custom count.
+    constexpr size_t max_bytes = 16 * 1024 * 1024;
+    const size_t count_limit = std::clamp(cfg.max_visible_blocks, 1, 1024);
+    size_t keep = 0, bytes = 0;
+    for (auto i = p->blocks.rbegin(); i != p->blocks.rend() && keep < count_limit; ++i) {
+        bytes += i->command.size() + i->cwd.size() + i->output.size();
+        if (keep && bytes > max_bytes) break;
+        ++keep;
+    }
+    size_t remove = p->blocks.size() - keep;
+    if (remove) {
+        p->blocks.erase(p->blocks.begin(), p->blocks.begin() + remove);
+        p->rows.erase(p->rows.begin(), p->rows.begin() + remove);
+        p->index = std::max(-1, p->index - int(remove));
+        for (size_t i = 0; i < remove; ++i) {
+            auto* card = gtk_widget_get_first_child(p->list);
+            if (!card) break;
+            gtk_box_remove(GTK_BOX(p->list), card);
+        }
+    }
+    if (cards(p)) place_card(p);
+    layout(p);
+    if (cards(p) && (follow || (remove && p->index >= 0))) {
+        // GTK must allocate the new card before the upper scroll bound changes.
+        later([this,p,expected=p->index,weak=std::weak_ptr(p->term)] {
+            auto owner = weak.lock();
+            if (owner && has(p) && p->term == owner && p->index == expected) {
+                jump(p);
+                update_info(p);
+            }
+        }, 45);
+    }
+    if (active() == p) status_line();
+}
+
+void Window::navigate(Pane* p, int index) {
+    if (!has(p)) return;
+    focus(p);
+    if (index < 0 || index >= int(p->blocks.size())) {
+        p->index = -1;
+        p->unread = 0;
+    } else {
+        p->index = index;
+        if (!cards(p) && (p->rows[index] < 1 ||
+            p->rows[index] - 1 < gtk_adjustment_get_lower(scroll_offset(p))))
+            notify("Position no longer available. Open Review for the snapshot.");
+    }
+    mark_selection(p);
+    jump(p);
+    update_info(p);
+}
+
+void Window::browse(Pane* p, int selected) {
+    if (!has(p)) return;
+    if (p->blocks.empty()) {
+        notify("No finished commands in this pane");
+        return;
+    }
+    review(win, p->blocks, selected, [this,p,weak=std::weak_ptr(p->term)](string command) {
+        auto owner = weak.lock();
+        if (!owner || !has(p) || p->term != owner || active() != p || p->term->busy() ||
+            !safe_history_text(command)) {
+            notify("Return to an idle shell to reinput a command");
+            return;
+        }
+        navigate(p, -1);
+        owner->paste(command);
+    });
+}
+
+void Window::place_card(Pane* p) {
+    const auto& b = p->blocks.back();
+    const bool chat = p->mode == "chat";
+    auto* card = add(p->list, styled(column(4), "card"));
+    auto* head = add(card, row(4));
+    // Resolve IDs on demand because retention may renumber the list.
+    auto find = [this,p,id=b.id,weak=std::weak_ptr(p->term)]() -> int {
+        auto owner = weak.lock();
+        if (!owner || !has(p) || p->term != owner) return -1;
+        auto it = std::find_if(p->blocks.begin(),p->blocks.end(),[id](const Block& x){ return x.id == id; });
+        return it == p->blocks.end() ? -1 : int(it - p->blocks.begin());
+    };
+    auto* title = add(head, expand(styled(button("",[this,p,find] {
+        if (int i = find(); i >= 0) navigate(p, i);
+    }, "Select command"), chat ? "bubble" : "flat")));
+    auto* text = label(b.command, "monospace");
+    gtk_label_set_single_line_mode(GTK_LABEL(text), true);
+    gtk_label_set_xalign(GTK_LABEL(text), chat ? 1.f : 0.f);
+    gtk_button_set_child(GTK_BUTTON(title), text);
+    add(head, styled(label(outcome(b), b.status == 0 ? "good" : is_failure(b.status) ? "bad" : "muted"),"caption"));
+    add(head, label(duration(b), "caption"));
+    add(head, icon("edit-copy-symbolic", "Copy command", [this,p,find] {
+        if (int i = find(); i >= 0) copy(p->root,p->blocks[i].command);
+    }));
+    add(head, icon("edit-redo-symbolic", "Reinput without executing", [this,p,find] {
+        int i = find();
+        if (i < 0) return;
+        const auto& cmd = p->blocks[i].command;
+        if (p->term->busy() || !safe_history_text(cmd)) {
+            notify("Only single-line commands can be inserted into an idle shell");
+            return;
+        }
+        navigate(p, -1);
+        p->term->paste(cmd);
+    }));
+    add(head, icon("document-open-symbolic", "Review, compare and export", [this,p,find] {
+        if (int i = find(); i >= 0) { focus(p); browse(p, i); }
+    }));
+    if (b.output.empty() && b.output_available) return;
+    if (b.output_available) {
+        add(head, icon("edit-paste-symbolic", "Copy output", [p,find] {
+            if (int i = find(); i >= 0) copy(p->root, p->blocks[i].output);
+        }));
+    }
+    auto* out = add(card, styled(label(preview(b), b.output_available ? "monospace" : "muted"),"caption"));
+    gtk_label_set_ellipsize(GTK_LABEL(out), PANGO_ELLIPSIZE_NONE);
+    gtk_label_set_wrap(GTK_LABEL(out),true);
+    gtk_label_set_wrap_mode(GTK_LABEL(out),PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_selectable(GTK_LABEL(out),true);
+    gtk_label_set_max_width_chars(GTK_LABEL(out),120);
+    add(head, icon("view-more-symbolic","Collapse or expand output",[out] {
+        visible(out,!gtk_widget_get_visible(out));
+    }));
+}
+
+void Window::layout(Pane* p) {
+    // Follow native wheel and scrollbar movement as well as commands.
+    if (auto* a = scroll_offset(p); a && !g_object_get_data(G_OBJECT(a), "temper-reading")) {
+        g_object_set_data(G_OBJECT(a), "temper-reading", GINT_TO_POINTER(1));
+        auto* listener = new Action([this,p,weak=std::weak_ptr(p->term)] {
+            auto owner = weak.lock();
+            if (!owner || !has(p) || p->term != owner) return;
+            if (!reading(p)) p->unread = 0;
+            update_info(p);
+        });
+        g_signal_connect_data(a, "value-changed", G_CALLBACK(+[](GtkAdjustment*,gpointer data) {
+            (*static_cast<Action*>(data))();
+        }), listener, [](gpointer data,GClosure*) { delete static_cast<Action*>(data); }, G_CONNECT_DEFAULT);
+    }
+    const bool show_cards = cards(p) && !p->blocks.empty() && !p->running;
+    visible(p->nav, p->mode != "shell");
+    const bool was_visible = gtk_widget_get_visible(p->feed);
+    visible(p->feed, show_cards);
+    if (show_cards) {
+        auto* divider = GTK_PANED(p->divider);
+        gtk_paned_set_resize_start_child(divider,true);
+        gtk_paned_set_resize_end_child(divider,false);
+        int height = gtk_widget_get_height(p->divider);
+        if (height > 0 && !was_visible && p->blocks.size() == 1) {
+            int dock = std::max(70L, 4 * vte_terminal_get_char_height(p->term->vte) + 12);
+            gtk_paned_set_position(divider, std::max(height / 2, height - dock));
+        }
+    }
+    update_info(p);
+}
+} // namespace temper

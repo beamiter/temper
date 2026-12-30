@@ -1,5 +1,6 @@
 #pragma once
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -18,11 +19,16 @@ struct Config {
     bool ai_enabled = true, ai_share_command_context = false, eva_companion_enabled = true;
     std::map<std::string, std::string> keybindings;
 };
+struct RestoreRequest;
 struct Launch {
     std::string config, mode, cwd;
     bool safe = false, restore = true, session = true, ide = false;
     std::vector<std::string> command;
+    std::shared_ptr<RestoreRequest> request;
 };
+int list_windows(bool ids, bool json);
+int inspect_window(unsigned id, bool json, bool layouts);
+std::shared_ptr<RestoreRequest> request_window(unsigned id, unsigned tab);
 std::string state_dir();
 Config load_config(const std::string& path);
 void save_config(const std::string& path, const Config& config);

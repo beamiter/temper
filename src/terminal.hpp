@@ -31,7 +31,7 @@ public:
 private:
     void consume();
     void event(const std::vector<std::string>& fields);
-    void finish(Block block, long first, unsigned sequence);
+    void finish(Block block, long first, unsigned sequence, unsigned attempts=0);
     std::string buffer_, cwd_, command_, before_;
     int pipe_ = -1, pid_ = 0;
     bool explicit_command_ = false;

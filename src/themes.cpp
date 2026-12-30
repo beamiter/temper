@@ -121,6 +121,7 @@ void Terminal::apply(const Config& config) {
     std::array<GdkRGBA, 16> colors;
     std::ranges::transform(palette.ansi, colors.begin(), rgb);
     vte_terminal_set_colors(vte, &fg, &bg, colors.data(), colors.size());
+    vte_terminal_set_color_background(vte, &bg);
     vte_terminal_set_color_cursor(vte, &cursor);
     vte_terminal_set_color_cursor_foreground(vte, &cursor_text);
     vte_terminal_set_scrollback_lines(vte, config.scrollback);

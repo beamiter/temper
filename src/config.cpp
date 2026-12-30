@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -230,6 +231,12 @@ Options
   -e, --execute, --           Use all remaining arguments for the child
       --mode MODE             shell (vte), block, unified or chat
       --no-restore            Skip workspace restore
+      --restore-window ID     Restore only this saved window
+      --restore-tab N         Focus tab N (1-based) in the requested window
+      --list-windows [--json | --ids]
+                              List available saved windows, newest first
+      --inspect-window ID [--json [--layouts]]
+                              Show pane counts and optional anonymous layouts
       --safe-mode             Start an isolated shell
       --doctor [--json]       Check configuration, shell and display
       --check-config [PATH] [--json]
@@ -238,6 +245,7 @@ Options
       --init-config           Create a new config without replacing a file
       --print-default-config  Print the default settings
       --restore-config-backup Restore the newest valid backup
+      --generate-completion SH   Print completions for bash, zsh, fish or pwsh
       --shell-integration bash
                               Print the Bash integration
   -h, --help                  Show this help
@@ -299,6 +307,14 @@ int parse_cli(int argc, char** argv, Launch& launch) try {
         : (fs::path(g_get_user_config_dir()) / "temper/config.toml").string();
     bool json = false, explicit_config = false;
     std::string utility, check_path;
+    bool ids = false, layouts = false;
+    unsigned inspect_id = 0, restore_id = 0, restore_tab = 0;
+    auto number = [](const std::string& s, unsigned& dest) {
+        if (dest) throw Error("duplicate window ID or tab index");
+        auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), dest);
+        if (ec != std::errc{} || end != s.data() + s.size() || !dest || s.front() == '0')
+            throw Error("expected a positive decimal window ID or tab number");
+    };
     auto set_utility = [&](const std::string& name) {
         if (!utility.empty()) throw Error("select one utility only");
         utility = name;
@@ -333,6 +349,14 @@ int parse_cli(int argc, char** argv, Launch& launch) try {
         } else if (arg == "--" && launch.ide && i == 2 && argc == 4) launch.cwd = argv[++i];
         else if (arg == "--safe-mode") launch.safe = true;
         else if (arg == "--no-restore") launch.restore = false;
+        else if (flag == "--restore-window") number(value(), restore_id);
+        else if (flag == "--restore-tab") number(value(), restore_tab);
+        else if (arg == "--list-windows") set_utility(arg);
+        else if (flag == "--inspect-window") {
+            set_utility(flag);
+            number(value(), inspect_id);
+        } else if (arg == "--layouts") layouts = true;
+        else if (arg == "--ids") ids = true;
         else if (arg == "-e" || arg == "--execute" || arg == "--") {
             if (i+1 >= argc || !*argv[i+1]) throw Error("missing child command");
             launch.command.assign(argv+i+1, argv+argc);
@@ -347,12 +371,22 @@ int parse_cli(int argc, char** argv, Launch& launch) try {
         else if (!launch.cwd.empty()) throw Error("only one directory may be specified");
         else launch.cwd = arg;
     }
-    if (json && utility != "--doctor" && utility != "--check-config")
-        throw Error("--json requires --doctor or --check-config");
+    if (json && utility != "--doctor" && utility != "--check-config" &&
+        utility != "--list-windows" && !inspect_id) throw Error("--json requires a reporting utility");
+    if (ids && (utility != "--list-windows" || json))
+        throw Error("--ids requires --list-windows without --json");
+    if (layouts && !(json && inspect_id))
+        throw Error("--layouts requires --inspect-window ID --json");
+    if (restore_tab && !restore_id) throw Error("--restore-tab requires --restore-window ID");
+    if (restore_id && (!utility.empty() || launch.safe || launch.ide || !launch.restore ||
+                       !launch.cwd.empty() || !launch.command.empty()))
+        throw Error("incompatible options with --restore-window");
     if (!utility.empty()) {
         if (utility == "--check-config" && check_path.empty()) check_path.swap(launch.cwd);
         if (launch.safe || launch.ide || !launch.restore || !launch.mode.empty() || !launch.cwd.empty())
             throw Error("launch options cannot accompany a utility");
+        if (utility == "--list-windows") return list_windows(ids, json);
+        if (inspect_id) return inspect_window(inspect_id, json, layouts);
         if (utility == "--help" || utility == "-h") std::cout << help;
         else if (utility == "--version" || utility == "-V") std::cout << "temper 0.1.0\n";
         else if (utility == "--config-path" || utility == "--print-config-path") std::cout << launch.config << '\n';
@@ -381,6 +415,7 @@ int parse_cli(int argc, char** argv, Launch& launch) try {
         }
     }
     if (!fs::is_directory(launch.cwd)) throw Error("working directory unavailable");
+    if (restore_id) launch.request = request_window(restore_id, restore_tab);
     return -1;
 } catch (const fs::filesystem_error&) {
     std::cerr << "temper: file or directory unavailable\n";

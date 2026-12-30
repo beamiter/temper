@@ -1,0 +1,102 @@
+#pragma once
+#include "terminal.hpp"
+#include "ui.hpp"
+#include <map>
+#include <set>
+#include <filesystem>
+
+namespace temper {
+using Strings = std::vector<std::string>;
+struct Tab;
+struct Pane {
+    Tab* tab = nullptr;
+    std::shared_ptr<Terminal> term;
+    GtkWidget *root{}, *nav{}, *list{}, *feed{}, *divider{}, *info{}, *live{}, *title{}, *header{};
+    std::vector<Block> blocks;
+    std::vector<long> rows;
+    std::string mode;
+    int index = -1, unread = 0;
+    bool running=false, external=false;
+};
+struct Tab {
+    std::string custom;
+    GtkWidget* page{};
+    bool pinned=false, marked=false, privacy=false, bell=false, zoom=false;
+    std::vector<std::unique_ptr<Pane>> panes;
+    Pane* current{};
+    std::string title() const;
+};
+struct Command {
+    std::string id, title, keys;
+    ui::Action run;
+};
+
+class Window {
+public:
+    Window(GtkApplication*, Launch launch);
+    ~Window();
+private:
+    Launch launch;
+    Config cfg;
+    GtkWindow* win{};
+    GtkWidget *bar{}, *sidebar{}, *stack{}, *workspace{}, *tabs{}, *top{}, *filter{}, *footer{},
+              *filebox{}, *side_tabs{}, *status{}, *wall{}, *brand{}, *eva_button{}, *toast{}, *welcome{};
+    GtkApplication* app{};
+    std::vector<std::unique_ptr<Tab>> groups;
+    std::vector<Command> commands;
+    std::map<std::pair<guint,guint>,ui::Action> shortcuts;
+    Tab *current{}, *previous{};
+    std::string tab_query;
+    bool closing=false, dirty=false;
+    guint timer{}, motion{};
+    gint64 notice_until{}, last_tick{};
+    double seconds=0, mouse_x=-1, mouse_y=-1;
+    std::filesystem::file_time_type mtime{};
+    Pane* active() const { return current ? current->current : nullptr; }
+    std::string cwd() const;
+    void build();
+    void new_tab(std::string mode={}, std::string dir={}, Strings command={});
+    Pane* make_pane(Tab*,std::string mode,std::string dir,Strings args);
+    Tab* make_tab();
+    void split(GtkOrientation);
+    void insert(GtkWidget* original,GtkWidget* extra,GtkOrientation orientation);
+    void detach(Pane*);
+    void move_pane();
+    void zoom();
+    void direction(bool vertical,int delta,bool resize);
+    void close(Pane* p,bool force=false);
+    void close_tab(Tab* tab);
+    bool has(Pane* p) const;
+    void focus(Pane* p,bool grab=true);
+    void cycle(int delta,int number=0);
+    bool matches(Tab*,bool cycling=false) const;
+    void refresh_tabs();
+    void status_line();
+    void sidebar_files(bool show);
+    void rename();
+    void notify(std::string text);
+    void confirm(std::string text,ui::Action callback);
+    void complete(Pane*,Block,long);
+    void navigate(Pane*,int index);
+    void browse(Pane*,int selected);
+    void place_card(Pane*);
+    void layout(Pane*);
+    void setup_commands();
+    bool key(guint keyval, GdkModifierType state);
+    void palette(std::string query={});
+    void settings();
+    void search();
+    void ssh();
+    void ai(std::string query={});
+    void show_welcome();
+    void show_eva();
+    void save_session();
+    bool restore();
+    void apply();
+    void reload();
+    void save();
+    void tick();
+    void animate();
+    void background();
+};
+}

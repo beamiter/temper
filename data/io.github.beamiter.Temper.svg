@@ -1,0 +1,31 @@
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>Temper</title>
+  <defs>
+    <linearGradient id="case" x1="0" y1="0" x2="0.4" y2="1">
+      <stop stop-color="#344e71"/>
+      <stop offset="1" stop-color="#111b2e"/>
+    </linearGradient>
+    <linearGradient id="steel" x1="0" y1=".9" x2=".18" y2=".1">
+      <stop stop-color="#ec5c2f"/>
+      <stop offset=".65" stop-color="#ffac52"/>
+      <stop offset="1" stop-color="#ffe7a8"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#ff8037" stop-opacity=".33"/>
+      <stop offset="1" stop-color="#ff8037" stop-opacity="0"/>
+    </radialGradient>
+    <path id="shape" d="M64 5C110 5 122 13 122 61S110 117 64 117 6 109 6 61 18 5 64 5Z"/>
+    <path id="prompt" d="M32 35 55 56 32 77" stroke-width="12" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+    <path id="anvil" d="M57 75Q57 73 59 73H103C103 80 96 85 88 86Q85 92 92 95V98H64V95Q71 92 68 86H64L57 80Z"/>
+  </defs>
+  <use xlink:href="#shape" y="5" fill="#080d1a"/>
+  <use xlink:href="#shape" fill="url(#case)" stroke="#465e7f" stroke-width="1.5"/>
+  <ellipse cx="79" cy="74" rx="43" ry="36" fill="url(#glow)"/>
+  <use xlink:href="#prompt" y="3" stroke="#762e29"/>
+  <use xlink:href="#prompt" stroke="url(#steel)"/>
+  <use xlink:href="#anvil" y="2.5" fill="#9d3725"/>
+  <use xlink:href="#anvil" fill="url(#steel)"/>
+  <path d="M59 74H102" stroke="#ffefaf" stroke-width="2"/>
+  <path d="M82 57 88 43 94 46 85 59Z" fill="#ffc562"/>
+  <path d="M72 56 67 48 71 46 75 55ZM93 64 102 58 104 63 94 67Z" fill="#ff9756"/>
+</svg>

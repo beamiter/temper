@@ -166,9 +166,17 @@ void Terminal::event(const vector<string>& fields) {
     first_=-1;
 }
 
-void Terminal::finish(Block block,long first,unsigned sequence) {
+void Terminal::finish(Block block,long first,unsigned sequence,unsigned attempts) {
     long row;
     vte_terminal_get_cursor_position(vte,nullptr,&row);
+    // VTE may still be parsing the PTY when the separate metadata pipe
+    // becomes readable. Wait for the input row to reach the display.
+    if (sequence == sequence_ && first >= 0 && row < first && attempts < 8) {
+        ui::later([weak=weak_from_this(), first, sequence, attempts, b=std::move(block)]() mutable {
+            if(auto t=weak.lock()) t->finish(std::move(b), first, sequence, attempts+1);
+        }, 40);
+        return;
+    }
     block.id=sequence;
     block.output_available=first>=0 && sequence==sequence_ && row>=first;
     if(first>=0 && row>first && sequence==sequence_) {

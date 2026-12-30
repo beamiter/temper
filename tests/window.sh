@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Run under Xvfb. Use a new home to exercise PTY input and restoration
+# without touching an existing user's shells, profiles or history.
+set -euo pipefail
+bin=$(realpath "${1:-build/temper}")
+export HOME
+HOME=$(mktemp -d)
+export XDG_STATE_HOME="$HOME/state" XDG_CONFIG_HOME="$HOME/config" XDG_DATA_HOME="$HOME/data"
+export GTK_A11Y=none G_DEBUG=fatal-criticals
+unset TEMPER_CONFIG
+log="$HOME/gtk.log"
+pid=
+cleanup() {
+    if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; fi
+    if [[ -s "$log" ]]; then cat "$log" >&2; fi
+    rm -rf -- "$HOME"
+}
+trap cleanup EXIT
+cd "$HOME"
+printf 'PS1="test $ "\n' > .bashrc
+mkdir -p "$XDG_CONFIG_HOME/temper"
+printf 'show_welcome_on_startup = false\nwallpaper_animation = false\n' > "$XDG_CONFIG_HOME/temper/config.toml"
+start() {
+    "$bin" "$@" >>"$log" 2>&1 &
+    pid=$!
+    local wid
+    wid=$(timeout 20 xdotool search --onlyvisible --sync --pid "$pid" --name 'Temper' | head -1)
+    xdotool windowfocus --sync "$wid"
+    sleep .6
+}
+key() { xdotool key --clearmodifiers "$1"; sleep .25; }
+command_line() { xdotool type --delay 24 -- "$1"; key Return; }
+wait_for() {
+    for i in {1..100}; do
+        if [[ -f "$2" ]] && grep -qF -- "$1" "$2"; then return; fi
+        sleep .1
+    done
+    echo "Missing $1 in $2" >&2
+    exit 1
+}
+history="$XDG_STATE_HOME/temper/history.jsonl"
+state="$XDG_STATE_HOME/temper/windows/1.ini"
+start --mode block
+command_line 'export TEMPER_PTY_CHECK=preserved'
+wait_for 'export TEMPER_PTY_CHECK' "$history"
+key ctrl+shift+e
+command_line 'false'
+wait_for '"exit_code":1' "$history"
+key ctrl+shift+d
+wait_for '[Node 5]' "$state"
+key ctrl+shift+z
+wait_for 'zoom=true' "$state"
+key ctrl+shift+z
+key ctrl+shift+w
+key ctrl+shift+1
+wait_for 'tabs=2' "$state"
+key ctrl+1
+command_line 'echo "$TEMPER_PTY_CHECK" > proof'
+wait_for 'preserved' proof
+key ctrl+shift+w
+key ctrl+shift+w
+wait "$pid"
+pid=
+start
+command_line 'echo restored > proof'
+wait_for 'restored' proof
+key ctrl+shift+w
+wait "$pid"
+pid=
+if grep -E 'CRITICAL|assertion.*failed' "$log"; then exit 1; fi
+echo 'GTK window, nested splits, PTY preservation and shell launch passed'

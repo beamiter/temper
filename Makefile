@@ -1,6 +1,6 @@
 CXX ?= g++
 PREFIX ?= /usr/local
-PKGS = vte-2.91-gtk4 gtk4 tomlplusplus json-glib-1.0 yaml-0.1 libcurl
+PKGS = vte-2.91-gtk4 gtk4 tomlplusplus json-glib-1.0 yaml-0.1 libcurl libgit2
 CPPFLAGS += -Isrc $(shell pkg-config --cflags $(PKGS))
 CXXFLAGS ?= -O2 -g
 CXXFLAGS += -std=c++20 -Wall -Wextra -Wpedantic -MMD -MP
@@ -25,8 +25,15 @@ install: all
 	install -Dm755 build/temper "$(DESTDIR)$(PREFIX)/bin/temper"
 	install -Dm644 data/io.github.beamiter.Temper.desktop "$(DESTDIR)$(PREFIX)/share/applications/io.github.beamiter.Temper.desktop"
 	install -Dm644 data/io.github.beamiter.Temper.svg "$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/io.github.beamiter.Temper.svg"
+	install -Dm644 data/io.github.beamiter.Temper.metainfo.xml "$(DESTDIR)$(PREFIX)/share/metainfo/io.github.beamiter.Temper.metainfo.xml"
+	install -d "$(DESTDIR)$(PREFIX)/share/temper/workflows"
+	install -m644 data/workflows/*.yaml "$(DESTDIR)$(PREFIX)/share/temper/workflows/"
 clean:
 	$(RM) -r build
 -include $(wildcard build/*.d)
 .SECONDARY:
 .PHONY: all check install clean
+
+check-gui: all
+	xvfb-run -a tests/window.sh
+.PHONY: check-gui

@@ -1,0 +1,33 @@
+[Desktop Entry]
+Type=Application
+Name=Temper
+GenericName=Terminal Emulator
+GenericName[zh_CN]=终端模拟器
+Comment=Run commands in split panes and compare their output
+Comment[zh_CN]=分屏运行命令，审阅并比较输出
+Exec=temper
+TryExec=temper
+Icon=io.github.beamiter.Temper
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;command;ssh;blocks;workflow;notebook;
+Keywords[zh_CN]=终端;命令;分屏;工作流;笔记本;SSH;
+StartupNotify=true
+StartupWMClass=temper
+X-GNOME-UsesNotifications=true
+Actions=NewWindow;NewShell;NewBlock;
+
+[Desktop Action NewWindow]
+Name=New Window
+Name[zh_CN]=新建窗口
+Exec=temper --no-restore
+
+[Desktop Action NewShell]
+Name=New Shell
+Name[zh_CN]=新建 Shell 窗口
+Exec=temper --terminal
+
+[Desktop Action NewBlock]
+Name=New Block Window
+Name[zh_CN]=新建分块窗口
+Exec=temper --mode block --no-restore

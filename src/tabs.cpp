@@ -1,0 +1,307 @@
+#include "links.hpp"
+#include "window.hpp"
+#include "tab_filter.hpp"
+#include "files.hpp"
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <limits>
+
+namespace temper {
+using namespace ui;
+using namespace std;
+
+string Tab::title() const {
+    if(privacy) return "Private";
+    if(!custom.empty()) return custom;
+    auto title=current->term->title();
+    if(!title.empty()) return title;
+    auto path=current->term->cwd();
+    auto name=filesystem::path(path).filename().string();
+    return name.empty()?"/":take(g_utf8_make_valid(name.c_str(),-1));
+}
+string Window::cwd() const {
+    return active()?active()->term->cwd():launch.cwd;
+}
+bool Window::has(Pane* p) const {
+    for(auto& t:groups) for(auto& item:t->panes) if(item.get()==p) return true;
+    return false;
+}
+Tab* Window::make_tab() {
+    auto* tab=groups.emplace_back(make_unique<Tab>()).get();
+    tab->page=expand(column(0),true);
+    gtk_stack_add_child(GTK_STACK(stack),tab->page);
+    return tab;
+}
+void Window::new_tab(string mode,string directory,Strings args) {
+    if(directory.empty()) directory=cwd();
+    if(mode.empty()) mode=launch.mode.empty()?cfg.terminal_mode:launch.mode;
+    auto* tab=make_tab();
+    auto* p=make_pane(tab,mode,directory,std::move(args));
+    add(tab->page,p->root);
+    focus(p);
+}
+Pane* Window::make_pane(Tab* tab,string mode,string dir,Strings args) {
+    auto* p=tab->panes.emplace_back(make_unique<Pane>()).get();
+    p->tab=tab;
+    if(!tab->current) tab->current=p;
+    p->mode=mode;
+    p->external=!args.empty();
+    p->root=styled(expand(column(0),true),"pane");
+    p->header=add(p->root,styled(row(3),"pane-header"));
+    p->title=add(p->header,expand(pad(label(mode,"caption"),5)));
+    add(p->header,icon("view-fullscreen-symbolic","Zoom pane",[this,p]{focus(p);zoom();}));
+    add(p->header,icon("window-close-symbolic","Close pane",[this,p]{close(p);}));
+    p->nav=add(p->root,styled(row(4),"navigation"));
+    add(p->nav,icon("go-up-symbolic","Previous command",[this,p]{
+        if(!p->blocks.empty()) navigate(p,p->index<0?int(p->blocks.size())-1:max(0,p->index-1));
+    }));
+    add(p->nav,icon("go-down-symbolic","Next command",[this,p]{
+        if(p->index>=0) navigate(p,p->index+1);
+    }));
+    p->info=add(p->nav,expand(label("Live","caption")));
+    add(p->nav,icon("edit-copy-symbolic","Copy current command",[p]{
+        if(p->index>=0 && safe_history_text(p->blocks[p->index].command)) copy(p->root,p->blocks[p->index].command);
+    }));
+    add(p->nav,icon("edit-find-symbolic","Find",[this,p]{focus(p);search();}));
+    add(p->nav,button("Browse",[this,p]{focus(p);browse(p,p->index);}));
+    p->live=add(p->nav,button("Live",[this,p]{navigate(p,-1);focus(p);}));
+    p->divider=add(p->root,expand(gtk_paned_new(GTK_ORIENTATION_VERTICAL),true));
+    p->list=column(8);
+    p->feed=scroll(pad(p->list,10));
+    gtk_paned_set_start_child(GTK_PANED(p->divider),p->feed);
+    gtk_paned_set_resize_end_child(GTK_PANED(p->divider),false);
+    gtk_paned_set_shrink_end_child(GTK_PANED(p->divider),false);
+    p->term=make_shared<Terminal>();
+    auto* v=expand(p->term->widget(),true);
+    gtk_paned_set_end_child(GTK_PANED(p->divider),v);
+    p->term->apply(cfg);
+    if(!launch.safe) install_links(win,p->term,!p->external);
+    p->term->started=[this,p]{
+        if(!has(p)) return;
+        p->running=true;
+        layout(p);
+    };
+    p->term->completed=[this,p](Block b,long row){
+        if(has(p)) complete(p,std::move(b),row);
+    };
+    p->term->exited=[this,p](int){
+        later([this,p,weak=weak_ptr(p->term)]{
+            if(!closing && weak.lock() && has(p)) close(p,true);
+        });
+    };
+    // Keep callbacks scoped to the lifetime of the VTE widget. Pane addresses
+    // stay stable when GTK re-parents a child or the tab vector grows.
+    connect(v,"bell",[this,p]{
+        if(has(p) && active()!=p) {p->tab->bell=true; refresh_tabs();}
+    });
+    auto* focus_controller=gtk_event_controller_focus_new();
+    g_signal_connect_data(focus_controller,"enter",G_CALLBACK(+[](GtkEventControllerFocus*,gpointer data) {
+        (*static_cast<Action*>(data))();
+    }),new Action([this,p]{if(has(p) && active()!=p) focus(p,false);}),
+        [](gpointer data,GClosure*){delete static_cast<Action*>(data);},G_CONNECT_DEFAULT);
+    gtk_widget_add_controller(v,focus_controller);
+    if(args.empty()) args={cfg.shell};
+    p->term->spawn(dir,args,!p->external && !launch.safe);
+    layout(p);
+    return p;
+}
+
+// A page has exactly one root, either a pane or a split. Preserve both widget
+// and PTY ownership across the small interval where the pane has no parent.
+static void replace(GtkWidget* item,GtkWidget* replacement) {
+    auto* parent=gtk_widget_get_parent(item);
+    if(GTK_IS_PANED(parent)) {
+        auto* paned=GTK_PANED(parent);
+        if(gtk_paned_get_start_child(paned)==item) gtk_paned_set_start_child(paned,replacement);
+        else gtk_paned_set_end_child(paned,replacement);
+    } else {
+        gtk_box_remove(GTK_BOX(parent),item);
+        add(parent,replacement);
+    }
+}
+void Window::insert(GtkWidget* original,GtkWidget* extra,GtkOrientation o) {
+    gtk_window_set_focus(win,nullptr);
+    int size=o==GTK_ORIENTATION_HORIZONTAL?gtk_widget_get_width(original):gtk_widget_get_height(original);
+    auto* join=expand(gtk_paned_new(o),true);
+    gtk_widget_add_css_class(join,"split");
+    g_object_ref(original);
+    replace(original,join);
+    gtk_paned_set_start_child(GTK_PANED(join),original);
+    g_object_unref(original);
+    gtk_paned_set_end_child(GTK_PANED(join),extra);
+    if(size>2) gtk_paned_set_position(GTK_PANED(join),size/2);
+}
+void Window::split(GtkOrientation o) {
+    if(current->zoom) zoom();
+    auto* old=active();
+    auto* pane=make_pane(current,old->mode,cwd(),{});
+    insert(old->root,pane->root,o);
+    focus(pane);
+}
+void Window::detach(Pane* p) {
+    gtk_window_set_focus(win,nullptr);
+    auto* split=GTK_PANED(gtk_widget_get_parent(p->root));
+    bool first=gtk_paned_get_start_child(split)==p->root;
+    auto* sibling=first?gtk_paned_get_end_child(split):gtk_paned_get_start_child(split);
+    g_object_ref(sibling);
+    gtk_paned_set_start_child(split,nullptr);
+    gtk_paned_set_end_child(split,nullptr);
+    replace(GTK_WIDGET(split),sibling);
+    g_object_unref(sibling);
+}
+void Window::move_pane() {
+    if(current->panes.size()==1) return;
+    if(current->zoom) zoom();
+    auto* p=active();
+    auto& panes=current->panes;
+    auto it=ranges::find_if(panes,[p](auto& item){return item.get()==p;});
+    g_object_ref(p->root);
+    detach(p);
+    auto* t=make_tab();
+    t->privacy=p->tab->privacy;
+    t->panes.push_back(std::move(*it));
+    panes.erase(it);
+    p->tab->current=panes.front().get();
+    t->current=p;
+    p->tab=t;
+    add(t->page,p->root);
+    g_object_unref(p->root);
+    focus(p);
+}
+void Window::zoom() {
+    if(current->panes.size()==1) return;
+    current->zoom=!current->zoom;
+    for(auto* child=active()->root;child!=current->page;child=gtk_widget_get_parent(child)) {
+        auto* parent=gtk_widget_get_parent(child);
+        if(!GTK_IS_PANED(parent)) continue;
+        auto* s=GTK_PANED(parent);
+        visible(gtk_paned_get_start_child(s)==child?gtk_paned_get_end_child(s):gtk_paned_get_start_child(s),!current->zoom);
+    }
+    focus(active());
+}
+void Window::direction(bool vertical,int delta,bool resize) {
+    if(current->zoom) zoom();
+    if(resize) {
+        for(auto* w=gtk_widget_get_parent(active()->root);GTK_IS_PANED(w);w=gtk_widget_get_parent(w)) {
+            if((gtk_orientable_get_orientation(GTK_ORIENTABLE(w))==GTK_ORIENTATION_VERTICAL)==vertical) {
+                auto* split=GTK_PANED(w);
+                gtk_paned_set_position(split,max(0,gtk_paned_get_position(split)+delta*32));
+                break;
+            }
+        }
+        return;
+    }
+    auto point=[this](Pane* pane) {
+        graphene_rect_t box{};
+        if(!gtk_widget_compute_bounds(pane->root,stack,&box)) return graphene_point_t{};
+        return graphene_point_t{box.origin.x+box.size.width/2,box.origin.y+box.size.height/2};
+    };
+    auto source=point(active());
+    auto best=numeric_limits<double>::max();
+    Pane* dest=nullptr;
+    for(auto& p:current->panes) {
+        auto center=point(p.get());
+        auto dx=center.x-source.x,dy=center.y-source.y;
+        auto distance=abs(dx)+abs(dy)+abs(vertical?dx:dy);
+        if((vertical?dy:dx)*delta>1 && distance<best) {best=distance;dest=p.get();}
+    }
+    if(dest) focus(dest);
+}
+void Window::close(Pane* p,bool force) {
+    if(!has(p)) return;
+    if(!force && p->term->busy()) {
+        confirm("A foreground process is running. Close this pane?",[this,p,weak=weak_ptr(p->term)]{
+            if(weak.lock()) close(p,true);
+        });
+        return;
+    }
+    auto* t=p->tab;
+    if(t->panes.size()==1) {close_tab(t);return;}
+    if(t->zoom) {focus(t->current);zoom();}
+    detach(p);
+    if(t->current==p) t->current=(t->panes.front().get()==p?t->panes.back():t->panes.front()).get();
+    erase_if(t->panes,[p](auto& item){return item.get()==p;});
+    focus(active());
+}
+void Window::close_tab(Tab* t) {
+    if(groups.size()==1) {
+        closing=true;
+        if(launch.session) save_session();
+        gtk_window_destroy(win);
+        return;
+    }
+    if(previous==t) previous=nullptr;
+    if(current==t) current=previous?previous:(groups.front().get()!=t?groups.front():groups.back()).get();
+    if(previous==current) previous=nullptr;
+    gtk_stack_remove(GTK_STACK(stack),t->page);
+    erase_if(groups,[t](auto& item){return item.get()==t;});
+    focus(active());
+}
+void Window::focus(Pane* p,bool grab) {
+    if(closing || !has(p)) return;
+    if(p->tab!=current) {previous=current;current=p->tab;}
+    current->current=p;
+    current->bell=false;
+    gtk_stack_set_visible_child(GTK_STACK(stack),current->page);
+    for(auto& i:current->panes) {
+        visible(i->header,current->panes.size()>1);
+        if(i.get()==p) gtk_widget_add_css_class(i->root,"focused");
+        else gtk_widget_remove_css_class(i->root,"focused");
+    }
+    if(grab) gtk_widget_grab_focus(p->term->widget());
+    refresh_tabs();
+    status_line();
+    if(gtk_widget_get_visible(filebox)) sidebar_files(true);
+    dirty=true;
+}
+bool Window::matches(Tab* t,bool cycling) const {
+    return match_tab({t->title(),int(t->panes.size()),t->pinned,t->marked,t->panes.size()>1,
+                      t->privacy,t==current},tab_query,cycling);
+}
+void Window::cycle(int delta,int number) {
+    vector<Tab*> list;
+    for(auto& t:groups) if(matches(t.get(),true)) list.push_back(t.get());
+    if(list.empty()) return;
+    auto it=ranges::find(list,current);
+    int n=list.size();
+    int index=number?(number==9?n-1:number-1):it==list.end()?(delta>0?0:n-1):(int(it-list.begin())+delta+n)%n;
+    if(index<n) focus(list[index]->current);
+}
+void Window::refresh_tabs() {
+    if(!current || closing) return;
+    clear(tabs);clear(top);
+    auto* dest=cfg.tab_placement=="top"?top:tabs;
+    int n=0;
+    for(auto& item:groups) {
+        auto* t=item.get();
+        if(!matches(t)) continue;
+        ++n;
+        auto* group=add(dest,styled(row(0),t==current?"tab-active":"tab-inactive"));
+        if(dest==top) gtk_widget_set_size_request(group,164,-1);
+        string prefix=t->bell?"●  ":t->pinned?"◆  ":t->marked?"✓  ":"";
+        auto* go=add(group,expand(styled(button("",[this,t]{focus(t->current);}),"flat")));
+        auto* title=label(prefix+t->title());
+        gtk_label_set_ellipsize(GTK_LABEL(title),PANGO_ELLIPSIZE_MIDDLE);
+        gtk_button_set_child(GTK_BUTTON(go),title);
+        gtk_widget_set_tooltip_text(go,t->title().c_str());
+        if(t->panes.size()>1) add(group,label(to_string(t->panes.size()),"muted"));
+        add(group,icon("window-close-symbolic","Close tab",[this,t]{
+            if(ranges::any_of(t->panes,[](auto& p){return p->term->busy();})) {
+                confirm("Close this tab and stop its active processes?",[this,t]{
+                    if(ranges::any_of(groups,[t](auto& i){return i.get()==t;})) close_tab(t);
+                });
+            } else close_tab(t);
+        }));
+    }
+    if(!n) add(dest,pad(label("No matching tabs","muted"),12));
+    if(dest==top) add(top,icon("list-add-symbolic","New tab",[this]{new_tab();}));
+    gtk_window_set_title(win,(current->title()+" — Temper").c_str());
+}
+void Window::sidebar_files(bool show) {
+    visible(side_tabs,!show);
+    visible(filebox,show);
+    clear(filebox);
+    if(show && current) add(filebox,files_panel(cwd(),[this](string dir){new_tab({},dir);}));
+}
+}

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.beamiter.Temper</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>Temper</name>
+  <summary>Run commands in split panes and compare their output</summary>
+  <summary xml:lang="zh_CN">分屏运行命令，审阅并比较输出</summary>
+  <description>
+    <p>Temper is a GTK terminal for Linux. Use a continuous shell or browse finished commands as individual blocks. Each Bash block shows its output, working directory, exit status and duration.</p>
+    <p xml:lang="zh_CN">Temper 是一款基于 GTK 的 Linux 终端。你可以连续滚动查看终端，也可以按块浏览已完成的 Bash 命令，查看输出、工作目录、退出状态和耗时。</p>
+    <ul>
+      <li>Arrange tabs and split panes and restore the layout when you return.</li>
+      <li>Compare two command results or export selected blocks as Markdown or JSON.</li>
+      <li>Preview source files, search command history and insert workflow templates.</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.beamiter.Temper.desktop</launchable>
+  <developer id="io.github.beamiter">
+    <name>beamiter</name>
+  </developer>
+  <url type="homepage">https://github.com/beamiter/temper</url>
+  <url type="bugtracker">https://github.com/beamiter/temper/issues</url>
+  <provides>
+    <binary>temper</binary>
+  </provides>
+  <recommends>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </recommends>
+  <content_rating type="oars-1.1"/>
+</component>
