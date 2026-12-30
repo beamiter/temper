@@ -93,7 +93,10 @@ void pressed(GtkGestureClick *gesture, int count, double x, double y, Links *lin
         if (!safe_history_text(path))
             return;
         gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-        preview_file(links->parent, path, item.line > 0 ? item.line : 1, item.column);
+        // Capture runs before VTE's ordinary focus handler. Select the source
+        // pane before binding the preview to its excerpt collection.
+        if (gtk_widget_grab_focus(term->widget()) && gtk_widget_has_focus(term->widget()))
+            preview_file(links->parent, path, item.line > 0 ? item.line : 1, item.column);
     } else if (web_url(hit)) {
         gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
         confirm_uri(links->parent, hit);

@@ -1,7 +1,6 @@
 #include "diff_view.hpp"
 #include "file_access.hpp"
 #include "git_history.hpp"
-#include <algorithm>
 
 namespace temper::git_history {
 namespace {
@@ -46,41 +45,9 @@ struct Browser : enable_shared_from_this<Browser> {
         controls();
     }
 
-    void display_blame(const string &text) {
-        // Retain the full ids in the buffer but leave room for the source.
-        // Only the numeric line and the fixed-width id form the prefix.
-        auto rows = std::count(text.begin(), text.end(), '\n');
-        string aligned;
-        const int width = int(to_string(rows).size());
-        int line = 0;
-        for (size_t start = 0; start < text.size();) {
-            auto end = text.find('\n', start);
-            if (end == string::npos)
-                break;
-            aligned.append(width - to_string(++line).size(), ' ');
-            aligned.append(text, start, end + 1 - start);
-            start = end + 1;
-        }
-        gtk_text_buffer_set_text(buffer, aligned.data(), aligned.size());
-        GtkTextIter at;
-        gtk_text_buffer_get_start_iter(buffer, &at);
-        while (!gtk_text_iter_is_end(&at)) {
-            auto begin = at;
-            gtk_text_iter_forward_chars(&at, width + 2);
-            gtk_text_buffer_apply_tag_by_name(buffer, "number", &begin, &at);
-            begin = at;
-            gtk_text_iter_forward_chars(&at, 10);
-            gtk_text_buffer_apply_tag_by_name(buffer, "commit", &begin, &at);
-            begin = at;
-            gtk_text_iter_forward_chars(&at, 30);
-            gtk_text_buffer_apply_tag_by_name(buffer, "suffix", &begin, &at);
-            gtk_text_iter_forward_line(&at);
-        }
-    }
-
     void display(Detail result) {
         if (blaming) {
-            display_blame(result.text);
+            display_blame(buffer, result.text);
             caption(summary, "Line origins at " + selected.substr(0, 10));
         } else {
             display_diff(buffer, result.text);
@@ -289,9 +256,6 @@ void show(GtkWindow *parent, const std::string &cwd, const std::string &query, c
     state->summary = add(modes, expand(label("", "caption")));
     state->view = diff_view(right);
     state->buffer = gtk_text_view_get_buffer(state->view);
-    gtk_text_buffer_create_tag(state->buffer, "number", "foreground", "#9caec5", nullptr);
-    gtk_text_buffer_create_tag(state->buffer, "commit", "foreground", "#8cc4ff", nullptr);
-    gtk_text_buffer_create_tag(state->buffer, "suffix", "invisible", true, nullptr);
     state->status = add(right, label("", "caption"));
     state->notice = add(panel, label("", "caption"));
 

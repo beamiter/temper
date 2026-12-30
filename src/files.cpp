@@ -1,4 +1,5 @@
 #include "files.hpp"
+#include "excerpt_ui.hpp"
 #include "file_access.hpp"
 #include <algorithm>
 #include <atomic>
@@ -45,7 +46,7 @@ GtkWidget *entry(GtkWidget *row, const char *hint) {
 using namespace local;
 
 struct Source {
-    string text, error;
+    string text, error, source;
     // Buffer offset of every original scalar, plus a sentinel.
     std::vector<int> offsets;
     std::shared_ptr<GdkPixbuf> image;
@@ -56,30 +57,29 @@ Source read_source(const string &path) {
         result.error = error;
         return std::move(result);
     };
-    Fd ref{lookup(path)};
-    struct stat st{};
-    if (fstat(ref.fd, &st) || !S_ISREG(st.st_mode))
-        return fail("Choose a local regular file without symlinks.");
     string ext = fold(fs::path(path).extension().string());
-    bool image = ext == ".png" || ext == ".jpg" || ext == ".jpeg";
-    size_t limit = image ? 4 * 1024 * 1024 : 256 * 1024;
-    if (st.st_size > static_cast<off_t>(limit))
-        return fail("Preview limit is 256 KiB for text, 4 MiB for images.");
-    Fd file{open(("/proc/self/fd/" + to_string(ref.fd)).c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK)};
-    string input(limit + 1, 0);
-    size_t size = 0;
-    while (size <= limit) {
-        auto n = read(file.fd, input.data() + size, input.size() - size);
-        if (n < 0)
-            return fail("File could not be read.");
-        if (n == 0)
-            break;
-        size += n;
-    }
-    if (size > limit)
-        return fail("File exceeds preview limit.");
-    input.resize(size);
-    if (image) {
+    if (ext == ".png" || ext == ".jpg" || ext == ".jpeg") {
+        Fd ref{lookup(path)};
+        struct stat st{};
+        if (fstat(ref.fd, &st) || !S_ISREG(st.st_mode))
+            return fail("Choose a local regular file without symlinks.");
+        constexpr size_t limit = 4 * 1024 * 1024;
+        if (st.st_size > static_cast<off_t>(limit))
+            return fail("Image preview limit is 4 MiB.");
+        Fd file{open(("/proc/self/fd/" + to_string(ref.fd)).c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK)};
+        string input(limit + 1, 0);
+        size_t size = 0;
+        while (size <= limit) {
+            auto n = read(file.fd, input.data() + size, input.size() - size);
+            if (n < 0)
+                return fail("File could not be read.");
+            if (n == 0)
+                break;
+            size += n;
+        }
+        if (size > limit)
+            return fail("File exceeds preview limit.");
+        input.resize(size);
         auto *loader = gdk_pixbuf_loader_new_with_type(ext == ".png" ? "png" : "jpeg", nullptr);
         if (!loader)
             return fail("Image codec unavailable.");
@@ -104,12 +104,13 @@ Source read_source(const string &path) {
             return fail("Unsupported or oversized image (4 megapixels maximum).");
         return result;
     }
-    if (!g_utf8_validate(input.data(), size, nullptr))
-        return fail("Preview requires UTF-8 text without NUL.");
+    try {
+        result.source = excerpt::read(path);
+    } catch (const std::exception &e) {
+        return fail(e.what());
+    }
     int offset = 0;
-    for (auto p = input.c_str(); *p; p = g_utf8_next_char(p)) {
-        if (*p == '\r' && p[1] == '\n')
-            continue;
+    for (auto p = result.source.c_str(); *p; p = g_utf8_next_char(p)) {
         result.offsets.push_back(offset);
         auto c = g_utf8_get_char(p);
         if (c != '\n' && c != '\t' && unsafe(c)) {
@@ -174,15 +175,33 @@ struct Preview {
         gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(view), gtk_text_buffer_get_insert(buffer), 0.1, true, 0,
                                      0.3);
     }
-    void copy(bool location) {
-        int first = line, through = last, col = column;
+    std::pair<int, int> range() const {
+        int first = line, through = last;
         GtkTextIter a, b;
         if (gtk_text_buffer_get_selection_bounds(buffer, &a, &b)) {
             first = gtk_text_iter_get_line(&a) + 1;
             through = gtk_text_iter_get_line(&b) + 1 - gtk_text_iter_starts_line(&b);
-            if (first != line || through != last)
-                col = 0;
         }
+        return {first, through};
+    }
+    excerpt::Segment selection() const {
+        if (!gtk_widget_get_sensitive(read))
+            throw std::runtime_error("Wait for the current file to load.");
+        auto [first, through] = range();
+        if (!gtk_text_buffer_get_has_selection(buffer)) {
+            GtkTextIter cursor;
+            gtk_text_buffer_get_iter_at_mark(buffer, &cursor, gtk_text_buffer_get_insert(buffer));
+            if (gtk_text_iter_is_end(&cursor) && gtk_text_iter_starts_line(&cursor))
+                return {path, 0, 0, {}};
+            first = through = gtk_text_iter_get_line(&cursor) + 1;
+        }
+        if (!first || data.source.empty())
+            return {path, 0, 0, {}};
+        return excerpt::select(path, data.source, first, through);
+    }
+    void copy(bool location) {
+        auto [first, through] = range();
+        int col = first == line && through == last ? column : 0;
         if (!first)
             return;
         if (!location)
@@ -334,6 +353,7 @@ struct Preview {
                     scale(0);
                 } else {
                     gtk_text_buffer_set_text(buffer, data.text.c_str(), -1);
+                    gtk_widget_grab_focus(view);
                     jump(to_string(line) + (last > line ? "-" + to_string(last)
                                             : column    ? ":" + to_string(column)
                                                         : ""));
@@ -442,6 +462,8 @@ struct Preview {
         for (int percent : {25, 50, 100, 200, 400})
             button(zoom_bar, (to_string(percent) + "%").c_str(), [this, percent] { scale(percent * .01); });
         message = add(root, gtk_label_new("Check the local path above before reading this file."));
+        gtk_label_set_wrap(GTK_LABEL(message), true);
+        gtk_label_set_wrap_mode(GTK_LABEL(message), PANGO_WRAP_WORD_CHAR);
         scroll = add(root, gtk_scrolled_window_new());
         gtk_widget_set_vexpand(scroll, true);
         picture = gtk_picture_new();
@@ -450,6 +472,9 @@ struct Preview {
         gtk_text_view_set_editable(GTK_TEXT_VIEW(view), false);
         gtk_text_view_set_monospace(GTK_TEXT_VIEW(view), true);
         gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
+        add(tools, excerpt::menu(
+                       parent, path, view, [this] { return selection(); },
+                       [this](const string &text) { status(text); }));
         auto *stack = gtk_stack_new();
         gtk_stack_add_child(GTK_STACK(stack), view);
         gtk_stack_add_child(GTK_STACK(stack), picture);
@@ -521,7 +546,7 @@ void local::preview_selected_file(GtkWindow *parent, const string &path) {
     if (!valid_path(path))
         return;
     auto *preview = new Preview;
-    preview->path = path;
+    preview->path = fs::path(path).lexically_normal().string();
     preview->build(parent, false);
 }
 
@@ -529,7 +554,7 @@ void preview_file(GtkWindow *parent, const string &path, int line, int column) {
     if (!valid_path(path))
         return;
     auto *p = new Preview;
-    p->path = path;
+    p->path = fs::path(path).lexically_normal().string();
     p->line = p->last = line;
     // A tool may report bytes instead of Unicode columns. Display this only as a hint.
     p->build(parent, true);

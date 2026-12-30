@@ -1,5 +1,6 @@
 #pragma once
 #include "ui.hpp"
+#include <algorithm>
 
 namespace temper::ui {
 inline GtkTextView *diff_view(GtkWidget *box) {
@@ -15,9 +16,44 @@ inline GtkTextView *diff_view(GtkWidget *box) {
     gtk_text_buffer_create_tag(buffer, "remove", "foreground", "#ff978c", nullptr);
     gtk_text_buffer_create_tag(buffer, "hunk", "foreground", "#8cc4ff", "weight", PANGO_WEIGHT_BOLD, nullptr);
     gtk_text_buffer_create_tag(buffer, "current", "paragraph-background", "#274461", nullptr);
+    gtk_text_buffer_create_tag(buffer, "number", "foreground", "#9caec5", nullptr);
+    gtk_text_buffer_create_tag(buffer, "commit", "foreground", "#8cc4ff", nullptr);
+    gtk_text_buffer_create_tag(buffer, "suffix", "invisible", true, nullptr);
     auto *scroller = add(box, scroll(GTK_WIDGET(view)));
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroller), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
     return view;
+}
+
+inline void display_blame(GtkTextBuffer *buffer, const std::string &text) {
+    // Retain the full ids in the buffer but leave room for the source.
+    // Only the numeric line and the fixed-width id form the prefix.
+    auto rows = std::count(text.begin(), text.end(), '\n');
+    std::string aligned;
+    const int width = int(std::to_string(rows).size());
+    int line = 0;
+    for (size_t start = 0; start < text.size();) {
+        auto end = text.find('\n', start);
+        if (end == std::string::npos)
+            break;
+        aligned.append(width - std::to_string(++line).size(), ' ');
+        aligned.append(text, start, end + 1 - start);
+        start = end + 1;
+    }
+    gtk_text_buffer_set_text(buffer, aligned.data(), aligned.size());
+    GtkTextIter at;
+    gtk_text_buffer_get_start_iter(buffer, &at);
+    while (!gtk_text_iter_is_end(&at)) {
+        auto begin = at;
+        gtk_text_iter_forward_chars(&at, width + 2);
+        gtk_text_buffer_apply_tag_by_name(buffer, "number", &begin, &at);
+        begin = at;
+        gtk_text_iter_forward_chars(&at, 10);
+        gtk_text_buffer_apply_tag_by_name(buffer, "commit", &begin, &at);
+        begin = at;
+        gtk_text_iter_forward_chars(&at, 30);
+        gtk_text_buffer_apply_tag_by_name(buffer, "suffix", &begin, &at);
+        gtk_text_iter_forward_line(&at);
+    }
 }
 
 inline void display_diff(GtkTextBuffer *buffer, const std::string &text) {

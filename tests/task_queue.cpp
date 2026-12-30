@@ -114,8 +114,8 @@ void exercise(const fs::path &home) {
         return dialog(parent, "Agent Workspace · Local tasks");
     };
     auto *queue = new_queue();
-    auto deadline = g_get_monotonic_time() + 12 * G_USEC_PER_SEC;
     auto until = [&](auto ready, const char *step) {
+        auto deadline = g_get_monotonic_time() + 12 * G_USEC_PER_SEC;
         while (!ready()) {
             if (g_get_monotonic_time() >= deadline)
                 g_error("Timed out waiting for %s", step);

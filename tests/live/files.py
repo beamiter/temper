@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Test the real Files sidebar on a private X display.
 
-Requires Xvfb, xauth, python3-tk, Bash and xdotool. Run from the repository root:
+Requires Xvfb, xauth, python3-tk, Bash, Git and xdotool. Run from the repository root:
 
     xvfb-run -a python3 tests/live/files.py build/temper
 """
@@ -98,6 +98,64 @@ def exercise(proc, reader, home, work, target):
     assert (value := copied()) == str(target / "proof.txt") + ":1", f"Unexpected preview: {value!r}"
     key("alt+l")
     assert (copied() or "").rstrip() == "file tree probe"
+
+    def clip(value):
+        reader.clipboard_clear()
+        reader.clipboard_append(value)
+        reader.update()
+
+    def expect_clip(chord, snippet):
+        clip("waiting for clipboard")
+        key(chord)
+        return wait(lambda: (value := copied()) and snippet in value and value, f"{chord} · {snippet}")
+
+    assert "sample%20folder" in expect_clip("y", "proof.txt#L1")
+    assert "file tree probe" in expect_clip("x", "[proof.txt:1]")
+    assert expect_clip("r", "file tree probe") == "file tree probe"
+    clip("collect without copying")
+    key("a")
+    key("a")  # Update the existing slot.
+    assert copied() == "collect without copying"
+    key("Escape")
+    focus(win)
+    location(target)
+    text("main.cpp")
+    key("Return")
+    preview = window("^Local source preview$")
+    focus(preview)
+    time.sleep(.4)
+    key("a")
+    combined = expect_clip("w", "[main.cpp:1]")
+    assert combined.count("[proof.txt:1]") == 1 and "file tree probe" in combined
+    assert "sample%20folder" in combined and "```cpp" in combined
+    for chord in ("b", "d"):
+        key(chord)
+        review = window("^Git file review$")
+        focus(review)
+        time.sleep(.45)
+        key("Escape")
+        focus(preview)
+    print("PASS source preview opened both Git views", flush=True)
+    short = expect_clip("0", "File 2")
+    assert str(home) not in short and "proof.txt:1" in short and "main.cpp:1" in short
+    print("PASS collected two sources, updated a slot and copied with and without local paths", flush=True)
+
+    # Text entry must not trigger excerpt shortcuts.
+    key("ctrl+f")
+    text("xrz")
+    key("Escape")
+    assert copied() == short
+    proof = target / "proof.txt"
+    proof.write_text("new header\nfile tree probe\n")
+    clip("preserve this")
+    key("w")
+    time.sleep(.4)
+    assert copied() == "preserve this"
+    key("n")
+    links = expect_clip("l", "proof.txt#L2")
+    assert "main.cpp#L1" in links and "file tree probe" not in links
+    key("z")
+    print("PASS search focus isolation, stale excerpt rejection and unique relocation", flush=True)
     key("Escape")
     focus(win)
     location(target)
@@ -157,6 +215,7 @@ def main():
         target = work / "sample folder"
         target.mkdir(parents=True)
         (target / "proof.txt").write_text("file tree probe\n")
+        (target / "main.cpp").write_text("int sum(int a, int b) { return a - b; }\n")
         (home / "runtime").mkdir(mode=0o700)
         (home / "config/temper").mkdir(parents=True)
         (home / ".bashrc").write_text(r"""
@@ -193,6 +252,12 @@ paste = "Ctrl+Shift+L"
                    GSETTINGS_BACKEND="memory", XDG_RUNTIME_DIR=str(home / "runtime"),
                    XDG_CONFIG_HOME=str(home / "config"), XDG_STATE_HOME=str(home / "state"),
                    XDG_DATA_HOME=str(home / "data"), XDG_CACHE_HOME=str(home / "cache"))
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0")
+        for args in (["init", "-q"], ["add", "main.cpp"],
+                     ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                      "commit", "-qm", "Initial"]):
+            sp.run(["git", *args], cwd=target, env=env, check=True, timeout=10)
+        (target / "main.cpp").write_text("int sum(int a, int b) { return a + b; }\n")
         os.environ.clear()
         os.environ.update(env)
         reader = tk.Tk(className="TemperFilesTest")

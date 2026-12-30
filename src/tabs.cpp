@@ -1,3 +1,4 @@
+#include "excerpt_ui.hpp"
 #include "files.hpp"
 #include "git_changes.hpp"
 #include "git_history.hpp"
@@ -495,6 +496,7 @@ void Window::focus(Pane *p, bool grab) {
         current = p->tab;
     }
     current->current = p;
+    excerpt::focus(win, current->privacy || launch.safe ? nullptr : p->term->widget());
     current->bell = false;
     gtk_stack_set_visible_child(GTK_STACK(stack), current->page);
     for (auto &i : current->panes) {

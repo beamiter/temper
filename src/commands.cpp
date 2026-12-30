@@ -3,6 +3,7 @@
 #include "block_menu.hpp"
 #include "diagnostics.hpp"
 #include "eva_ui.hpp"
+#include "excerpt_ui.hpp"
 #include "git_changes.hpp"
 #include "git_history.hpp"
 #include "gitbar.hpp"
@@ -232,6 +233,7 @@ void Window::setup_commands() {
     });
     bind("toggle_tab_privacy", "Toggle private title · 私密标题", "", [this] {
         for (auto &p : current->panes) {
+            excerpt::clear(p->term->widget());
             p->term->mark_running_private();
             set_card_branch_privacy(p.get(), !current->privacy);
             g_object_set_data(G_OBJECT(p->root), "temper-last-clear", nullptr);
