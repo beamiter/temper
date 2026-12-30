@@ -11,6 +11,8 @@ namespace block_menu {
 using ReadRows = std::function<std::string(long begin, long end)>;
 bool usable(std::string_view command);
 int retained(std::span<const Block> records, std::uint64_t id);
+// Return the retained record shown at a verified absolute VTE row.
+int verified_row(Pane *pane, long row);
 int locate(std::span<const Block> records, std::span<const long> starts, long row, long lower, long prompt,
            const ReadRows &read);
 std::vector<std::uint64_t> range_ids(Pane *p, std::uint64_t member);

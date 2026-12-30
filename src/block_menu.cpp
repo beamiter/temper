@@ -67,6 +67,24 @@ int locate(std::span<const Block> records, std::span<const long> starts, long ro
         return -1;
     return hit;
 }
+
+int verified_row(Pane *p, long row) {
+    using ui::take;
+    auto *vte = p->term->vte;
+    auto *a = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(vte));
+    if (!a || g_object_get_data(G_OBJECT(vte), "temper-phone-alternate"))
+        return -1;
+    long prompt;
+    vte_terminal_get_cursor_position(vte, nullptr, &prompt);
+    return block_menu::locate(
+        p->blocks, p->rows, row, long(gtk_adjustment_get_lower(a)), prompt,
+        [vte, prompt](long start, long end) {
+            if (start == prompt)
+                return take(vte_terminal_get_text_range_format(vte, VTE_FORMAT_TEXT, start, 0, start,
+                                                               vte_terminal_get_column_count(vte), nullptr));
+            return take(vte_terminal_get_text_range_format(vte, VTE_FORMAT_TEXT, start, 0, end, 0, nullptr));
+        });
+}
 } // namespace block_menu
 
 namespace {
@@ -81,17 +99,7 @@ int unified_hit(Pane *p, double y) {
     if (!a || ch <= 0 || !std::isfinite(y) || y < 0 || y >= ch * vte_terminal_get_row_count(vte) ||
         g_object_get_data(G_OBJECT(vte), "temper-phone-alternate"))
         return -1;
-    long prompt;
-    vte_terminal_get_cursor_position(vte, nullptr, &prompt);
-    long row = long(std::floor(gtk_adjustment_get_value(a) + y / ch));
-    return block_menu::locate(
-        p->blocks, p->rows, row, long(gtk_adjustment_get_lower(a)), prompt,
-        [vte, prompt](long start, long end) {
-            if (start == prompt)
-                return take(vte_terminal_get_text_range_format(vte, VTE_FORMAT_TEXT, start, 0, start,
-                                                               vte_terminal_get_column_count(vte), nullptr));
-            return take(vte_terminal_get_text_range_format(vte, VTE_FORMAT_TEXT, start, 0, end, 0, nullptr));
-        });
+    return block_menu::verified_row(p, long(std::floor(gtk_adjustment_get_value(a) + y / ch)));
 }
 
 void add_action(GMenu *menu, GSimpleActionGroup *actions, const char *id, const char *title, bool enabled,

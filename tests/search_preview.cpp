@@ -3,6 +3,7 @@
 
 using namespace temper;
 using Slice = SearchPreview::Slice;
+using Scope = SearchPreview::Scope;
 
 static void matched_lines() {
     Block b{"foo", "foo foo\r\nfoo\nfoo\n", "/"};
@@ -113,12 +114,111 @@ static void copy_limits() {
     }
 }
 
+static void order_and_scope() {
+    Block a{"X old", "x first\nx second", "/"};
+    Block b{"", "x middle", "/"};
+    Block c{"x new x", "x one\nx two", "/"};
+    SearchPreview s({a, {}, b, c});
+    assert(s.find("x", false, false, Scope::all, false, true).empty());
+    assert(s.hits().size() == 8);
+    assert(s.extract(0, Slice::matches).text == "x new x\nx one\nx two\nx middle\nX old\nx first\nx second");
+    assert(s.find("x", false, false, Scope::all, true, true).empty());
+    assert(s.hits().size() == 3 && s.hits().front().begin == 0);
+    assert(s.extract(0, Slice::matches).text == "x new x\nx middle\nX old");
+    assert(s.find("x", false, true, Scope::all, true).empty());
+    assert(s.extract(0, Slice::matches).text == "x first\nx middle\nx new x");
+    assert(s.find("^x", true, false, Scope::command).empty());
+    assert(s.extract(0, Slice::matches).text == "X old\nx new x");
+    assert(s.find("x", false, false, Scope::output, true, true).empty());
+    assert(s.extract(0, Slice::matches).text == "x one\nx middle\nx first");
+    assert(!s.find("middle", false, true, Scope::command).empty() && s.hits().empty());
+    assert(s.find("x", false, false).empty() && s.hits().size() == 8);
+    assert(s.extract(0, Slice::line).text == "X old");
+    assert(s.resolve(0, {a}) == -1);
+
+    a.id = c.id = 7;
+    b.id = 20;
+    SearchPreview duplicates({a, b, c});
+    assert(duplicates.find("x", false, false, Scope::all, true).empty());
+    assert(duplicates.extract(0, Slice::matches).text == "X old\nx middle");
+    assert(duplicates.resolve(0, {a}) == -1);
+    assert(duplicates.find("x", false, false, Scope::all, true, true).empty());
+    assert(duplicates.extract(0, Slice::matches).text == "x new x\nx middle");
+    assert(duplicates.find("new", false, true, Scope::command, true).empty());
+    assert(duplicates.hits().size() == 1);
+}
+
+static void filtered_limits() {
+    Block command{"x", std::string(65537, 'x'), "/"};
+    Block output{std::string(10001, 'x'), "x", "/"};
+    SearchPreview a({command});
+    assert(a.find("x", false, true, Scope::command).empty());
+    assert(a.find("x", false, true, Scope::all, true).empty());
+    assert(!a.find("x", false, true).empty() && a.hits().empty());
+    SearchPreview b({output});
+    assert(b.find("x", false, true, Scope::output).empty());
+    assert(b.hits().size() == 1 && b.documents()[b.hits()[0].document].output);
+    assert(b.find("x", false, true, Scope::all, true).empty() && b.hits().size() == 1);
+    assert(!b.find("x", false, true).empty() && b.hits().empty());
+}
+
+static void resolve_live_record() {
+    Block b{"cmd", "foo\r\nbar\n", "/"};
+    b.id = 42;
+    SearchPreview s({b});
+    assert(s.resolve(0, {b}) == -1);
+    assert(s.find("cmd|bar", true, true).empty());
+    assert(s.resolve(0, {b}) == 0 && s.resolve(1, {{}, b}) == 1);
+    assert(s.resolve(2, {b}) == -1);
+    assert(s.resolve(0, {}) == -1 && s.resolve(0, {b, b}) == -1);
+    auto live = b;
+    live.id++;
+    assert(s.resolve(0, {live}) == -1);
+    live = b;
+    live.pinned = true;
+    assert(s.resolve(0, {live}) == 0 && s.resolve(1, {live}) == 0);
+    live.private_record = true;
+    assert(s.resolve(0, {live}) == -1 && s.resolve(1, {live}) == -1);
+    live = b;
+    live.command = "cmd changed";
+    assert(s.resolve(0, {live}) == -1 && s.resolve(1, {live}) == 0);
+    live = b;
+    live.output_available = false;
+    assert(s.resolve(0, {live}) == 0 && s.resolve(1, {live}) == -1);
+    live = b;
+    live.output_truncated = true;
+    assert(s.resolve(1, {live}) == -1);
+    live = b;
+    live.output = "foo\nbar\n";
+    assert(s.resolve(1, {live}) == -1);
+    live.output = "changed\r\nbar\n";
+    assert(s.resolve(1, {live}) == -1);
+
+    b.output = "cut\033bar";
+    b.output_truncated = true;
+    SearchPreview truncated({b});
+    assert(truncated.find("bar", false, true).empty());
+    assert(truncated.resolve(0, {b}) == 0);
+    assert(!truncated.extract(0, Slice::line).error.empty());
+    b.output = truncated.documents().back().text;
+    assert(truncated.resolve(0, {b}) == -1);
+    b.output = std::string("foo\0bar", 7);
+    SearchPreview embedded({b});
+    assert(embedded.find("bar", false, true).empty());
+    assert(embedded.resolve(0, {b}) == 0);
+    b.output.back() = 'x';
+    assert(embedded.resolve(0, {b}) == -1);
+}
+
 int main() {
     matched_lines();
     context_lines();
     incomplete_lines();
     unsafe_lines();
     copy_limits();
+    order_and_scope();
+    filtered_limits();
+    resolve_live_record();
     Block hidden{"cmd", "match private", "/"};
     hidden.private_record = true;
     SearchPreview mixed({Block{"cmd", "match public", "/"}, hidden});

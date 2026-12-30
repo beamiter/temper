@@ -91,7 +91,7 @@ class Window {
     void notify(std::string text);
     void confirm(std::string text, ui::Action callback);
     void complete(Pane *, Block, long);
-    void navigate(Pane *, int index);
+    void navigate(Pane *, int index, bool keep_review = false);
     void extend_selection(Pane *, int direction);
     void copy_selected(bool output_only);
     void reinput_selected();

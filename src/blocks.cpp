@@ -518,11 +518,12 @@ void Window::jump_block(std::string filter, int delta) {
     notify("No " + filter + " commands in this pane");
 }
 
-void Window::navigate(Pane *p, int index) {
+void Window::navigate(Pane *p, int index, bool keep_review) {
     if (!has(p))
         return;
     focus(p);
-    forget_review(p);
+    if (!keep_review)
+        forget_review(p);
     if (index < 0 || index >= int(p->blocks.size())) {
         p->index = -1;
         p->unread = 0;

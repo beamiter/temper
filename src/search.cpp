@@ -1,3 +1,5 @@
+#include "block_menu.hpp"
+#include "card_hit.hpp"
 #include "search_preview.hpp"
 #include "window.hpp"
 
@@ -9,7 +11,7 @@ namespace {
 using namespace ui;
 using Slice = SearchPreview::Slice;
 
-struct Find {
+struct Find : std::enable_shared_from_this<Find> {
     std::weak_ptr<Terminal> source;
     std::function<bool()> available;
     GtkWidget *entry{}, *sensitive{}, *wrap{}, *message{}, *badge{};
@@ -17,6 +19,10 @@ struct Find {
     std::string count;
     SearchPreview snapshot;
     GtkWidget *preview{}, *preview_box{}, *location{};
+    GtkWidget *scope{}, *first{}, *newest{}, *jump{}, *pin{};
+    Pane *origin{}; // Borrowed only while available() verifies the original pane and terminal.
+    std::function<void(int, const SearchPreview::Document &, const SearchPreview::Hit &)> visit;
+    std::function<bool(int)> bookmark;
     GtkWidget *actions{}, *context_button{}, *copy_context{}, *hint{};
     GtkTextView *view{};
     GtkTextTag *highlight{};
@@ -25,6 +31,7 @@ struct Find {
     std::size_t shown = std::string::npos;
     bool native_search = false, context = false, closed = false, private_tab = false;
     bool copy_key{}, all_key{}, context_key{}, excerpt_key{};
+    bool jump_key{}, pin_key{}, first_key{}, newest_key{};
 
     explicit Find(const std::vector<Block> &blocks) : snapshot(blocks) {}
     ~Find() {
@@ -43,7 +50,15 @@ struct Find {
         gtk_button_set_label(GTK_BUTTON(context_button), enabled ? "Back" : "Context");
         shown = std::string::npos;
     }
+    void controls(int index = -1) {
+        bool pinned = index >= 0 && origin->blocks[index].pinned;
+        bool allowed = index >= 0 && !private_tab && !origin->blocks[index].private_record;
+        gtk_widget_set_sensitive(jump, index >= 0);
+        gtk_widget_set_sensitive(pin, allowed);
+        gtk_button_set_label(GTK_BUTTON(pin), pinned ? "Unpin" : "Pin");
+    }
     void clear_preview() {
+        controls();
         set_context(false);
         gtk_widget_set_sensitive(actions, false);
         advise("");
@@ -91,7 +106,11 @@ struct Find {
         gtk_label_set_text(GTK_LABEL(location), description.c_str());
         gtk_widget_set_tooltip_text(location, description.c_str());
         gtk_widget_set_sensitive(actions, true);
-        if (!excerpt.error.empty())
+        int index = available() ? snapshot.resolve(current, origin->blocks) : -1;
+        controls(index);
+        if (index < 0)
+            advise("The record changed or expired. Only the frozen text remains.");
+        else if (!excerpt.error.empty())
             advise(excerpt.error);
         else if (private_tab || document.private_record)
             advise("Clipboard actions are disabled for private records.");
@@ -112,6 +131,26 @@ struct Find {
             return false;
         }
         return true;
+    }
+    void activate(bool toggle) {
+        if (!ready())
+            return;
+        int index = snapshot.resolve(current, origin->blocks);
+        if (index < 0) {
+            controls();
+            return advise("The record changed or expired. Reopen Find to search again.");
+        }
+        if (toggle) {
+            if (private_tab || origin->blocks[index].private_record)
+                return advise("Pinning is disabled for private records in Find.");
+            bool pinned = bookmark(index);
+            controls(index);
+            return advise(pinned ? "Command pinned" : "Command unpinned");
+        }
+        const auto &hit = snapshot.hits()[current];
+        // Closing Find may release its last widget-owned reference.
+        auto hold = shared_from_this();
+        visit(index, snapshot.documents()[hit.document], hit);
     }
     void toggle_context() {
         if (ready()) {
@@ -136,8 +175,16 @@ struct Find {
             return false;
         key = gdk_keyval_to_lower(key);
         auto mask = mods & gtk_accelerator_get_default_mod_mask();
-        if ((!mask && key == GDK_KEY_Escape && context) ||
-            (mask == GDK_ALT_MASK && key == GDK_KEY_k && context_key))
+        if (mask == GDK_ALT_MASK && key == GDK_KEY_j && jump_key)
+            activate(false);
+        else if (mask == (GDK_CONTROL_MASK | GDK_SHIFT_MASK) && key == GDK_KEY_b && pin_key)
+            activate(true);
+        else if (mask == GDK_ALT_MASK &&
+                 ((key == GDK_KEY_i && first_key) || (key == GDK_KEY_n && newest_key))) {
+            auto *check = GTK_CHECK_BUTTON(key == GDK_KEY_i ? first : newest);
+            gtk_check_button_set_active(check, !gtk_check_button_get_active(check));
+        } else if ((!mask && key == GDK_KEY_Escape && context) ||
+                   (mask == GDK_ALT_MASK && key == GDK_KEY_k && context_key))
             toggle_context();
         else if (mask == GDK_ALT_MASK && key == GDK_KEY_m && all_key)
             copy_lines(Slice::matches);
@@ -208,7 +255,10 @@ struct Find {
         bool exact = gtk_check_button_get_active(GTK_CHECK_BUTTON(sensitive));
         if (previewing()) {
             clear_preview();
-            auto reason = snapshot.find(regex ? input.substr(1, input.size() - 2) : input, regex, exact);
+            auto filter = SearchPreview::Scope(gtk_drop_down_get_selected(GTK_DROP_DOWN(scope)));
+            auto reason = snapshot.find(regex ? input.substr(1, input.size() - 2) : input, regex, exact,
+                                        filter, gtk_check_button_get_active(GTK_CHECK_BUTTON(first)),
+                                        gtk_check_button_get_active(GTK_CHECK_BUTTON(newest)));
             if (!reason.empty())
                 return report(reason);
             return paint();
@@ -317,6 +367,41 @@ void Window::search() {
         auto owner = weak.lock();
         return owner && has(pane) && active() == pane && pane->term == owner && pane->tab->privacy == privacy;
     };
+    state->origin = pane;
+    state->bookmark = [this, pane](int index) { return toggle_pin(pane, index); };
+    state->visit = [this, pane, d, find = state.get()](int index, const SearchPreview::Document &document,
+                                                       const SearchPreview::Hit &hit) {
+        GtkWidget *card = nullptr;
+        long row = -1;
+        if (pane->mode == "chat" || pane->mode == "block") {
+            card = gtk_widget_get_first_child(pane->list);
+            for (int i = 0; card && i < index; ++i)
+                card = gtk_widget_get_next_sibling(card);
+            if (!card || !gtk_widget_get_mapped(card))
+                return find->advise("This card is not visible. The preview is still available.");
+        } else {
+            // Reflow or eviction may have reassigned this row to another command.
+            if (size_t(index) < pane->rows.size() && pane->rows[index] > 0) {
+                auto start = pane->rows[index];
+                if (document.output && hit.line <= size_t(G_MAXLONG - start) &&
+                    block_menu::verified_row(pane, start + long(hit.line)) == index)
+                    row = start + long(hit.line);
+                else if (block_menu::verified_row(pane, start - 1) == index)
+                    row = start - 1;
+            }
+            if (row < 0)
+                return find->advise("No verified terminal position. The preview is still available.");
+        }
+        navigate(pane, index, true);
+        if (card) {
+            if (document.output && !mark_card_hit(card, pane->blocks[index], document, hit))
+                notify("Jumped to the command. The match is outside the visible output.");
+        } else {
+            auto *offset = gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(pane->term->vte));
+            gtk_adjustment_set_value(offset, row);
+        }
+        gtk_window_close(d);
+    };
     // The Copy command has its own lambda. Compare with the effective binding
     // so assigning Ctrl+Shift+C to another command also releases it here.
     auto binding = shortcuts.find({GDK_KEY_c, GDK_CONTROL_MASK | GDK_SHIFT_MASK});
@@ -324,6 +409,15 @@ void Window::search() {
         for (const auto &command : commands)
             if (command.id == "copy")
                 state->copy_key = binding->second.target_type() == command.run.target_type();
+    binding = shortcuts.find({GDK_KEY_b, GDK_CONTROL_MASK | GDK_SHIFT_MASK});
+    if (binding != shortcuts.end())
+        for (const auto &command : commands)
+            if ((command.id == "toggle_block_pinned" || command.id == "toggle_current_command_bookmark") &&
+                binding->second.target_type() == command.run.target_type())
+                state->pin_key = true;
+    state->jump_key = !shortcuts.contains({GDK_KEY_j, GDK_ALT_MASK});
+    state->first_key = !shortcuts.contains({GDK_KEY_i, GDK_ALT_MASK});
+    state->newest_key = !shortcuts.contains({GDK_KEY_n, GDK_ALT_MASK});
     state->all_key = !shortcuts.contains({GDK_KEY_m, GDK_ALT_MASK});
     state->context_key = !shortcuts.contains({GDK_KEY_k, GDK_ALT_MASK});
     state->excerpt_key = !shortcuts.contains({GDK_KEY_c, GDK_ALT_MASK});
@@ -346,6 +440,28 @@ void Window::search() {
     visible(state->badge, false);
     state->message = add(controls, expand(label("Enter text or /pattern/", "caption")));
     state->preview_box = add(body, column());
+    auto *filters = add(state->preview_box, row(10));
+    const char *scopes[] = {"All text", "Commands", "Output", nullptr};
+    state->scope = add(filters, gtk_drop_down_new_from_strings(scopes));
+    gtk_widget_set_tooltip_text(state->scope, "Search commands, output or both");
+    state->first = add(filters, gtk_check_button_new_with_label("One per block"));
+    gtk_widget_set_tooltip_text(state->first,
+                                state->first_key ? "First match per block · Alt+I" : "First match per block");
+    state->newest = add(filters, gtk_check_button_new_with_label("Newest first"));
+    gtk_widget_set_tooltip_text(state->newest,
+                                state->newest_key ? "Newest blocks first · Alt+N" : "Newest blocks first");
+    add(filters, expand(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0)));
+    state->pin = add(filters, button(
+                                  "Pin", [state] { state->activate(true); },
+                                  state->pin_key ? "Toggle bookmark · Ctrl+Shift+B" : "Toggle bookmark"));
+    state->jump = add(filters, button(
+                                   "Jump", [state] { state->activate(false); },
+                                   state->jump_key ? "Jump to record · Alt+J" : "Jump to record"));
+    g_signal_connect(state->scope, "notify::selected",
+                     G_CALLBACK(+[](GObject *, GParamSpec *, Find *state) { state->prepare(); }),
+                     state.get());
+    for (auto *option : {state->first, state->newest})
+        connect(option, "toggled", [state] { state->prepare(); });
     state->location = add(state->preview_box, label("", "caption"));
     state->view = GTK_TEXT_VIEW(gtk_text_view_new());
     gtk_text_view_set_editable(state->view, false);
@@ -387,7 +503,7 @@ void Window::search() {
         if (state->closed)
             return;
         visible(state->preview_box, state->previewing());
-        gtk_window_set_default_size(d, 520, state->previewing() ? 460 : -1);
+        gtk_window_set_default_size(d, 520, state->previewing() ? 500 : -1);
         state->prepare();
         // Auto-selecting the query can take ownership of the terminal's
         // primary selection. Leave any deliberate query selection intact.

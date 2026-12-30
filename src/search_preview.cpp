@@ -1,5 +1,7 @@
 #include "search_preview.hpp"
 #include <glib.h>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace temper {
 namespace {
@@ -9,6 +11,13 @@ constexpr size_t max_line = 64 * 1024;
 constexpr size_t max_hits = 10000;
 constexpr int max_copy_lines = 500;
 constexpr std::string_view marker = "[... truncated ...]\n";
+
+// Display normalization can make distinct inputs look identical. Keep a
+// fingerprint of the original bytes instead of a second, unsanitized copy.
+std::string fingerprint(const std::string &source) {
+    g_autofree char *sum = g_compute_checksum_for_string(G_CHECKSUM_SHA256, source.data(), source.size());
+    return sum ? sum : "";
+}
 
 bool escape(gunichar c) {
     return (g_unichar_iscntrl(c) && c != '\n' && c != '\t') || (c >= 0x202a && c <= 0x202e) ||
@@ -29,6 +38,7 @@ SearchPreview::Excerpt reject(const char *reason) {
 } // namespace
 
 SearchPreview::SearchPreview(const std::vector<Block> &blocks) {
+    std::unordered_map<std::uint64_t, size_t> counts;
     size_t bytes = 0;
     auto push = [&](const Block &b, const std::string &src, bool output) {
         if (src.empty())
@@ -70,21 +80,55 @@ SearchPreview::SearchPreview(const std::vector<Block> &blocks) {
             if (bytes + doc.text.size() > max_bytes)
                 return false;
         }
+        fingerprints.push_back(b.id ? fingerprint(src) : "");
         bytes += doc.text.size();
         return true;
     };
     for (const auto &b : blocks) {
+        ++counts[b.id];
         if (!push(b, b.command, false) || (b.output_available && !push(b, b.output, true))) {
             oversized = true;
             fields.clear();
+            fingerprints.clear();
+            boundaries.resize(1);
             return;
         }
+        if (boundaries.back() != fields.size())
+            boundaries.push_back(fields.size());
         if (!b.output_available)
             ++missing_outputs;
     }
+    // An ambiguous original ID remains ambiguous after one duplicate is evicted.
+    for (size_t i = 0; i < fields.size(); ++i)
+        if (counts[fields[i].id] != 1)
+            fingerprints[i].clear();
 }
 
-std::string SearchPreview::find(const std::string &query, bool regex, bool exact) {
+int SearchPreview::resolve(size_t current, const std::vector<Block> &blocks) const {
+    if (current >= results.size())
+        return -1;
+    auto field = results[current].document;
+    const auto &doc = fields[field];
+    if (!doc.id || fingerprints[field].empty())
+        return -1;
+    int found = -1;
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        const auto &b = blocks[i];
+        if (b.id != doc.id)
+            continue;
+        if (found >= 0 || i > G_MAXINT || b.private_record != doc.private_record ||
+            (doc.output && (!b.output_available || b.output_truncated != doc.truncated)))
+            return -1;
+        const auto &source = doc.output ? b.output : b.command;
+        if (source.size() > max_bytes || fingerprint(source) != fingerprints[field])
+            return -1;
+        found = static_cast<int>(i);
+    }
+    return found;
+}
+
+std::string SearchPreview::find(const std::string &query, bool regex, bool exact, Scope scope,
+                                bool first_per_block, bool newest_first) {
     results.clear();
     if (oversized)
         return "Preview exceeds 1 MiB or 4096 fields";
@@ -107,12 +151,8 @@ std::string SearchPreview::find(const std::string &query, bool regex, bool exact
 
     // Search each logical line separately and translate monotone byte offsets
     // to scalar offsets in a single pass. A hit never crosses fields or lines.
-    auto fail = [&](const char *reason) {
-        results.clear();
-        return std::string(reason);
-    };
     auto deadline = g_get_monotonic_time() + 100000;
-    for (size_t index = 0; index < fields.size(); ++index) {
+    auto scan = [&](size_t index) -> std::string {
         const auto &doc = fields[index].text;
         size_t position = 0, line_number = 0;
         int base = 0;
@@ -120,9 +160,9 @@ std::string SearchPreview::find(const std::string &query, bool regex, bool exact
             auto end = doc.find('\n', position);
             auto size = (end == std::string::npos ? doc.size() : end) - position;
             if (size > max_line)
-                return fail("Preview line exceeds 64 KiB");
+                return "Preview line exceeds 64 KiB";
             if (g_get_monotonic_time() > deadline)
-                return fail("Preview time limit reached");
+                return "Preview time limit reached";
             auto *line = doc.data() + position;
             g_autoptr(GMatchInfo) match = nullptr;
             g_autoptr(GError) error = nullptr;
@@ -131,26 +171,53 @@ std::string SearchPreview::find(const std::string &query, bool regex, bool exact
             while (match && g_match_info_matches(match)) {
                 int first, last;
                 if (!g_match_info_fetch_pos(match, 0, &first, &last) || first < previous || last <= first)
-                    return fail("Empty or overlapping matches are unsupported");
+                    return "Empty or overlapping matches are unsupported";
                 if (size_t(last) > size || (line[first] & 0xc0) == 0x80 ||
                     (size_t(last) < size && (line[last] & 0xc0) == 0x80))
-                    return fail("Match splits a UTF-8 character");
+                    return "Match splits a UTF-8 character";
                 if (results.size() == max_hits)
-                    return fail("More than 10000 matches. Narrow the search.");
+                    return "More than 10000 matches. Narrow the search.";
                 if (g_get_monotonic_time() > deadline)
-                    return fail("Preview time limit reached");
+                    return "Preview time limit reached";
                 int start = base + g_utf8_strlen(line + previous, first - previous);
                 base = start + g_utf8_strlen(line + first, last - first);
                 results.push_back({index, start, base, line_number, position, position + size});
+                if (first_per_block)
+                    return {};
                 previous = last;
                 if (!g_match_info_next(match, &error))
                     break;
             }
             if (error)
-                return fail("Preview regex evaluation limit reached");
+                return "Preview regex evaluation limit reached";
             base += g_utf8_strlen(line + previous, size - previous) + 1;
             position += size + 1;
             ++line_number;
+        }
+        return {};
+    };
+    // Reverse the blocks, never their fields or lines. Zero IDs have no
+    // stable identity, so each original block still gets its own first hit.
+    std::unordered_set<std::uint64_t> matched;
+    for (size_t i = 1; i < boundaries.size(); ++i) {
+        size_t block = newest_first ? boundaries.size() - i : i;
+        size_t first = boundaries[block - 1];
+        auto id = fields[first].id;
+        if (first_per_block && id && matched.contains(id))
+            continue;
+        for (size_t index = first; index < boundaries[block]; ++index) {
+            if ((scope == Scope::command && fields[index].output) ||
+                (scope == Scope::output && !fields[index].output))
+                continue;
+            if (auto error = scan(index); !error.empty()) {
+                results.clear();
+                return error;
+            }
+            if (first_per_block && !results.empty() && results.back().document == index) {
+                if (id)
+                    matched.insert(id);
+                break;
+            }
         }
     }
     return results.empty() ? "No matches in retained text" : "";
