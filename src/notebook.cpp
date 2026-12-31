@@ -110,11 +110,78 @@ GtkWidget *text_box(const string &text) {
     return box;
 }
 
+// Keep only a prefix that could still form a valid UTF-8 character. A malformed
+// sequence (including an embedded NUL) must not swallow the text following it.
+string decode_output(string &tail, std::string_view bytes) {
+    tail.append(bytes);
+    string text;
+    std::string_view rest(tail);
+    while (!rest.empty()) {
+        const char *bad;
+        g_utf8_validate(rest.data(), rest.size(), &bad);
+        auto valid = size_t(bad - rest.data());
+        text.append(rest.data(), valid);
+        rest.remove_prefix(valid);
+        if (rest.empty())
+            break;
+        unsigned char lead = rest[0];
+        size_t used = 1;
+        if (lead >= 0xc2 && lead <= 0xf4) {
+            // Exclude overlong encodings, surrogates and values above U+10FFFF.
+            int lo = lead == 0xe0 ? 0xa0 : lead == 0xf0 ? 0x90 : 0x80;
+            int hi = lead == 0xed ? 0x9f : lead == 0xf4 ? 0x8f : 0xbf;
+            while (used < rest.size() && used < size_t(g_utf8_skip[lead])) {
+                unsigned char c = rest[used];
+                if (c < lo || c > hi)
+                    break;
+                ++used;
+                lo = 0x80;
+                hi = 0xbf;
+            }
+            if (used == rest.size() && used < size_t(g_utf8_skip[lead]))
+                break;
+        }
+        text += "�";
+        rest.remove_prefix(used);
+    }
+    tail.erase(0, tail.size() - rest.size());
+    return text;
+}
+
+void append_output(GtkWidget *box, const string &text) {
+    if (text.empty())
+        return;
+    auto *view = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(box));
+    auto *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
+    GtkTextIter end;
+    gtk_text_buffer_get_end_iter(buffer, &end);
+    // If the selection ends at the append point, preserve its original extent.
+    GtkTextMark *edge = nullptr;
+    int offset = 0;
+    if (gtk_text_buffer_get_has_selection(buffer)) {
+        for (auto *mark : {gtk_text_buffer_get_insert(buffer), gtk_text_buffer_get_selection_bound(buffer)}) {
+            GtkTextIter pos;
+            gtk_text_buffer_get_iter_at_mark(buffer, &pos, mark);
+            if (gtk_text_iter_is_end(&pos)) {
+                edge = mark;
+                offset = gtk_text_iter_get_offset(&pos);
+                break;
+            }
+        }
+    }
+    gtk_text_buffer_insert(buffer, &end, text.data(), text.size());
+    if (edge) {
+        gtk_text_buffer_get_iter_at_offset(buffer, &end, offset);
+        gtk_text_buffer_move_mark(buffer, edge, &end);
+    }
+}
+
 struct Cell {
     string script, cwd, interpreter;
     GtkWidget *status{}, *run{}, *stop{};
     std::array<GtkWidget *, 2> views{};
     std::array<int, 2> pipes{-1, -1};
+    std::array<string, 2> tails{};
     size_t retained = 0;
     bool clipped = false;
     GPid child = 0;
@@ -124,6 +191,13 @@ struct Cell {
 
     void report(const string &value) { gtk_label_set_text(GTK_LABEL(status), value.c_str()); }
 
+    void flush(size_t index) {
+        if (!tails[index].empty()) {
+            append_output(views[index], "�");
+            tails[index].clear();
+        }
+    }
+
     void drain(size_t index) {
         int fd = pipes[index];
         if (fd < 0)
@@ -131,6 +205,8 @@ struct Cell {
         char bytes[8192];
         for (int i = 0; i < 16; ++i) {
             auto n = read(fd, bytes, sizeof bytes);
+            if (!n)
+                flush(index);
             if (n <= 0)
                 break;
             auto keep = std::min(size_t(n), max_output - retained);
@@ -139,10 +215,11 @@ struct Cell {
             if (keep == 0)
                 continue;
             retained += keep;
-            auto text = take(g_utf8_make_valid(bytes, keep));
-            auto *view = gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(views[index]));
-            auto *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
-            gtk_text_buffer_insert_at_cursor(buffer, text.c_str(), -1);
+            append_output(views[index], decode_output(tails[index], {bytes, keep}));
+            if (retained == max_output) {
+                flush(0);
+                flush(1);
+            }
         }
     }
 
@@ -166,6 +243,8 @@ struct Cell {
         if (update) {
             drain(0);
             drain(1);
+            flush(0);
+            flush(1);
             string message = cancelled                         ? "Stopped"
                              : waited > 0 && WIFEXITED(result) ? "Exit " + std::to_string(WEXITSTATUS(result))
                                                                : "Terminated";
@@ -230,6 +309,7 @@ struct Cell {
         ++running;
         retained = 0;
         clipped = false;
+        tails = {};
         for (size_t i = 0; i < 2; ++i) {
             if (fcntl(pipes[i], F_SETFL, O_NONBLOCK) < 0) {
                 finish(true, false);

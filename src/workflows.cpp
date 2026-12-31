@@ -265,7 +265,29 @@ WorkflowLibrary discover_workflows() {
     return result;
 }
 
-string render_workflow(const Workflow &w, const map<string, string> &values) {
+bool workflow_matches(const Workflow &w, const string &query) {
+    if (!g_utf8_validate(query.data(), query.size(), nullptr))
+        return false;
+    auto fold = [](string_view text) { return ui::take(g_utf8_casefold(text.data(), text.size())); };
+    auto term = fold(trim(query));
+    auto matches = [&](const string &field) { return fold(field).find(term) != string::npos; };
+    return term.empty() || matches(w.name) || matches(w.description) || matches(w.command) ||
+           any_of(w.tags.begin(), w.tags.end(), matches);
+}
+
+namespace {
+// Preview and insertion share the exact same brace parsing and safety limits.
+// A preview can contain unfilled fields. Insertion always requires a complete command.
+struct Expansion {
+    string text, missing;
+
+    void require_complete() const {
+        if (!missing.empty())
+            throw runtime_error("missing values: " + missing);
+    }
+};
+
+Expansion expand_template(const Workflow &w, const map<string, string> &values) {
     validate(w);
     map<string, optional<string>, less<>> bindings;
     for (auto &a : w.args) {
@@ -307,10 +329,13 @@ string render_workflow(const Workflow &w, const map<string, string> &values) {
                 if (auto p = bindings.find(name); p != bindings.end()) {
                     if (p->second)
                         out += *p->second;
-                    else if (seen.insert(name).second) {
-                        if (!missing.empty())
-                            missing += ", ";
-                        missing += name;
+                    else {
+                        out += s.substr(i, end + width - i);
+                        if (seen.insert(name).second) {
+                            if (!missing.empty())
+                                missing += ", ";
+                            missing += name;
+                        }
                     }
                     i = end + width;
                 } else if (twice) {
@@ -327,13 +352,10 @@ string render_workflow(const Workflow &w, const map<string, string> &values) {
             ++i;
         out += s[i++];
     }
-    if (!missing.empty())
-        throw runtime_error("missing values: " + missing);
     check(out, max_command);
-    return out;
+    return {std::move(out), std::move(missing)};
 }
 
-namespace {
 // A delayed activation can keep a button or entry alive after its window
 // closes. Never use its sibling widgets (or the insertion callback) then.
 struct DialogRef {
@@ -348,16 +370,18 @@ struct DialogRef {
     }
 };
 
-void arguments(GtkWindow *library, const Workflow &w, WorkflowInsert insert) {
+void arguments(GtkWindow *parent, const Workflow &w, WorkflowInsert insert, bool close_library) {
     using namespace ui;
     auto body = pad(column(12), 18);
-    auto dlg = dialog(library, w.name.c_str(), 530, 370, body);
+    auto dlg = dialog(parent, w.name.c_str(), 530, 370, body);
     auto owner = make_shared<DialogRef>(dlg);
     if (!w.description.empty())
         add(body, label(w.description));
-    add(body, label(w.source, "dim-label"));
-    auto fields = column(8);
-    add(body, scroll(fields));
+    if (!w.source.empty())
+        add(body, label(w.source, "dim-label"));
+    auto fields = w.args.empty() ? nullptr : column(8);
+    if (fields)
+        add(body, scroll(fields));
     map<string, GtkWidget *> entries;
     for (auto &arg : w.args) {
         auto item = add(fields, row());
@@ -375,13 +399,18 @@ void arguments(GtkWindow *library, const Workflow &w, WorkflowInsert insert) {
         };
         add(item, icon("edit-undo-symbolic", "Restore initial value", reset));
     }
-    auto preview = add(body, label("", "monospace"));
+    auto preview = label("", "monospace");
+    gtk_label_set_selectable(GTK_LABEL(preview), true);
     gtk_label_set_wrap(GTK_LABEL(preview), true);
     gtk_label_set_wrap_mode(GTK_LABEL(preview), PANGO_WRAP_WORD_CHAR);
-    gtk_label_set_lines(GTK_LABEL(preview), 4);
+    gtk_label_set_ellipsize(GTK_LABEL(preview), PANGO_ELLIPSIZE_NONE);
+    auto area = add(body, scroll(preview));
+    gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(area), 52);
+    gtk_widget_set_valign(preview, GTK_ALIGN_START);
     auto error = add(body, label("", "error"));
     gtk_label_set_wrap(GTK_LABEL(error), true);
-    gtk_label_set_ellipsize(GTK_LABEL(error), PANGO_ELLIPSIZE_NONE);
+    gtk_label_set_wrap_mode(GTK_LABEL(error), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_lines(GTK_LABEL(error), 3);
     visible(error, false);
     auto submit = add(body, styled(gtk_button_new_with_label("Insert at prompt"), "suggested-action"));
     // Share one copy of the template, bindings and submission guard across
@@ -396,24 +425,26 @@ void arguments(GtkWindow *library, const Workflow &w, WorkflowInsert insert) {
         map<string, string> values;
         for (auto &[name, entry] : entries)
             values[name] = gtk_editable_get_text(GTK_EDITABLE(entry));
-        string rendered;
+        Expansion result;
+        bool complete = false;
         try {
-            rendered = render_workflow(w, values);
+            result = expand_template(w, values);
+            result.require_complete();
+            complete = true;
         } catch (const runtime_error &e) {
-            gtk_label_set_text(GTK_LABEL(preview), e.what());
-            gtk_widget_set_sensitive(submit, false);
-            return;
+            gtk_label_set_text(GTK_LABEL(error), e.what());
+            visible(error, true);
         }
-        gtk_widget_set_sensitive(submit, true);
-        gtk_label_set_text(GTK_LABEL(preview), rendered.c_str());
-        if (!commit)
+        gtk_label_set_text(GTK_LABEL(preview), result.text.c_str());
+        gtk_widget_set_sensitive(submit, complete);
+        if (!commit || !complete)
             return;
         auto *parent = gtk_window_get_transient_for(form);
         if (!parent || !gtk_widget_get_realized(GTK_WIDGET(parent)))
             return;
         g_autoptr(GtkWindow) picker = GTK_WINDOW(g_object_ref(parent));
         submitting = true;
-        auto rejection = insert(rendered);
+        auto rejection = insert(result.text);
         if (!gtk_widget_get_realized(GTK_WIDGET(form)))
             return;
         if (rejection) {
@@ -423,7 +454,8 @@ void arguments(GtkWindow *library, const Workflow &w, WorkflowInsert insert) {
             return;
         }
         gtk_window_destroy(form);
-        gtk_window_destroy(picker);
+        if (close_library && gtk_widget_get_realized(GTK_WIDGET(picker)))
+            gtk_window_destroy(picker);
     };
     auto state = make_shared<decltype(update)>(std::move(update));
     auto refresh = [state](bool commit) { (*state)(commit); };
@@ -434,11 +466,19 @@ void arguments(GtkWindow *library, const Workflow &w, WorkflowInsert insert) {
     connect(submit, "clicked", [refresh] { refresh(true); });
     gtk_window_present(dlg);
     refresh(false);
-}
-string folded(const string &s) {
-    return ui::take(g_utf8_casefold(s.c_str(), -1));
+    gtk_widget_grab_focus(w.args.empty() ? submit : entries.at(w.args.front().name));
 }
 } // namespace
+
+string render_workflow(const Workflow &workflow, const map<string, string> &values) {
+    auto result = expand_template(workflow, values);
+    result.require_complete();
+    return std::move(result.text);
+}
+
+void workflow_form(GtkWindow *parent, Workflow workflow, WorkflowInsert insert) {
+    arguments(parent, workflow, std::move(insert), false);
+}
 
 void workflows(GtkWindow *parent, string query, WorkflowInsert insert) {
     using namespace ui;
@@ -472,21 +512,19 @@ void workflows(GtkWindow *parent, string query, WorkflowInsert insert) {
                                         : to_string(library.entries.size()) + " workflows · " +
                                               directories().front().string();
             gtk_label_set_text(GTK_LABEL(data->footer), hint.c_str());
-            vector<pair<GtkWidget *, string>> rows;
+            vector<pair<GtkWidget *, shared_ptr<Workflow>>> rows;
             for (auto &w : library.entries) {
                 auto btn = add(data->list, gtk_button_new());
                 auto col = column(4);
                 gtk_button_set_child(GTK_BUTTON(btn), col);
                 add(col, label(w.name));
                 add(col, label(w.description.empty() ? w.command : w.description, "dim-label"));
-                string index = w.name + " " + w.description + " " + w.command;
-                for (auto &tag : w.tags)
-                    index += " " + tag;
-                rows.emplace_back(btn, folded(index));
-                connect(btn, "clicked", [owner, w, insert = data->insert] {
+                auto workflow = make_shared<Workflow>(std::move(w));
+                rows.emplace_back(btn, workflow);
+                connect(btn, "clicked", [owner, workflow, insert = data->insert] {
                     g_autoptr(GtkWindow) picker = owner->acquire();
                     if (picker)
-                        arguments(picker, w, insert);
+                        arguments(picker, *workflow, insert, true);
                 });
             }
             auto empty =
@@ -496,10 +534,10 @@ void workflows(GtkWindow *parent, string query, WorkflowInsert insert) {
                 g_autoptr(GtkWindow) picker = owner->acquire();
                 if (!picker)
                     return;
-                auto q = folded(gtk_editable_get_text(GTK_EDITABLE(search)));
+                string q = gtk_editable_get_text(GTK_EDITABLE(search));
                 GtkWidget *first = nullptr;
-                for (auto &[btn, text] : rows) {
-                    bool match = text.find(q) != string::npos;
+                for (auto &[btn, workflow] : rows) {
+                    bool match = workflow_matches(*workflow, q);
                     visible(btn, match);
                     if (match && !first)
                         first = btn;

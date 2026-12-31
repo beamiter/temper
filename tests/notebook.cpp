@@ -8,12 +8,24 @@
 namespace {
 namespace fs = std::filesystem;
 
+std::string contents(GtkTextBuffer *buffer) {
+    GtkTextIter first, last;
+    gtk_text_buffer_get_bounds(buffer, &first, &last);
+    g_autofree char *text = gtk_text_buffer_get_text(buffer, &first, &last, false);
+    return text;
+}
+
 GtkWidget *find(GtkWidget *root, GType type, const char *text) {
     if (g_type_is_a(G_OBJECT_TYPE(root), type)) {
-        auto *value = GTK_IS_BUTTON(root) ? gtk_button_get_label(GTK_BUTTON(root))
-                                          : gtk_label_get_text(GTK_LABEL(root));
-        if (g_strcmp0(value, text) == 0)
-            return root;
+        if (GTK_IS_TEXT_VIEW(root)) {
+            if (contents(gtk_text_view_get_buffer(GTK_TEXT_VIEW(root))) == text)
+                return root;
+        } else {
+            auto *value = GTK_IS_BUTTON(root) ? gtk_button_get_label(GTK_BUTTON(root))
+                                              : gtk_label_get_text(GTK_LABEL(root));
+            if (g_strcmp0(value, text) == 0)
+                return root;
+        }
     }
     for (auto *child = gtk_widget_get_first_child(root); child; child = gtk_widget_get_next_sibling(child))
         if (auto *match = find(child, type, text))
@@ -55,16 +67,94 @@ void click(GtkWidget *root, const char *label) {
 
 int count_buffers(GtkWidget *widget, const std::string &text) {
     int count = 0;
-    if (GTK_IS_TEXT_VIEW(widget)) {
-        auto *buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(widget));
-        GtkTextIter first, last;
-        gtk_text_buffer_get_bounds(buffer, &first, &last);
-        g_autofree char *value = gtk_text_buffer_get_text(buffer, &first, &last, false);
-        count = text == value;
-    }
+    if (GTK_IS_TEXT_VIEW(widget))
+        count = contents(gtk_text_view_get_buffer(GTK_TEXT_VIEW(widget))) == text;
     for (auto *w = gtk_widget_get_first_child(widget); w; w = gtk_widget_get_next_sibling(w))
         count += count_buffers(w, text);
     return count;
+}
+
+void notebook_streams() {
+    g_autofree char *tmp = g_dir_make_tmp("temper-streams-XXXXXX", nullptr);
+    assert(tmp);
+    auto home = fs::canonical(tmp);
+    auto file = home / "streams.jtnb.md";
+    // Each gate opens only after the first bytes have reached the actual text buffers.
+    std::ofstream(file) << R"(~~~bash
+wait_for_gate() {
+    while [ ! -f "$1" ]; do
+        (( SECONDS < 12 )) || exit 1
+        sleep 0.02
+    done
+}
+if [ -f cap ]; then
+    printf 'e\346' >&2
+    wait_for_gate fill
+    printf '%0127d\n' {1..2047}
+    printf '%0124d\344\270\255' 0
+elif [ -f again ]; then
+    printf '\270\255!\000\377x\360\237'
+    printf '\226\207' >&2
+else
+    printf 'abc\344'
+    printf 'uvw\346\226' >&2
+    wait_for_gate go
+    printf '\270\255xyz\360\237'
+    printf '\207\303' >&2
+    wait_for_gate end
+    printf '\231\202'
+    printf '\251' >&2
+fi
+~~~
+)";
+    auto *parent = GTK_WINDOW(gtk_window_new());
+    gtk_window_present(parent);
+    temper::notebook(parent, home.string(), file.string());
+    auto *viewer = window("Temper · Notebook");
+    auto output = [&](const char *prefix) {
+        return gtk_text_view_get_buffer(GTK_TEXT_VIEW(wait_for(viewer, GTK_TYPE_TEXT_VIEW, prefix)));
+    };
+    auto signal = [&](const char *name) { std::ofstream(home / name) << "ready"; };
+    click(viewer, "Run cell");
+    auto *out = output("abc");
+    auto *err = output("uvw");
+    GtkTextIter first, last;
+    gtk_text_buffer_get_iter_at_offset(out, &first, 1);
+    gtk_text_buffer_place_cursor(out, &first);
+    gtk_text_buffer_get_bounds(err, &first, &last);
+    gtk_text_buffer_select_range(err, &first, &last);
+    signal("go");
+    assert(output("abc中xyz") == out && output("uvw文") == err);
+    signal("end");
+    wait_for(viewer, GTK_TYPE_LABEL, "Exit 0");
+    assert(contents(out) == "abc中xyz🙂" && contents(err) == "uvw文é");
+    gtk_text_buffer_get_iter_at_mark(out, &first, gtk_text_buffer_get_insert(out));
+    assert(gtk_text_iter_get_offset(&first) == 1);
+    assert(gtk_text_buffer_get_selection_bounds(err, &first, &last));
+    assert(gtk_text_iter_get_offset(&first) == 0 && gtk_text_iter_get_offset(&last) == 3);
+
+    fs::remove(home / "go");
+    click(viewer, "Run cell");
+    assert(output("abc") == out && output("uvw") == err);
+    click(viewer, "Stop");
+    wait_for(viewer, GTK_TYPE_LABEL, "Stopped");
+    assert(contents(out) == "abc�" && contents(err) == "uvw�");
+    signal("again");
+    click(viewer, "Run cell");
+    wait_for(viewer, GTK_TYPE_LABEL, "Exit 0");
+    assert(contents(out) == "��!��x�" && contents(err) == "��");
+
+    // stderr consumes two raw bytes, leaving room for only two bytes of the last character.
+    signal("cap");
+    click(viewer, "Run cell");
+    assert(output("e") == err);
+    signal("fill");
+    wait_for(viewer, GTK_TYPE_LABEL, "Exit 0 · output truncated");
+    auto capped = contents(out);
+    assert(capped.size() == 2047 * 128 + 124 + 3 && capped.ends_with("�"));
+    assert(contents(err) == "e�");
+    gtk_window_destroy(parent);
+    fs::remove_all(home);
 }
 
 void notebook_dialogs() {
@@ -180,6 +270,8 @@ int main() {
     for (int i = 0; i < 129; ++i)
         many += i % 2 ? "```sh\ntrue\n```\n" : "~~~sh\ntrue\n~~~\n";
     assert(rejected(many));
-    if (gtk_init_check())
+    if (gtk_init_check()) {
+        notebook_streams();
         notebook_dialogs();
+    }
 }

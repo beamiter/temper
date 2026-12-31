@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <limits>
 #include <optional>
+#include <unistd.h>
 
 namespace temper {
 using namespace ui;
@@ -45,8 +46,14 @@ bool Window::has(Pane *p) const {
                 return true;
     return false;
 }
-Tab *Window::make_tab() {
-    auto *tab = groups.emplace_back(make_unique<Tab>()).get();
+Tab *Window::make_tab(const Tab *source) {
+    auto item = make_unique<Tab>();
+    // Inherit privacy before the tab can be observed by GTK or session saving.
+    if (source) {
+        item->privacy = source->privacy;
+        item->custom = source->custom;
+    }
+    auto *tab = groups.emplace_back(std::move(item)).get();
     tab->page = expand(column(0), true);
     gtk_stack_add_child(GTK_STACK(stack), tab->page);
     return tab;
@@ -59,6 +66,22 @@ void Window::new_tab(string mode, string directory, Strings args, int directory_
     auto *tab = make_tab();
     auto *p = make_pane(tab, mode, directory, std::move(args), directory_fd);
     add(tab->page, p->root);
+    focus(p);
+}
+void Window::duplicate_tab(Tab *source) {
+    if (closing || !source || !ranges::any_of(groups, [source](auto &tab) { return tab.get() == source; }) ||
+        !source->current)
+        return;
+    auto *pane = source->current;
+    auto directory = pane->term->cwd();
+    error_code ec;
+    if (!filesystem::path(directory).is_absolute() || !filesystem::is_directory(directory, ec) ||
+        access(directory.c_str(), X_OK))
+        directory = g_get_home_dir();
+    auto *copy = make_tab(source);
+    // Always start a fresh configured shell, including for SSH and IDE tabs.
+    auto *p = make_pane(copy, pane->mode, directory, {});
+    add(copy->page, p->root);
     focus(p);
 }
 Pane *Window::make_pane(Tab *tab, string mode, string dir, Strings args, int directory_fd) {
@@ -542,6 +565,42 @@ void Window::cycle(int delta, int number) {
     if (index < n)
         focus(list[index]->current);
 }
+namespace {
+void tab_menu(GtkGestureClick *click, int, double x, double y, Action *duplicate) {
+    auto *group = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(click));
+    gtk_gesture_set_state(GTK_GESTURE(click), GTK_EVENT_SEQUENCE_CLAIMED);
+    auto *prior = gtk_root_get_focus(gtk_widget_get_root(group));
+    auto *popover = gtk_popover_new();
+    gtk_widget_set_parent(popover, group);
+    gtk_popover_set_has_arrow(GTK_POPOVER(popover), false);
+    auto *item = button("Duplicate tab", [popover, run = *duplicate] {
+        if (!gtk_widget_get_root(popover))
+            return;
+        gtk_popover_popdown(GTK_POPOVER(popover));
+        run();
+    });
+    gtk_popover_set_child(GTK_POPOVER(popover), styled(item, "flat"));
+    // Escape must return typing to the same shell, even on a background tab's menu.
+    if (prior && VTE_IS_TERMINAL(prior))
+        g_signal_connect_object(popover, "closed", G_CALLBACK(+[](GtkPopover *, GtkWidget *widget) {
+                                    if (gtk_widget_get_mapped(widget))
+                                        gtk_widget_grab_focus(widget);
+                                }),
+                                prior, G_CONNECT_AFTER);
+    connect(popover, "closed", [popover] {
+        g_object_ref(popover);
+        later([popover] {
+            if (gtk_widget_get_parent(popover))
+                gtk_widget_unparent(popover);
+            g_object_unref(popover);
+        });
+    });
+    GdkRectangle rect{int(x), int(y), 1, 1};
+    gtk_popover_set_pointing_to(GTK_POPOVER(popover), &rect);
+    gtk_popover_popup(GTK_POPOVER(popover));
+}
+} // namespace
+
 void Window::refresh_tabs() {
     if (!current || closing)
         return;
@@ -561,6 +620,18 @@ void Window::refresh_tabs() {
         auto *go = add(group, expand(styled(button("", [this, t] { focus(t->current); }), "flat")));
         if (t->panes.size() == 1)
             drag_source(go, t->current);
+        auto *click = gtk_gesture_click_new();
+        gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), GDK_BUTTON_SECONDARY);
+        gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(click), GTK_PHASE_CAPTURE);
+        auto *duplicate = new Action([this, t, pane = t->current, weak = weak_ptr(t->current->term)] {
+            auto owner = weak.lock();
+            if (owner && has(pane) && pane->tab == t && pane->term == owner)
+                duplicate_tab(t);
+        });
+        g_signal_connect_data(
+            click, "pressed", G_CALLBACK(tab_menu), duplicate,
+            [](gpointer p, GClosure *) { delete static_cast<Action *>(p); }, G_CONNECT_DEFAULT);
+        gtk_widget_add_controller(group, GTK_EVENT_CONTROLLER(click));
         auto *title = label(prefix + t->title());
         gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_MIDDLE);
         gtk_button_set_child(GTK_BUTTON(go), title);

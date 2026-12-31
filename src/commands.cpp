@@ -262,7 +262,7 @@ void Window::setup_commands() {
         else
             notify("No previous tab matches the filter");
     });
-    bind("duplicate_tab", "Duplicate tab · 复制标签", "", [this] { new_tab(active()->mode); });
+    bind("duplicate_tab", "Duplicate tab · 复制标签", "", [this] { duplicate_tab(current); });
     bind("rename_tab", "Rename tab · 重命名标签", "", [this] { rename(); });
     bind("toggle_tab_pinned", "Pin or unpin tab · 置顶标签", "", [this] {
         current->pinned = !current->pinned;

@@ -4,7 +4,7 @@ Temper 是用 C++20、GTK 4 和 VTE 写的 Linux 桌面终端，参考 [Anvil](h
 
 ![Temper 中的命令卡片、Git 状态与 Winter 壁纸](docs/temper.png)
 
-当前版本为 0.23.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Eva 的跨应用材料同步和计划任务持久化、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
+当前版本为 0.24.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Eva 的跨应用材料同步和计划任务持久化、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
 
 ## 构建与安装
 
@@ -159,9 +159,11 @@ make -j4
 
 在 Vim 普通模式下打开 **Code**。查找定义优先使用 `LspGotoDefinition`，也可使用 Vim 的 tags 文件。悬停文档、引用、格式化和重命名需要 Vim 中已有的 `LspHover`、`LspShowReferences`、`LspFormat` 和 `LspRename` 命令。缺少命令时相应操作不可用。格式化和重命名需再次确认，重命名可能影响多个文件，请在 Vim 中检查插件的修改。
 
+在普通本地标签按 Ctrl+Shift+P 输入关键词，依次查看操作、工作流和已启用的历史。用 `>`、`:`、`@` 分别限定到操作、工作流或历史。工作流可以按名称、标签、描述和命令内容搜索。选中无参数工作流会把命令填入当前空闲的命令行。有参数时先打开表单，预览保留尚未填写的占位符，并列出缺少的参数。
+
 在命令面板中试试 `@within:24h exit:1`、`壁纸：极光`、`Open notebook` 和 `Review and compare command output`。历史与工作流会回填命令，按回车后才执行。若原窗格已关闭、切换或忙碌，工作流会保留已填参数并显示原因。标签筛选支持 `panes:2+ -is:active`、`状态：标记` 等条件。按住 Ctrl 点击终端输出中的本地路径，确认后可按行列预览文件。
 
-在本地 Shell 中从文件树点击 `.jtnb.md` 文件（后缀不区分大小写），也可用 `Open notebook` 打开[示例笔记本](examples/welcome.jtnb.md)。Shell 代码块可用至少三个反引号或波浪号包围，结尾要使用同种符号且长度不少于开头。每个单元都在笔记本所在目录单独运行。可以逐单元运行，也可以点击 **Run All** 核对目录和脚本后按顺序执行。默认遇到错误继续运行，勾选 **Stop on first failure** 可在第一次失败时停止。
+在本地 Shell 中从文件树点击 `.jtnb.md` 文件（后缀不区分大小写），也可用 `Open notebook` 打开[示例笔记本](examples/welcome.jtnb.md)。Shell 代码块可用至少三个反引号或波浪号包围，结尾要使用同种符号且长度不少于开头。每个单元都在笔记本所在目录单独运行。可以逐单元运行，也可以点击 **Run All** 核对目录和脚本后按顺序执行。默认遇到错误继续运行，勾选 **Stop on first failure** 可在第一次失败时停止。标准输出与错误输出分别拼接分批到达的 UTF-8 字符。即使在查看或选中先前的输出，新内容也会追加到末尾。
 
 在命令面板搜索 **Saved windows**，可查看未被其他窗口占用的 Temper 布局并在新窗口恢复。要导入已有窗口，按 Ctrl+Shift+P 搜索 `Import Anvil` 或 `导入窗口布局`，选择快照后点击 **Preview**。核对标签、分屏和目录，点 **Open local tabs** 追加到当前窗口。原始快照保持不变。导入只启动新的本地 Shell，远程会话和正在运行的程序不会一同迁移。
 
@@ -244,6 +246,7 @@ temper --jterm-reattach --pick --filter demo
 ## 数据与隐私
 
 - 默认在 `$XDG_STATE_HOME/temper` 或 `~/.local/state/temper` 下保存命令元数据与窗口布局。历史索引不保存终端输出。以空格开头或包含常见凭据标记的命令会跳过。规则可能漏掉敏感信息，需要时请设置 `command_history_enabled = false`。
+- 右键单击标签，选择 **Duplicate tab**，可复制该标签中活动窗格的模式和可用的本地目录，保留自定义标题与私密状态。新标签启动独立的本地 Shell，不重放原命令。0.24.0 之前的版本复制私密标签时可能生成普通标签，并在窗口快照中保存目录。升级不会改写旧副本或清理已保存的记录。
 - 命令面板中的 **Toggle private title** 隐藏标签标题和页脚路径。执行期间处于私密状态的命令不写入 Temper 历史，取消私密后仍从 `@` 历史排除。审阅中标有 **Private** 的记录不能导出。整个窗格含有私密记录时，可仅勾选普通记录导出。Shell 自身的历史文件和终端滚屏仍由 Shell 和终端管理，显式复制文本也会进入系统剪贴板。
 - 输出快照有大小限制。快速连续命令、全屏程序、终端重新排版或自定义提示符都可能影响捕获。导出文件可包含原始输出，分享前请检查内容。
 - AI 对话支持 OpenAI、Anthropic 与 Ollama。默认服务分别读取 `OPENAI_API_KEY` 或 `ANTHROPIC_API_KEY`，自定义地址可用 `TEMPER_AI_API_KEY`。点击 Send 后才会发送草稿和最近最多八轮对话。默认不附加命令上下文，开启 `ai_share_command_context` 后可手动加入并审阅。**Save locally** 会在本机以明文保存已完成的对话，便于搜索、归档和恢复。手动附加了命令块的对话仅保留在内存中。

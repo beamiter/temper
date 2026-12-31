@@ -63,8 +63,9 @@ class Window {
     std::string cwd() const;
     void build();
     void new_tab(std::string mode = {}, std::string dir = {}, Strings command = {}, int directory_fd = -1);
+    void duplicate_tab(Tab *source);
     Pane *make_pane(Tab *, std::string mode, std::string dir, Strings args, int directory_fd = -1);
-    Tab *make_tab();
+    Tab *make_tab(const Tab *source = nullptr);
     void split(GtkOrientation);
     void insert(GtkWidget *original, GtkWidget *extra, GtkOrientation orientation);
     void detach(Pane *);

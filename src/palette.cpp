@@ -1,3 +1,4 @@
+#include "file_access.hpp"
 #include "history_page.hpp"
 #include "wallpaper.hpp"
 #include "window.hpp"
@@ -17,6 +18,7 @@ struct Hit {
     Action run;
     const Block *block = nullptr;
     int score = 0;
+    enum Group { Command, WorkflowRow, HistoryRow } group = Command;
 };
 
 // Fold code points, never individual bytes of a Chinese character. Ignore both
@@ -77,12 +79,95 @@ struct Picker {
     GtkWindow *dialog{};
     GtkWidget *entry{}, *list{}, *scroller{}, *hint{}, *copy_controls{};
     std::optional<HistoryPage> history;
+    std::optional<WorkflowLibrary> library;
+    bool reading_workflows = false, mixed = false, workflow_query = false;
     GtkWidget *newer{}, *older{};
     bool loading = false, browsing = false;
     std::vector<Hit> hits;
     std::function<bool()> valid_source, history_allowed;
     std::function<void()> populate;
     bool alt_d = true, copy_key = true;
+
+    // Workflows are read once per open palette, without blocking the UI.
+    // Keep actions ahead of workflows and only append history once the
+    // workflow tier is ready, so late results never change the selected row.
+    bool workflows_ready() {
+        if (library)
+            return true;
+        message("Reading workflows…");
+        if (!reading_workflows) {
+            reading_workflows = true;
+            local::background<WorkflowLibrary>(
+                GTK_WIDGET(dialog),
+                [] {
+                    try {
+                        return discover_workflows();
+                    } catch (const std::exception &) {
+                        return WorkflowLibrary{{}, 1, "Cannot read workflow library"};
+                    }
+                },
+                [this](WorkflowLibrary result) {
+                    library = std::move(result);
+                    if (mixed || workflow_query)
+                        refresh();
+                });
+        }
+        return false;
+    }
+    void refresh() {
+        auto *row = gtk_list_box_get_selected_row(GTK_LIST_BOX(list));
+        render(row ? gtk_list_box_row_get_index(row) : 0);
+    }
+    void append_workflows(const string &query, GtkWindow *parent, const WorkflowInsert &insert) {
+        std::vector<Hit> matches;
+        auto term = fold(query);
+        for (const auto &item : library->entries) {
+            int score = rank(term, item.name);
+            if (!score && !workflow_matches(item, query))
+                continue;
+            auto detail = item.description.empty() ? item.command : item.description;
+            string tags;
+            for (const auto &tag : item.tags) {
+                if (!tags.empty())
+                    tags += ", ";
+                tags += tag;
+            }
+            if (!tags.empty())
+                detail = tags + "   ·   " + detail;
+            auto open = [parent, item, insert] {
+                // Like history, a zero-argument workflow only fills the line.
+                // Keep a form available when the shell cannot take the paste.
+                if (item.args.empty()) {
+                    try {
+                        if (!insert(render_workflow(item, {})))
+                            return;
+                    } catch (const std::exception &) {
+                        // Show the same template diagnostic in the editor.
+                    }
+                }
+                workflow_form(parent, item, insert);
+            };
+            matches.push_back({item.name, std::move(detail),
+                               item.args.empty() ? "Workflow · Insert" : "Workflow · Preview",
+                               std::move(open), nullptr, score, Hit::WorkflowRow});
+        }
+        std::stable_sort(matches.begin(), matches.end(),
+                         [](const Hit &a, const Hit &b) { return a.score > b.score; });
+        size_t limit = workflow_query ? 120 : 24;
+        for (size_t i = 0; i < std::min(limit, matches.size()); ++i)
+            hits.push_back(std::move(matches[i]));
+        if (workflow_query) {
+            hits.push_back({"Browse workflows · 工作流", query, "Library",
+                            [parent, query, insert] { workflows(parent, query, insert); }, nullptr, -1,
+                            Hit::WorkflowRow});
+            string notice = std::to_string(matches.size()) + " workflows";
+            if (matches.size() > limit)
+                notice += "   ·   Refine to see more";
+            if (library->skipped)
+                notice += "   ·   " + std::to_string(library->skipped) + " skipped";
+            message(notice + "   ·   Enter to insert or fill arguments");
+        }
+    }
 
     void load_history(const std::vector<Block> &blocks, const string &path) {
         history.emplace(blocks);
@@ -110,15 +195,13 @@ struct Picker {
                     return;
                 picker->loading = false;
                 if (!picker->history_allowed()) {
-                    if (picker->browsing)
+                    if (picker->browsing || picker->mixed)
                         picker->render();
                     return;
                 }
-                auto *row = gtk_list_box_get_selected_row(GTK_LIST_BOX(picker->list));
-                int index = row ? gtk_list_box_row_get_index(row) : 0;
                 picker->history->append(std::move(job->rows));
-                if (picker->browsing)
-                    picker->render(index);
+                if (picker->browsing || picker->mixed)
+                    picker->refresh();
             },
             nullptr);
         g_task_set_task_data(task, job, [](gpointer data) { delete static_cast<Read *>(data); });
@@ -222,13 +305,15 @@ struct Picker {
     }
 
     void render(int selected_index = 0) {
-        browsing = false;
+        browsing = mixed = workflow_query = false;
         gtk_list_box_remove_all(GTK_LIST_BOX(list));
         hits.clear();
         message("↑ ↓   Select      Enter   Open      Esc   Cancel");
         visible(copy_controls, false);
         populate();
-        std::stable_sort(hits.begin(), hits.end(), [](auto &x, auto &y) { return x.score > y.score; });
+        std::stable_sort(hits.begin(), hits.end(), [](auto &x, auto &y) {
+            return x.group != y.group ? x.group < y.group : x.score > y.score;
+        });
         for (auto &result : hits) {
             auto *item = pad(row(10), 8);
             auto *title = add(item, expand(column(3)));
@@ -312,23 +397,31 @@ void Window::palette(std::string query) {
         string input = gtk_editable_get_text(GTK_EDITABLE(p->entry));
         input.erase(0, input.find_first_not_of(" \t"));
         auto &rows = p->hits;
+        auto append_history = [&](const string &query) {
+            if (!p->history)
+                p->load_history(active()->blocks, cfg.command_history_path);
+            auto &history = *p->history;
+            for (auto *match : history.matches(query, now)) {
+                if (p->mixed && rows.size() >= HistoryPage::page_size)
+                    break;
+                const auto &block = *match;
+                string detail = block.status < 0 ? "Unknown" : "Exit " + std::to_string(block.status);
+                if (!block.cwd.empty())
+                    detail += "   ·   " + block.cwd;
+                if (p->mixed)
+                    detail = "History   ·   " + detail;
+                rows.push_back({block.command, detail, relative_age(block.end_ms, now),
+                                [paste, text = block.command] { paste(text); }, &block, 0, Hit::HistoryRow});
+            }
+        };
         if (input.starts_with('@')) {
             if (!p->history_allowed())
                 return p->message("History unavailable in this pane");
             if (input.size() > 65530)
                 return p->message("History query too long");
             p->browsing = true;
-            if (!p->history)
-                p->load_history(active()->blocks, cfg.command_history_path);
+            append_history(input);
             auto &history = *p->history;
-            for (auto *match : history.matches(input, now)) {
-                const auto &block = *match;
-                string detail = block.status < 0 ? "Unknown" : "Exit " + std::to_string(block.status);
-                if (!block.cwd.empty())
-                    detail += "   ·   " + block.cwd;
-                rows.push_back({block.command, detail, relative_age(block.end_ms, now),
-                                [paste, text = block.command] { paste(text); }, &block});
-            }
             gtk_widget_set_sensitive(p->newer, history.number() > 1);
             gtk_widget_set_sensitive(p->older, history.has_older());
             visible(p->copy_controls, !rows.empty());
@@ -341,15 +434,19 @@ void Window::palette(std::string query) {
                 return p->message("Unavailable in this pane");
             auto text = input.substr(1);
             if (input[0] == ':') {
-                rows.push_back({"Browse workflows · 工作流", text, "Enter",
-                                [this, text, insert] { workflows(win, text, insert); }});
+                if (active()->external)
+                    return p->message("Choose a local shell for workflows");
+                p->workflow_query = true;
+                if (p->workflows_ready())
+                    p->append_workflows(text, win, insert);
             } else if (cfg.ai_enabled) {
                 rows.push_back({"Ask AI · 询问 AI", text, "Enter", [this, text] { ai(text); }});
             } else
                 p->message("AI is disabled");
             return;
         }
-        if (input.starts_with('>'))
+        bool commands_only = input.starts_with('>');
+        if (commands_only)
             input.erase(0, 1);
         string term = fold(input);
         bool scene = false;
@@ -387,6 +484,18 @@ void Window::palette(std::string query) {
                             nullptr,
                             term.empty() ? 0 : 4});
         }
+        if (scene || commands_only || term.empty() || current->privacy || active()->external ||
+            input.size() > 65525)
+            return;
+        p->mixed = true;
+        if (p->history_allowed() && !p->history)
+            p->load_history(active()->blocks, cfg.command_history_path);
+        if (!p->workflows_ready())
+            return;
+        p->append_workflows(input, win, insert);
+        if (p->history_allowed() && rows.size() < HistoryPage::page_size)
+            append_history("@ -- " + input);
+        p->message("Enter   Open or insert      : Workflows      @ History      > Actions");
     };
     g_signal_connect(p->list, "row-activated",
                      G_CALLBACK(+[](GtkListBox *, GtkListBoxRow *r, Picker *p) { p->accept(r); }), p);
