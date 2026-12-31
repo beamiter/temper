@@ -1,4 +1,5 @@
 #include "window.hpp"
+#include "blocks.hpp"
 #include "gitbar.hpp"
 #include "phone.hpp"
 #include "wallpaper.hpp"
@@ -37,6 +38,7 @@ entry { border-radius:7px; }
 paned.split>separator { min-height:3px; min-width:3px; background:#3a485c; }
 .footer { color:#a8bacf; padding:7px 12px; background:#192332; font-size:12px; }
 .card { padding:9px 13px; background:alpha(#18212e,.96); border:1px solid #3a4757; border-radius:10px; }
+.block-compact > .card { padding:4px 8px; }
 .card.selected { border-color:#f2ae73; }
 .bubble { background:#32425a; border-radius:16px; }
 .muted,.caption { color:#a8b6c9; font-size:12px; }
@@ -356,6 +358,7 @@ void Window::apply() {
     for (auto &t : groups)
         for (auto &p : t->panes) {
             p->term->apply(cfg);
+            apply_block_density(p->list, cfg.block_compact);
             gtk_widget_queue_draw(gtk_paned_get_end_child(GTK_PANED(p->divider)));
         }
     gtk_widget_queue_draw(wall);

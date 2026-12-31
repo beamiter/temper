@@ -2,13 +2,18 @@
 #include <functional>
 #include <gtk/gtk.h>
 #include <string>
+#include <vector>
 
 namespace temper {
+// Capture the intended terminal when the menu opens. Invoke only after all
+// local paths have been checked, and reject a stale target at that point.
+using FilePathInsert = std::function<bool(const std::vector<std::string> &)>;
 // If the current pane cannot open a notebook, fall back to a read-only preview.
 GtkWidget *files_panel(const std::string &root, std::function<void(std::string)> open_directory,
                        std::function<bool(std::string)> open_notebook = {},
                        std::function<std::string()> current_directory = {}, bool writable = true,
-                       std::function<void(std::string)> edit_file = {});
+                       std::function<void(std::string)> edit_file = {},
+                       std::function<FilePathInsert()> capture_insert = {});
 // On focus, follow a change of shell directory without losing the local
 // navigation stack, file clipboard or a manually chosen browsing location.
 void focus_file_location(GtkWidget *panel);

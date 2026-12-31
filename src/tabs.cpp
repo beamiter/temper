@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <limits>
 #include <optional>
+#include <termios.h>
 #include <unistd.h>
 
 namespace temper {
@@ -255,8 +256,12 @@ Pane *Window::make_pane(Tab *tab, string mode, string dir, Strings args, int dir
                     clear_block_selection(p);
             }),
             [](gpointer data, GClosure *) { delete static_cast<Action *>(data); }, G_CONNECT_DEFAULT);
-    if (args.empty())
+    if (args.empty()) {
         args = {cfg.shell};
+        // A later settings reload only changes newly spawned shells.
+        g_object_set_data_full(G_OBJECT(v), "temper-spawned-shell",
+                               g_strdup(filesystem::path(cfg.shell).filename().c_str()), g_free);
+    }
     p->term->spawn(dir, args, !p->external && !launch.safe, directory_fd);
     layout(p);
     return p;
@@ -646,6 +651,57 @@ void Window::refresh_tabs() {
         add(top, icon("list-add-symbolic", "New tab", [this] { new_tab(); }));
     gtk_window_set_title(win, (current->title() + " — Temper").c_str());
 }
+
+// Fail closed on a missing PTY, a changed executable (including exec), or a
+// foreground job. A plain cooked input line is not an interactive line editor.
+static string insertion_shell(Pane *pane) {
+    if (!pane || pane->external || pane->running || pane->tab->privacy || !pane->term->alive() ||
+        pane->term->busy() || !gtk_widget_get_mapped(pane->term->widget()))
+        return {};
+    auto *vte = pane->term->vte;
+    auto *name = static_cast<const char *>(g_object_get_data(G_OBJECT(vte), "temper-spawned-shell"));
+    if (!name || (string_view(name) != "bash" && string_view(name) != "zsh" && string_view(name) != "fish"))
+        return {};
+    auto *pty = media_pty(vte);
+    if (!pty)
+        pty = vte_terminal_get_pty(vte);
+    int fd = pty ? vte_pty_get_fd(pty) : -1;
+    termios mode{};
+    auto group = tcgetpgrp(fd);
+    if (group <= 0 || tcgetattr(fd, &mode) || (mode.c_lflag & (ECHO | ICANON)))
+        return {};
+    error_code ec;
+    auto exe = filesystem::read_symlink("/proc/" + to_string(group) + "/exe", ec);
+    if (ec || exe.filename() != name)
+        return {};
+    return name;
+}
+
+static string path_words(const Strings &paths, const string &shell) {
+    string text;
+    for (auto &path : paths) {
+        if (!path.starts_with('/') || !safe_history_text(path))
+            return {};
+        if (shell == "fish") {
+            // Fish treats two backslashes inside single quotes as one.
+            text += '\'';
+            for (char c : path) {
+                if (c == '\\' || c == '\'')
+                    text += '\\';
+                text += c;
+            }
+            text += '\'';
+        } else if (shell == "bash" || shell == "zsh")
+            text += take(g_shell_quote(path.c_str()));
+        else
+            return {};
+        text += ' ';
+        if (text.size() > 64 * 1024)
+            return {};
+    }
+    return text;
+}
+
 void Window::sidebar_files(bool show, bool focus_path) {
     visible(side_tabs, !show);
     visible(filebox, show);
@@ -660,6 +716,30 @@ void Window::sidebar_files(bool show, bool focus_path) {
         follow_files(panel, here());
     } else {
         auto directory = here();
+        auto capture = [this]() -> FilePathInsert {
+            if (closing || launch.safe)
+                return {};
+            auto *pane = active();
+            auto shell = insertion_shell(pane);
+            if (shell.empty())
+                return {};
+            return [this, pane, shell, weak = weak_ptr(pane->term),
+                    sequence = pane->term->last_sequence()](const Strings &paths) {
+                auto owner = weak.lock();
+                if (!owner || closing || !has(pane) || active() != pane || pane->term != owner ||
+                    owner->last_sequence() != sequence)
+                    return false;
+                auto *focus = gtk_window_get_focus(win);
+                auto text = path_words(paths, shell);
+                if (text.empty() || !focus || !gtk_widget_is_ancestor(focus, filebox) ||
+                    insertion_shell(pane) != shell)
+                    return false;
+                // Keep focus in Files. A held menu activation key must never
+                // submit the draft. Escape explicitly returns to the terminal.
+                owner->paste(text);
+                return true;
+            };
+        };
         panel = add(filebox, files_panel(
                                  directory.empty() ? g_get_home_dir() : directory,
                                  [this](string dir) {
@@ -677,7 +757,8 @@ void Window::sidebar_files(bool show, bool focus_path) {
                                      if (!closing && !launch.safe)
                                          new_tab("shell", filesystem::path(path).parent_path(),
                                                  {"vim", "--", path});
-                                 }));
+                                 },
+                                 capture));
     }
     if (focus_path)
         focus_file_location(panel);

@@ -59,7 +59,7 @@ struct Form {
                 c.*member = value;
         });
     }
-    void text(const char *name, string Config::*member, const char *hint = "") {
+    GtkWidget *text(const char *name, string Config::*member, const char *hint = "") {
         auto *w = gtk_entry_new();
         const auto before = initial.*member;
         gtk_editable_set_text(GTK_EDITABLE(w), before.c_str());
@@ -71,6 +71,29 @@ struct Form {
             if (before != value)
                 c.*member = std::move(value);
         });
+        return w;
+    }
+    GtkWidget *color(const char *name, string Config::*member) {
+        auto *entry = text(name, member, "Use theme");
+        auto *line = gtk_widget_get_parent(entry);
+        add(line, icon("color-select-symbolic", "Choose color", [entry] {
+                g_autoptr(GtkColorDialog) picker = gtk_color_dialog_new();
+                gtk_color_dialog_set_with_alpha(picker, false);
+                GdkRGBA current;
+                bool valid = gdk_rgba_parse(&current, gtk_editable_get_text(GTK_EDITABLE(entry)));
+                gtk_color_dialog_choose_rgba(
+                    picker, GTK_WINDOW(gtk_widget_get_root(entry)), valid ? &current : nullptr, nullptr,
+                    [](GObject *source, GAsyncResult *result, gpointer data) {
+                        g_autoptr(GdkRGBA) color =
+                            gtk_color_dialog_choose_rgba_finish(GTK_COLOR_DIALOG(source), result, nullptr);
+                        if (color && gtk_widget_get_root(GTK_WIDGET(data)))
+                            gtk_editable_set_text(GTK_EDITABLE(data),
+                                                  take(gdk_rgba_to_string(color)).c_str());
+                        g_object_unref(data);
+                    },
+                    g_object_ref(entry));
+            }));
+        return entry;
     }
     void select(const char *name, string Config::*member, Strings options) {
         const auto before = initial.*member;
@@ -120,6 +143,16 @@ void Window::settings() {
     f.group("Scrollback");
     f.number("Lines per pane", &Config::scrollback, 0, 1000000, 100);
     f.number("Visible blocks", &Config::max_visible_blocks, 1, 100000, 1);
+    f.toggle("Compact block layout", &Config::block_compact);
+    f.group("Terminal color overrides");
+    add(f.section, label("Enter a CSS color such as #ffcc88 or leave blank for the theme.", "muted"));
+    const std::array colors{f.color("Foreground", &Config::foreground),
+                            f.color("Background", &Config::background), f.color("Cursor", &Config::cursor),
+                            f.color("Text under cursor", &Config::cursor_foreground)};
+    add(f.section, button("Use theme colors", [colors] {
+            for (auto *entry : colors)
+                gtk_editable_set_text(GTK_EDITABLE(entry), "");
+        }));
 
     f.page("Workspace");
     f.group("Tabs and sidebar");
@@ -168,6 +201,7 @@ void Window::settings() {
             edit(next);
         try {
             next.chrome_pixels();
+            next.validate_colors();
         } catch (const std::exception &e) {
             gtk_label_set_text(GTK_LABEL(error), e.what());
             return;

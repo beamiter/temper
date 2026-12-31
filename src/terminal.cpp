@@ -373,7 +373,11 @@ void Terminal::finish(Block block, long first, unsigned sequence, unsigned attem
                 auto last = terminal_line(vte, row);
                 if (last.ends_with(prompt))
                     block.output += last.substr(0, last.size() - prompt.size());
-                else if (!last.empty() && attempts < 8) {
+                // If the previous command had no final newline its output
+                // precedes the prompt on the input row. The new prompt is
+                // already visible as that prefix's suffix. Publish the card
+                // immediately so the next navigation key sees it.
+                else if (!last.empty() && !prompt.ends_with(last) && attempts < 8) {
                     PendingTail tail{weak_from_this(), std::move(block), first, row,
                                      std::move(last),  std::move(prompt)};
                     tail.check(8 - attempts);

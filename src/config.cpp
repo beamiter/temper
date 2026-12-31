@@ -1,5 +1,6 @@
 #include "config.hpp"
 
+#include <gdk/gdk.h>
 #include <gio/gio.h>
 #include <toml++/toml.h>
 
@@ -76,6 +77,7 @@ template <class C, class Visitor> void fields(C &c, Visitor visit) {
     visit("command_history_enabled", c.command_history_enabled);
     visit("notify_long_blocks", c.notify_long_blocks);
     visit("terminal_media", c.terminal_media);
+    visit("block_compact", c.block_compact);
     visit("workspace_wallpaper", c.workspace_wallpaper);
     visit("wallpaper_animation", c.wallpaper_animation);
     visit("show_welcome_on_startup", c.show_welcome_on_startup);
@@ -90,6 +92,17 @@ bool plain(const std::string &value) {
     return std::none_of(value.begin(), value.end(), [](unsigned char c) { return c < 32 || c == 127; });
 }
 
+constexpr std::pair<const char *, std::string Config::*> color_fields[] = {
+    {"foreground", &Config::foreground},
+    {"background", &Config::background},
+    {"cursor", &Config::cursor},
+    {"cursor_foreground", &Config::cursor_foreground}};
+
+bool valid_color(const std::string &value) {
+    GdkRGBA rgba;
+    return value.empty() || (value.size() <= 256 && plain(value) && gdk_rgba_parse(&rgba, value.c_str()));
+}
+
 void validate(const Config &c) {
     auto range = [](double value, double low, double high, const char *key) {
         if (!(low <= value && value <= high))
@@ -99,6 +112,7 @@ void validate(const Config &c) {
     range(c.font_scale, .1, 10, "font_scale");
     range(c.chrome_font_scale, .1, 10, "chrome_font_scale");
     c.chrome_pixels();
+    c.validate_colors();
     range(c.scrollback, 0, 1000000, "scrollback");
     range(c.max_visible_blocks, 1, 100000, "max_visible_blocks");
     range(c.sidebar_width, 120, 800, "sidebar_width");
@@ -140,7 +154,7 @@ toml::table parse(const std::string &raw) {
     }
 }
 
-Config decode(const toml::table &t) {
+Config decode(const toml::table &t, bool runtime = false) {
     Config c;
     fields(c, [&](const char *name, auto &target) {
         using T = std::decay_t<decltype(target)>;
@@ -167,6 +181,21 @@ Config decode(const toml::table &t) {
         }
         target = *val;
     });
+    if (const auto *colors = t.get("colors")) {
+        if (!colors->is_table())
+            throw Error("colors must be a table");
+        for (auto [name, member] : color_fields) {
+            if (const auto *node = colors->as_table()->get(name)) {
+                auto value = node->value_exact<std::string>();
+                if (!value)
+                    throw Error(std::string("expected a string for colors.") + name);
+                // A malformed color shouldn't disable the whole theme at startup.
+                // --check-config, backup restore and explicit edits remain strict.
+                if (!runtime || valid_color(*value))
+                    c.*member = std::move(*value);
+            }
+        }
+    }
     if (const auto *keys = t.get("keybindings")) {
         if (!keys->is_table())
             throw Error("keybindings must be a table");
@@ -198,6 +227,17 @@ std::string encode(toml::table t, const Config &c) {
         else
             t.insert_or_assign(name, value);
     });
+    if (t.contains("colors") && !t["colors"].is_table())
+        throw Error("colors must be a table");
+    auto &colors = *t.emplace("colors", toml::table{}).first->second.as_table();
+    for (auto [name, member] : color_fields) {
+        if ((c.*member).empty())
+            colors.erase(name);
+        else
+            colors.insert_or_assign(name, c.*member);
+    }
+    if (colors.empty())
+        t.erase("colors");
     if (!c.keybindings.empty()) {
         toml::table keys;
         for (const auto &[name, value] : c.keybindings) {
@@ -308,7 +348,8 @@ int report(const std::string &path, bool doctor, bool json, bool required) {
     try {
         if (required && !fs::exists(path))
             throw Error("configuration file missing");
-        c = load_config(path);
+        if (!path.empty() && fs::exists(path))
+            c = decode(parse(read_file(path)));
     } catch (const fs::filesystem_error &) {
         issue = "configuration file unavailable";
     } catch (const Error &e) {
@@ -335,10 +376,16 @@ int report(const std::string &path, bool doctor, bool json, bool required) {
 }
 } // namespace
 
+void Config::validate_colors() const {
+    for (auto [name, member] : color_fields)
+        if (!valid_color(this->*member))
+            throw Error(std::string("Invalid color for ") + name);
+}
+
 Config load_config(const std::string &path) {
     if (path.empty() || !fs::exists(path))
         return decode({});
-    return decode(parse(read_file(path)));
+    return decode(parse(read_file(path)), true);
 }
 
 void save_config(const std::string &path, const Config &config) {
@@ -480,7 +527,7 @@ int parse_cli(int argc, char **argv, Launch &launch, const char *reviewed) try {
         if (utility == "--help" || utility == "-h")
             std::cout << help;
         else if (utility == "--version" || utility == "-V")
-            std::cout << "temper 0.25.0\n";
+            std::cout << "temper 0.26.0\n";
         else if (utility == "--config-path" || utility == "--print-config-path")
             std::cout << launch.config << '\n';
         else if (utility == "--print-default-config")

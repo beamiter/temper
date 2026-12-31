@@ -11,6 +11,7 @@ opacity = 1.0
 terminal_media = true # inline images and clips in new local shells
 scrollback = 5000
 max_visible_blocks = 200
+block_compact = false # denser command cards in Block and Chat panes
 
 tab_placement = "sidebar" # sidebar / top
 sidebar_visible = true
@@ -44,6 +45,13 @@ ai_max_tokens = 1024
 # ssh_args = ["-p", "2222"]
 # multiplex = true  # reuse a private OpenSSH connection
 # reconnect = true  # requires multiplex and a confirmed previous connection
+
+# Optional terminal overrides. Remove a key or leave it blank to use the theme.
+# [colors]
+# foreground = "#ffeeaa"
+# background = "#102030"
+# cursor = "#ff4488"
+# cursor_foreground = "#000000"
 
 [keybindings]
 # new_tab = "Ctrl+Shift+T"

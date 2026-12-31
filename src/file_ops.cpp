@@ -21,6 +21,7 @@ using Stat = struct stat;
 constexpr int directory = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
 struct Error {
     const char *message;
+    bool conflict = false;
 };
 [[noreturn]] void fail(const char *message) {
     switch (errno) {
@@ -100,7 +101,7 @@ struct Path {
     void require_missing() const {
         Stat st{};
         if (!fstatat(parent.fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW))
-            throw Error{"An item with this name already exists."};
+            throw Error{"An item with this name already exists.", true};
         if (errno != ENOENT)
             fail("Cannot inspect the destination.");
     }
@@ -111,8 +112,11 @@ struct Path {
     }
 };
 void move_item(int from, const string &name, const Path &dest) {
-    if (renameat2(from, name.c_str(), dest.parent.fd, dest.name.c_str(), RENAME_NOREPLACE))
+    if (renameat2(from, name.c_str(), dest.parent.fd, dest.name.c_str(), RENAME_NOREPLACE)) {
+        if (errno == EEXIST || errno == ENOTEMPTY)
+            throw Error{"An item with this name already exists.", true};
         fail("Cannot move the item without replacing an existing entry.");
+    }
 }
 void make_folder(int parent, const string &name) {
     if (mkdirat(parent, name.c_str(), 0700))
@@ -305,5 +309,40 @@ string run(const Request &request) noexcept {
     } catch (...) {
         return "File operation failed.";
     }
+}
+
+BatchResult run_batch(const vector<Request> &jobs) {
+    BatchResult result;
+    result.completed.reserve(jobs.size());
+    for (const auto &job : jobs) {
+        try {
+            execute(job);
+        } catch (const Error &e) {
+            if (e.conflict && jobs.size() > 1 && (job.action == Action::Copy || job.action == Action::Move)) {
+                result.conflicts.push_back(job.destination);
+                continue;
+            }
+            result.error = e.message;
+            break;
+        } catch (...) {
+            result.error = "File operation failed.";
+            break;
+        }
+        result.completed.push_back(job);
+    }
+    auto done = result.completed.size();
+    if (result.conflicts.empty() && result.error.empty())
+        result.summary = done == 1 ? "Done" : to_string(done) + " items completed";
+    else if (jobs.size() == 1)
+        result.summary = result.error;
+    else {
+        result.summary = to_string(done) + "/" + to_string(jobs.size()) + " completed.";
+        if (!result.conflicts.empty())
+            result.summary += " Skipped " + to_string(result.conflicts.size()) + " existing " +
+                              (result.conflicts.size() == 1 ? "item." : "items.");
+        if (!result.error.empty())
+            result.summary += " " + result.error;
+    }
+    return result;
 }
 } // namespace temper::file_ops

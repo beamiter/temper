@@ -121,36 +121,17 @@ vector<Item> top_level(vector<Item> selected) {
     return selected;
 }
 
-struct Batch {
-    vector<Request> jobs;
-    size_t done = 0;
-    string message;
-
-    Batch execute() && {
-        for (const auto &request : jobs) {
-            message = file_ops::run(request);
-            if (!message.empty())
-                break;
-            ++done;
-        }
-        if (message.empty())
-            message = done == 1 ? "Done" : to_string(done) + " items completed";
-        else if (jobs.size() > 1)
-            message = to_string(done) + "/" + to_string(jobs.size()) + " completed. " + message;
-        return std::move(*this);
-    }
-};
-
 struct Tree : enable_shared_from_this<Tree> {
     GtkWidget *panel{}, *location{}, *filter{}, *rows{}, *hidden{}, *multiple{}, *status{}, *back{},
         *forward{}, *up{}, *root_menu{}, *tools{}, *actions{}, *paste_button{};
     function<void(string)> open, edit;
     function<bool(string)> open_notebook;
     function<string()> current;
+    function<FilePathInsert()> capture_insert;
     bool writable = true, writing = false, navigating = false, cut = false;
     string root, last_shell, pending_shell, following, notice;
     vector<string> history;
-    size_t position = 0, generation = 0;
+    size_t position = 0, generation = 0, path_request = 0;
     map<string, Listing> loaded;
     set<string> expanded, fetching;
     vector<Item> selected, clipboard;
@@ -198,16 +179,20 @@ struct Tree : enable_shared_from_this<Tree> {
 
     // A displayed path may have been replaced before the next click.
     // Discard the result after navigation, refresh or hiding the panel.
-    void checked(Item item, ui::Action launch) {
+    void checked(const vector<Item> &items, ui::Action launch) {
         if (!ready())
             return;
         background<bool>(
             panel,
-            [item] {
-                Fd ref{lookup(item.path)};
-                struct stat st{};
-                return !fstat(ref.fd, &st) && st.st_dev == item.device && st.st_ino == item.inode &&
-                       (item.dir ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode));
+            [items] {
+                return ranges::all_of(items, [](const Item &item) {
+                    if (!valid_path(item.path))
+                        return false;
+                    Fd ref{lookup(item.path)};
+                    struct stat st{};
+                    return !fstat(ref.fd, &st) && st.st_dev == item.device && st.st_ino == item.inode &&
+                           (item.dir ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode));
+                });
             },
             [this, launch = std::move(launch), token = generation](bool ok) {
                 if (!live(token))
@@ -218,6 +203,7 @@ struct Tree : enable_shared_from_this<Tree> {
                     note("Item changed or unavailable. Refresh and try again.", true);
             });
     }
+    void checked(const Item &item, ui::Action launch) { checked(vector<Item>{item}, std::move(launch)); }
 
     void preview(const Item &item) {
         if (open_notebook && is_notebook_path(item.path) && open_notebook(item.path))
@@ -361,16 +347,17 @@ struct Tree : enable_shared_from_this<Tree> {
         fetching.clear();
         update();
         note("Working…");
-        background<Batch>(
-            panel,
-            [request = Batch{std::move(jobs), 0, {}}]() mutable { return std::move(request).execute(); },
-            [this](Batch result) {
+        background<file_ops::BatchResult>(
+            panel, [jobs = std::move(jobs)] { return file_ops::run_batch(jobs); },
+            [this](file_ops::BatchResult result) {
                 writing = false;
-                const bool move = result.jobs.front().action == Operation::Move;
-                for (size_t i = 0; i < result.done; ++i) {
-                    auto &job = result.jobs[i];
-                    if (move || job.action == Operation::Rename || job.action == Operation::Trash) {
-                        erase_if(clipboard, [&](const Item &item) { return item.path == job.source; });
+                for (const auto &job : result.completed) {
+                    if (job.action == Operation::Move || job.action == Operation::Rename ||
+                        job.action == Operation::Trash) {
+                        erase_if(clipboard, [&](const Item &item) {
+                            return item.path == job.source && item.device == job.device &&
+                                   item.inode == job.inode;
+                        });
                     }
                     if (!job.destination.empty()) {
                         auto parent_dir = fs::path(job.destination).parent_path().string();
@@ -378,19 +365,31 @@ struct Tree : enable_shared_from_this<Tree> {
                             expanded.insert(parent_dir);
                     }
                 }
-                notice = result.message;
+                notice = result.summary;
                 string pending = exchange(pending_shell, {});
                 if (!pending.empty() && pending != last_shell)
                     navigate(pending, {}, false, true);
                 else
                     navigate(root);
-                if (result.done < result.jobs.size() && gtk_widget_get_mapped(panel)) {
+                if ((!result.error.empty() || !result.conflicts.empty()) && gtk_widget_get_mapped(panel)) {
                     auto *body = pad(column(12), 16);
-                    auto *win = dialog(parent(), "File operation stopped", 430, -1, body);
-                    auto *msg = add(body, label(result.message));
+                    auto *title = result.error.empty() ? "File operation results" : "File operation stopped";
+                    auto *win = dialog(parent(), title, 460, -1, body);
+                    auto *msg = add(body, label(result.summary));
                     gtk_label_set_wrap(GTK_LABEL(msg), true);
                     gtk_label_set_ellipsize(GTK_LABEL(msg), PANGO_ELLIPSIZE_NONE);
-                    if (result.done)
+                    if (!result.conflicts.empty()) {
+                        auto *lines = column(4);
+                        for (const auto &name : result.conflicts) {
+                            auto *line = add(lines, label(name, "caption"));
+                            gtk_label_set_ellipsize(GTK_LABEL(line), PANGO_ELLIPSIZE_MIDDLE);
+                            gtk_widget_set_tooltip_text(line, name.c_str());
+                        }
+                        auto *view = add(body, scroll(lines));
+                        gtk_widget_set_size_request(view, -1,
+                                                    min(184, int(result.conflicts.size()) * 28 + 8));
+                    }
+                    if (!result.completed.empty() && !result.error.empty())
                         add(body, label("Earlier items were already processed.", "muted"));
                     auto *close = add(body, button("Close", [win] { gtk_window_destroy(win); }));
                     gtk_widget_set_halign(close, GTK_ALIGN_END);
@@ -447,10 +446,14 @@ struct Tree : enable_shared_from_this<Tree> {
             auto *view = add(body, scroll(lines));
             gtk_widget_set_size_request(view, -1, min(180, int(sources.size()) * 28 + 8));
         }
+        bool batch_paste = sources.size() > 1 && (op == Operation::Copy || op == Operation::Move);
         auto *hint =
             add(body, label(op == Operation::Trash ? "Includes all contents of selected folders."
-                                                   : "Existing files and folders will not be replaced.",
+                            : batch_paste ? "Existing names will be skipped. Other errors stop the batch."
+                                          : "Existing files and folders will not be replaced.",
                             "muted"));
+        gtk_label_set_wrap(GTK_LABEL(hint), true);
+        gtk_label_set_ellipsize(GTK_LABEL(hint), PANGO_ELLIPSIZE_NONE);
         auto *buttons = add(body, row());
         gtk_widget_set_halign(buttons, GTK_ALIGN_END);
         auto *cancel = add(buttons, button("Cancel", [win] { gtk_window_destroy(win); }));
@@ -523,6 +526,43 @@ struct Tree : enable_shared_from_this<Tree> {
             return {};
         return {clicked};
     }
+    // Unlike a move or deletion, text must name every selected row, including
+    // children of selected directories. Preserve display order, not click order.
+    vector<Item> path_targets(const Item &clicked) const {
+        if (selected.empty() || (clicked.path != root && ranges::find(selected, clicked) == selected.end()))
+            return {clicked};
+        vector<Item> items;
+        for (auto *row = gtk_widget_get_first_child(rows); row; row = gtk_widget_get_next_sibling(row)) {
+            auto it = row_items.find(row);
+            if (it != row_items.end() && ranges::find(selected, it->second) != selected.end())
+                items.push_back(it->second);
+        }
+        return items;
+    }
+    void use_paths(const vector<Item> &items, FilePathInsert insert = {}) {
+        if (items.empty() || items.size() > max_selected)
+            return;
+        checked(items, [this, items, insert = std::move(insert), request = ++path_request] {
+            if (request != path_request)
+                return;
+            vector<string> paths;
+            for (const auto &item : items)
+                paths.push_back(item.path);
+            if (insert) {
+                if (!insert(paths))
+                    return note("Cannot insert paths. Check the local shell and try again.", true);
+                return note("Paths inserted. Press Esc to return to the terminal.");
+            }
+            string text;
+            for (const auto &path : paths) {
+                if (!text.empty())
+                    text += '\n';
+                text += path;
+            }
+            copy(panel, text);
+            note(paths.size() == 1 ? "Path copied" : to_string(paths.size()) + " paths copied");
+        });
+    }
     void populate_menu(GtkWidget *popover, const Item &clicked) {
         if (!ready())
             return;
@@ -564,12 +604,17 @@ struct Tree : enable_shared_from_this<Tree> {
                 checked(clicked, [this, clicked] { preview_selected_file(parent(), clicked.path); });
             });
         }
-        item("Copy path", [this, clicked] {
-            copy(panel, clicked.path);
-            note("Path copied");
-        });
+        auto paths = path_targets(clicked);
+        auto count = paths.size() == 1 ? "path" : to_string(paths.size()) + " paths";
+        item("Copy " + count, [this, paths] { use_paths(paths); });
         if (!writable)
             return;
+        if (capture_insert) {
+            auto insert = capture_insert();
+            item(
+                "Insert " + count + " in terminal", [this, paths, insert] { use_paths(paths, insert); },
+                bool(insert));
+        }
         divider();
         item("New file…", [this, folder] { prompt(Operation::NewFile, folder); });
         item("New folder…", [this, folder] { prompt(Operation::NewFolder, folder); });
@@ -630,6 +675,7 @@ struct Tree : enable_shared_from_this<Tree> {
         gtk_check_button_set_active(GTK_CHECK_BUTTON(select),
                                     ranges::find(selected, entry) != selected.end());
         connect(select, "toggled", [this, entry, select] {
+            ++path_request;
             if (gtk_check_button_get_active(GTK_CHECK_BUTTON(select))) {
                 if (selected.size() >= max_selected) {
                     gtk_check_button_set_active(GTK_CHECK_BUTTON(select), false);
@@ -686,6 +732,7 @@ struct Tree : enable_shared_from_this<Tree> {
     void render() {
         if (!loaded.contains(root))
             return;
+        ++path_request;
         auto query = fold(gtk_editable_get_text(GTK_EDITABLE(filter)));
         bool paths = false;
         for (string prefix : {"path:", "路径：", "路径:"}) {
@@ -912,12 +959,14 @@ struct Tree : enable_shared_from_this<Tree> {
 
 GtkWidget *files_panel(const string &directory, function<void(string)> open_directory,
                        function<bool(string)> open_notebook, function<string()> current_directory,
-                       bool writable, function<void(string)> edit_file) {
+                       bool writable, function<void(string)> edit_file,
+                       function<FilePathInsert()> capture_insert) {
     auto tree = make_shared<Tree>();
     tree->open = std::move(open_directory);
     tree->edit = std::move(edit_file);
     tree->open_notebook = std::move(open_notebook);
     tree->current = std::move(current_directory);
+    tree->capture_insert = std::move(capture_insert);
     tree->writable = writable;
     tree->build(directory);
     g_object_set_data_full(G_OBJECT(tree->panel), tree_key, new shared_ptr<Tree>(tree),

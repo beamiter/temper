@@ -1,3 +1,4 @@
+#include "blocks.hpp"
 #include "block_filter.hpp"
 #include "block_menu.hpp"
 #include "eva_ui.hpp"
@@ -17,6 +18,64 @@ using std::to_string;
 
 bool cards(const Pane *p) {
     return p->mode == "chat" || p->mode == "block";
+}
+
+int card_gap(bool compact) {
+    return compact ? 2 : 4;
+}
+
+// Changing density moves cards even when their content is unchanged. Keep the
+// first visible card in place, or keep following the live end after allocation.
+void anchor_cards(GtkWidget *list) {
+    auto *feed = gtk_widget_get_ancestor(list, GTK_TYPE_SCROLLED_WINDOW);
+    if (!feed || !gtk_widget_get_first_child(list))
+        return;
+    auto *a = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(feed));
+    const double top = gtk_adjustment_get_value(a);
+    struct Anchor {
+        bool bottom;
+        double offset{};
+        bool wait = true;
+    };
+    GtkWidget *target = list;
+    double offset = 0;
+    if (top + gtk_adjustment_get_page_size(a) + .5 < gtk_adjustment_get_upper(a)) {
+        for (auto *card = gtk_widget_get_first_child(list); card; card = gtk_widget_get_next_sibling(card)) {
+            graphene_rect_t bounds;
+            if (!gtk_widget_compute_bounds(card, list, &bounds))
+                continue;
+            double y = bounds.origin.y + gtk_widget_get_margin_top(list);
+            if (y + bounds.size.height > top) {
+                target = card;
+                offset = top - y;
+                break;
+            }
+        }
+        if (target == list)
+            return;
+    }
+    // The callback belongs to the anchor widget. Removing that card also
+    // discards the pending scroll, without retaining any output.
+    gtk_widget_add_tick_callback(
+        target,
+        [](GtkWidget *target, GdkFrameClock *, gpointer data) -> gboolean {
+            auto *anchor = static_cast<Anchor *>(data);
+            if (std::exchange(anchor->wait, false))
+                return G_SOURCE_CONTINUE;
+            auto *feed = gtk_widget_get_ancestor(target, GTK_TYPE_SCROLLED_WINDOW);
+            if (!feed)
+                return G_SOURCE_REMOVE;
+            auto *a = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(feed));
+            graphene_rect_t bounds;
+            auto *list = gtk_widget_get_parent(target);
+            if (anchor->bottom)
+                gtk_adjustment_set_value(a, gtk_adjustment_get_upper(a));
+            else if (gtk_widget_compute_bounds(target, list, &bounds))
+                gtk_adjustment_set_value(a,
+                                         bounds.origin.y + gtk_widget_get_margin_top(list) + anchor->offset);
+            return G_SOURCE_REMOVE;
+        },
+        new Anchor{target == list, offset}, [](gpointer data) { delete static_cast<Anchor *>(data); });
 }
 
 GtkAdjustment *scroll_offset(Pane *p) {
@@ -668,11 +727,27 @@ void Window::review_records(Pane *p, ReviewIds ids, int action) {
            std::move(ids), action);
 }
 
+void apply_block_density(GtkWidget *list, bool compact) {
+    if (gtk_widget_has_css_class(list, "block-compact") == compact)
+        return;
+    anchor_cards(list);
+    if (compact)
+        gtk_widget_add_css_class(list, "block-compact");
+    else
+        gtk_widget_remove_css_class(list, "block-compact");
+    ui::pad(list, compact ? 6 : 10);
+    gtk_box_set_spacing(GTK_BOX(list), compact ? 4 : 8);
+    for (auto *card = gtk_widget_get_first_child(list); card; card = gtk_widget_get_next_sibling(card)) {
+        gtk_box_set_spacing(GTK_BOX(card), card_gap(compact));
+        gtk_box_set_spacing(GTK_BOX(gtk_widget_get_first_child(card)), card_gap(compact));
+    }
+}
+
 void Window::place_card(Pane *p) {
     const auto &b = p->blocks.back();
     const bool chat = p->mode == "chat";
-    auto *card = add(p->list, styled(column(4), "card"));
-    auto *head = add(card, row(4));
+    auto *card = add(p->list, styled(column(card_gap(cfg.block_compact)), "card"));
+    auto *head = add(card, row(card_gap(cfg.block_compact)));
     setup_block_menu(p, card);
     // Resolve IDs on demand because retention may renumber the list.
     auto find = [this, p, id = b.id, weak = std::weak_ptr(p->term)]() -> int {
@@ -756,6 +831,7 @@ void Window::layout(Pane *p) {
     if (p->blocks.empty() || p->tab->privacy)
         forget_review(p);
     if (cards(p) && !range(p)) {
+        apply_block_density(p->list, cfg.block_compact);
         auto *r = new CardRange(p);
         g_object_set_data_full(G_OBJECT(p->root), "temper-card-range", r,
                                [](gpointer data) { delete static_cast<CardRange *>(data); });

@@ -55,11 +55,57 @@ unchanged=1234
         return parse_cli(static_cast<int>(argv.size()), argv.data(), launch);
     };
     assert(cli({"--check-config", "--json", path}) == 0);
+    const auto style = name + "/style.toml";
+    const auto defaults = load_config(style);
+    assert(!defaults.block_compact && defaults.foreground.empty() && defaults.background.empty() &&
+           defaults.cursor.empty() && defaults.cursor_foreground.empty());
+    std::ofstream(style) << R"toml(
+block_compact = true
+[colors]
+foreground = "#abc"
+background = "rgb(12, 34, 56)"
+cursor = "tomato"
+cursor_foreground = "#002244"
+extension = "keep this"
+)toml";
+    assert(cli({"--check-config", "--json", style}) == 0);
+    auto appearance = load_config(style);
+    assert(appearance.block_compact && appearance.foreground == "#abc" &&
+           appearance.background == "rgb(12, 34, 56)" && appearance.cursor == "tomato" &&
+           appearance.cursor_foreground == "#002244");
+    appearance.cursor.clear();
+    appearance.background = "#887766";
+    appearance.block_compact = false;
+    save_config(style, appearance);
+    const auto edited = load_config(style);
+    assert(!edited.block_compact && edited.foreground == "#abc" && edited.background == "#887766" &&
+           edited.cursor.empty() && edited.cursor_foreground == "#002244");
+    save_config(style, defaults);
+    const auto cleared = load_config(style);
+    assert(cleared.foreground.empty() && cleared.background.empty() && cleared.cursor.empty() &&
+           cleared.cursor_foreground.empty());
+    std::ostringstream saved;
+    saved << std::ifstream(style).rdbuf();
+    assert(saved.str().find("keep this") != std::string::npos);
+    assert(saved.str().find("foreground") == std::string::npos);
+    std::ofstream(style) << "block_compact=true\n[colors]\ncursor='SECRET'\nforeground='red'\n";
+    assert(cli({"--check-config", "--json", style}) != 0);
+    const auto partial = load_config(style);
+    assert(partial.block_compact && partial.foreground == "red" && partial.cursor.empty());
+    appearance.foreground = "SECRET";
+    try {
+        save_config(style, appearance);
+        assert(false);
+    } catch (const std::runtime_error &e) {
+        assert(std::string(e.what()).find("SECRET") == std::string::npos);
+    }
+    assert(load_config(style).foreground == "red");
     assert(cli({"--config", path, "--init-config"}) != 0);
     assert(load_config(path).terminal_mode == "chat");
     for (auto raw : {"chrome_font_size = \"17pxt\"", "chrome_font_scale=0", "opacity = nan",
                      "scrollback = true", "scrollback = 1.0", "font = false", "font = \"SECRET",
-                     "terminal_mode = \"SECRET\"", "[keybindings]\nx = true"}) {
+                     "terminal_mode = \"SECRET\"", "[keybindings]\nx = true", "block_compact=1",
+                     "colors=true", "[colors]\nbackground=1", "[colors]\ncursor_foreground='SECRET'"}) {
         std::ofstream(path) << raw;
         assert(cli({"--check-config=" + path, "--json"}) != 0);
     }

@@ -33,6 +33,40 @@ void denied(const Request &request) {
     assert(!error.empty() && g_utf8_validate(error.data(), error.size(), nullptr));
 }
 
+void paste_batch(const fs::path &dir) {
+    auto src = dir / "batch", dest = dir / "target";
+    fs::create_directories(src);
+    fs::create_directories(dest);
+    auto parent = info(dest);
+    vector<Request> jobs;
+    for (auto name : {"a", "b", "c", "d"}) {
+        auto source = src / name;
+        ofstream(source) << name;
+        auto st = info(source);
+        jobs.push_back(
+            {Action::Move, source, dest / name, st.st_dev, st.st_ino, parent.st_dev, parent.st_ino});
+    }
+    ofstream(dest / "a") << "existing";
+    fs::rename(src / "c", src / "original");
+    ofstream(src / "c") << "replacement";
+    auto result = run_batch(jobs);
+    assert(!result.error.empty() && result.completed.size() == 1 && result.conflicts.size() == 1);
+    assert(result.completed.front().source == src / "b" && result.conflicts.front() == dest / "a");
+    assert(read(dest / "a") == "existing" && read(src / "a") == "a" && read(dest / "b") == "b");
+    assert(!fs::exists(src / "b") && read(src / "c") == "replacement" && read(src / "d") == "d");
+    assert(!fs::exists(dest / "d"));
+
+    // A replacement destination must not be counted as several conflicts.
+    fs::rename(dest, dir / "previous-target");
+    fs::create_directory(dest);
+    ofstream(dest / "a") << "new";
+    result = run_batch({jobs.front(), jobs.back()});
+    assert(!result.error.empty() && result.conflicts.empty() && result.completed.empty());
+    assert(read(dest / "a") == "new" && read(src / "d") == "d" && !fs::exists(dest / "d"));
+    result = run_batch({jobs.front()});
+    assert(!result.error.empty() && result.conflicts.empty());
+}
+
 void basic(const fs::path &dir) {
     auto file = dir / "file", folder = dir / "目录", moved = folder / "带 空格", renamed = folder / "renamed";
     ok({Action::NewFile, {}, file});
@@ -140,6 +174,7 @@ int main() {
     assert(root == g_get_home_dir() && data == g_get_user_data_dir());
     fs::current_path(files);
     basic(files);
+    paste_batch(files / "queue");
     unsafe_paths(files);
     stale(files);
     auto item = files / "trash-me";

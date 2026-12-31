@@ -152,20 +152,30 @@ std::vector<std::string> themes() {
     return names;
 }
 
-void Terminal::apply(const Config &config) {
+TerminalColors terminal_colors(const Config &config) {
     auto found = std::ranges::find(presets, config.theme, &Palette::name);
     const auto &palette = found == std::end(presets) ? presets[0] : *found;
-    auto fg = rgb(palette.foreground);
-    auto bg = rgb(palette.background);
-    auto cursor = rgb(palette.cursor);
-    auto cursor_text = bg;
-    bg.alpha = static_cast<float>(config.opacity * (config.workspace_wallpaper ? 0.83 : 1.0));
-    std::array<GdkRGBA, 16> colors;
-    std::ranges::transform(palette.ansi, colors.begin(), rgb);
-    vte_terminal_set_colors(vte, &fg, &bg, colors.data(), colors.size());
-    vte_terminal_set_color_background(vte, &bg);
-    vte_terminal_set_color_cursor(vte, &cursor);
-    vte_terminal_set_color_cursor_foreground(vte, &cursor_text);
+    auto color = [](const std::string &value, unsigned fallback) {
+        GdkRGBA parsed;
+        return !value.empty() && gdk_rgba_parse(&parsed, value.c_str()) ? parsed : rgb(fallback);
+    };
+    TerminalColors result;
+    result.foreground = color(config.foreground, palette.foreground);
+    result.background = color(config.background, palette.background);
+    result.cursor = color(config.cursor, palette.cursor);
+    result.cursor_foreground = color(config.cursor_foreground, palette.background);
+    result.background.alpha = static_cast<float>(config.opacity * (config.workspace_wallpaper ? 0.83 : 1.0));
+    std::ranges::transform(palette.ansi, result.ansi.begin(), rgb);
+    return result;
+}
+
+void Terminal::apply(const Config &config) {
+    const auto colors = terminal_colors(config);
+    vte_terminal_set_colors(vte, &colors.foreground, &colors.background, colors.ansi.data(),
+                            colors.ansi.size());
+    vte_terminal_set_color_background(vte, &colors.background);
+    vte_terminal_set_color_cursor(vte, &colors.cursor);
+    vte_terminal_set_color_cursor_foreground(vte, &colors.cursor_foreground);
     vte_terminal_set_scrollback_lines(vte, config.scrollback);
     apply_font(vte, config);
 }

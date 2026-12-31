@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <stdexcept>
 
 namespace {
@@ -77,9 +78,11 @@ struct Tree {
     GtkWindow *owner = GTK_WINDOW(gtk_window_new());
     GtkWidget *panel, *location, *filter, *status, *root_menu;
     fs::path cwd, opened;
-    explicit Tree(const fs::path &base, bool writable = true) : cwd(base) {
+    explicit Tree(const fs::path &base, bool writable = true, function<temper::FilePathInsert()> capture = {})
+        : cwd(base) {
         panel = temper::files_panel(
-            base, [this](string dir) { opened = dir; }, {}, [this] { return cwd.string(); }, writable);
+            base, [this](string dir) { opened = dir; }, {}, [this] { return cwd.string(); }, writable, {},
+            std::move(capture));
         gtk_window_set_default_size(owner, 500, 540);
         gtk_window_set_child(owner, panel);
         location = get(panel, "file-location");
@@ -295,6 +298,115 @@ void clipboard(const fs::path &root) {
     assert(!fs::exists(root / "other/beta.log"));
 }
 
+string read_clipboard(GtkWidget *widget) {
+    optional<string> text;
+    gdk_clipboard_read_text_async(
+        gtk_widget_get_clipboard(widget), nullptr,
+        [](GObject *obj, GAsyncResult *result, gpointer data) {
+            g_autofree char *s = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(obj), result, nullptr);
+            *static_cast<optional<string> *>(data) = s ? s : "";
+        },
+        &text);
+    wait_for([&] { return text.has_value(); }, "clipboard text");
+    return *text;
+}
+
+void path_actions(const fs::path &root) {
+    const auto folder = root / "paths", child = folder / "a b'文", outside = root / "beta.log";
+    fs::create_directory(folder);
+    ofstream(child) << "test";
+    ofstream(folder / "bad\nname");
+    ofstream(folder / "hidden\u202econtrol");
+    vector<string> inserted;
+    int pane = 1;
+    Tree t(root, true, [&]() -> temper::FilePathInsert {
+        if (!pane)
+            return {};
+        return [&, captured = pane](const vector<string> &paths) {
+            if (captured != pane)
+                return false;
+            inserted = paths;
+            return true;
+        };
+    });
+    click(t.menu(outside), "Copy");
+    click(t.panel, folder);
+    t.visible(child);
+    assert(!lookup(t.panel, folder / "bad\nname") && !lookup(t.panel, folder / "hidden\u202econtrol"));
+    click(t.panel, "Select");
+    click(t.panel, child);
+    click(t.panel, folder);
+    // Text actions preserve nested selections in visible order.
+    click(t.menu(child), "Copy 2 paths");
+    wait_for([&] { return lookup(t.panel, "2 paths copied"); }, "multi-path copy");
+    assert(read_clipboard(t.panel) == folder.string() + "\n" + child.string());
+    click(t.menu(), "Insert 2 paths in terminal");
+    wait_for([&] { return !inserted.empty(); }, "insert paths");
+    assert((inserted == vector<string>{folder, child}));
+    inserted.clear();
+    click(t.menu(outside), "Copy path");
+    wait_for([&] { return lookup(t.panel, "Path copied"); }, "single path");
+    assert(read_clipboard(t.panel) == outside);
+    auto *menu = t.menu(child);
+    ++pane;
+    click(menu, "Insert 2 paths in terminal");
+    wait_for([&] { return gtk_widget_has_css_class(t.status, "bad"); }, "changed terminal");
+    assert(inserted.empty());
+    menu = t.menu(folder);
+    fs::rename(child, folder / "moved");
+    ofstream(child) << "new";
+    click(menu, "Copy 2 paths");
+    wait_for([&] { return lookup(t.panel, "Item changed or unavailable. Refresh and try again."); },
+             "replaced selection");
+    assert(read_clipboard(t.panel) == outside);
+    pane = 0;
+    menu = t.menu(root / "dest");
+    assert(!gtk_widget_is_sensitive(get(menu, "Insert path in terminal")));
+    click(menu, "Paste here…");
+    auto *dialog = window("Copy here");
+    assert(lookup(dialog, outside));
+    click(dialog, "Cancel");
+}
+
+void conflicts(const fs::path &root, bool move) {
+    auto source = root / (move ? "move" : "copy");
+    auto dest = source / "destination", retry = source / "retry";
+    fs::create_directories(dest);
+    fs::create_directory(retry);
+    for (auto name : {"a", "b", "c"})
+        ofstream(source / name) << name;
+    ofstream(dest / "b") << "keep";
+    Tree t(source);
+    click(t.panel, "Select");
+    for (auto name : {"a", "b", "c"})
+        click(t.panel, source / name);
+    click(t.menu(), move ? "Cut 3 items" : "Copy 3 items");
+    click(t.menu(dest), "Paste here…");
+    auto action = move ? "Move here" : "Copy here";
+    auto *confirm = window(action);
+    assert(lookup(confirm, "Existing names will be skipped. Other errors stop the batch."));
+    click(confirm, action);
+    auto *report = window("File operation results");
+    assert(lookup(report, "2/3 completed. Skipped 1 existing item."));
+    assert(lookup(report, dest / "b"));
+    click(report, "Close");
+    t.ready(source);
+    assert(contents(dest / "a") == "a" && contents(dest / "b") == "keep" && contents(dest / "c") == "c");
+    assert(fs::exists(source / "a") != move && fs::exists(source / "c") != move);
+    assert(contents(source / "b") == "b");
+
+    // Copy keeps the whole selection. Cut retains just the conflicting item.
+    click(t.menu(retry), "Paste here…");
+    auto *again = window(action);
+    assert(lookup(again, source / "b"));
+    assert(bool(lookup(again, source / "a")) != move && bool(lookup(again, source / "c")) != move);
+    click(again, action);
+    t.ready(source);
+    assert(contents(retry / "b") == "b" && fs::exists(source / "b") != move);
+    assert(fs::exists(retry / "a") != move && fs::exists(retry / "c") != move);
+    assert(bool(gtk_widget_get_visible(get(t.panel, "Paste in current folder"))) != move);
+}
+
 void readonly(const fs::path &root) {
     Tree t(root, false);
     assert(!gtk_widget_is_visible(get(t.panel, "Select")));
@@ -303,9 +415,12 @@ void readonly(const fs::path &root) {
     click(menu, "Open terminal here");
     wait_for([&] { return t.opened == root; }, "read-only shell");
     auto *row = t.menu(root / "beta.log");
-    for (auto name : {"Cut", "Copy", "Rename…", "Move to Trash…"})
+    for (auto name : {"Cut", "Copy", "Rename…", "Move to Trash…", "Insert path in terminal"})
         assert(!lookup(row, name));
-    click(row, "Preview file");
+    click(row, "Copy path");
+    wait_for([&] { return lookup(t.panel, "Path copied"); }, "read-only path");
+    assert(read_clipboard(t.panel) == root / "beta.log");
+    click(t.menu(root / "beta.log"), "Preview file");
     preview(root / "beta.log");
 }
 void drop_file(const fs::path &root) {
@@ -364,6 +479,9 @@ int main() {
         navigation(root);
         edits(root);
         clipboard(root);
+        path_actions(root);
+        conflicts(home, false);
+        conflicts(home, true);
         readonly(root);
         drop_file(root);
         changed_directory(root);

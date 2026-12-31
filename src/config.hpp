@@ -7,6 +7,8 @@
 namespace temper {
 struct Config {
     std::string terminal_mode = "unified", shell = "/bin/bash", theme = "default";
+    std::string foreground, background, cursor, cursor_foreground;
+    void validate_colors() const;
     std::string font = "Monospace 12", welcome_theme = "winter", tab_placement = "sidebar";
     std::string sidebar_view = "tabs", command_history_path;
     std::string ai_provider = "openai", ai_base_url, ai_model;
@@ -17,6 +19,7 @@ struct Config {
     double chrome_pixels() const;
     bool command_history_enabled = true, notify_long_blocks = true;
     bool terminal_media = true;
+    bool block_compact = false;
     bool workspace_wallpaper = true, wallpaper_animation = true;
     bool show_welcome_on_startup = true, sidebar_visible = true, bottom_bar = true;
     bool ai_enabled = true, ai_share_command_context = false, eva_companion_enabled = true;
