@@ -297,7 +297,7 @@ struct Preview {
                                   : column    ? ":" + to_string(column)
                                               : "");
     }
-    void jump(const string &position) {
+    void jump(const string &position, bool scroll = true) {
         clear_current();
         if (!hits.empty())
             match_count(to_string(hits.size()) + (hits.size() == 4096 ? "+ matches"
@@ -329,7 +329,10 @@ struct Preview {
                 line = first;
                 last = through;
                 column = col;
-                reveal(a, b);
+                if (scroll)
+                    reveal(a, b);
+                else
+                    gtk_text_buffer_select_range(buffer, &a, &b);
                 location();
                 return;
             }
@@ -558,10 +561,14 @@ struct Preview {
         gtk_widget_set_visible(view, true);
         gtk_widget_grab_focus(view);
         if (restore) {
-            // Keep the reading position independent of a stale
-            // selection. Do not scroll to the old Go target.
-            line = last = column = 0;
-            location();
+            // A reported location can become valid on a later revision.
+            // Revalidate it without scrolling past the reader's viewport.
+            if (project)
+                jump(line ? position() : reported, false);
+            else {
+                line = last = column = 0;
+                location();
+            }
             scroll_offset = -1;
             reader.restore(GTK_TEXT_VIEW(view));
         } else
@@ -576,8 +583,9 @@ struct Preview {
         if (!file.error.empty()) {
             source_mode();
             gtk_button_set_label(GTK_BUTTON(read), have_snapshot ? "Reload" : "Retry");
-            string reason = have_snapshot ? "Reload failed. Showing the last preview. " : "Read failed. ";
-            gtk_label_set_text(GTK_LABEL(notice), (reason + file.error).c_str());
+            if (have_snapshot)
+                file.error += "  Reload failed. Showing the last preview.";
+            gtk_label_set_text(GTK_LABEL(notice), file.error.c_str());
             gtk_widget_set_visible(notice, true);
             gtk_widget_set_visible(wrap, !data.text.empty());
             return status("");

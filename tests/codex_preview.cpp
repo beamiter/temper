@@ -51,7 +51,7 @@ struct Dialog {
         assert(read && gtk_text_buffer_get_char_count(buffer) == 0 && !gtk_picture_get_paintable(picture));
     }
     ~Dialog() { gtk_window_destroy(GTK_WINDOW(window)); }
-    void load(const string &expected) {
+    void load(const string &expected, const char *action = "Reload") {
         g_signal_emit_by_name(read, "clicked");
         assert(!gtk_widget_get_sensitive(read));
         auto end = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
@@ -59,7 +59,7 @@ struct Dialog {
             g_main_context_iteration(nullptr, false);
             g_usleep(1000);
         }
-        assert(gtk_widget_get_sensitive(read) && read == find(window, GTK_TYPE_BUTTON, "Reload"));
+        assert(gtk_widget_get_sensitive(read) && read == find(window, GTK_TYPE_BUTTON, action));
         assert(find(window, GTK_TYPE_LABEL, expected));
     }
     string selection() {
@@ -108,16 +108,24 @@ void exercise(const fs::path &dir) {
         fs::rename(project, old);
         fs::rename(other, project);
         assert(!root->current());
-        bare.load("The project folder changed");
+        bare.load("The project folder changed", "Retry");
         assert(!gtk_text_buffer_get_char_count(bare.buffer));
         fs::rename(project, other);
         fs::rename(old, project);
+        bare.load("Line 1");
+        assert(bare.selection() == "first");
     }
     {
         Dialog ref(parent, root, text, 2, 2);
         assert(find(ref.window, GTK_TYPE_LABEL, "Reported position 2:2."));
         ref.load("Invalid position");
         ofstream(text) << "first\r\n中文字符\nthird";
+        ref.load("Line 2:2");
+        assert(ref.selection() == "文");
+        ofstream(text) << "first\n跳转位置\nthird";
+        ref.load("Line 2:2");
+        assert(ref.selection() == "转");
+        ofstream(text) << "first\n中文字符\nthird";
         ref.load("Line 2:2");
         assert(ref.selection() == "文");
         fs::rename(project, old);
@@ -139,7 +147,7 @@ void exercise(const fs::path &dir) {
         assert(gdk_pixbuf_save(pix, image.c_str(), "png", nullptr, nullptr));
         fs::create_symlink(image, project / "alias.png");
         Dialog alias(parent, root, project / "alias.png");
-        alias.load("Choose a local regular file");
+        alias.load("Choose a local regular file", "Retry");
         assert(!gtk_picture_get_paintable(alias.picture));
     }
     {
