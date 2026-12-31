@@ -4,7 +4,7 @@ Temper 是用 C++20、GTK 4 和 VTE 写的 Linux 桌面终端，参考 [Anvil](h
 
 ![Temper 中的命令卡片、Git 状态与 Winter 壁纸](docs/temper.png)
 
-当前版本为 0.32.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括任务的持久化与修复、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
+当前版本为 0.33.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括任务的持久化与修复、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
 
 ## 构建与安装
 
@@ -90,6 +90,8 @@ make -j4
 **复制或插入路径。** 用 **Copy path** 把绝对路径放到系统剪贴板。多选时按文件树的显示顺序每行复制一个路径，文件操作使用的剪贴板不变。在普通本地 Bash、Zsh 或 Fish 的空闲命令行中，可以先输入 `cat -- `，再从文件菜单选择 **Insert path in terminal**。Temper 会为每个路径加引号并留出尾部空格，不发送回车。按 Esc 回到终端，检查整条命令后再执行。插入最多 128 项，包含引号的总长度上限为 64 KiB。原终端切换、开始其他命令或选中项发生变化时，操作可能被取消。
 
 **阅读源码。** 打开文本预览后，按 Alt+O 或点击 **Outline**。用上下键选中函数、类型或 Markdown 标题，按回车跳转，也可以直接点击列表项。Ctrl+G 输入行号或 `行:列`，Ctrl+F 搜索，Alt+C 复制位置，Alt+L 复制目标行。Ctrl+R 重新读取并更新行号。
+
+按 Ctrl+F 在当前文件中查找，最多标出 4096 处匹配。F3 和 Shift+F3 前后跳转，当前命中使用另一种颜色。Alt+A 切换大小写敏感，Alt+W 切换整词匹配，Esc 关闭查找并移除标记。高亮不改变复制和摘录的内容。
 
 ![在左侧大纲选择 next_train，右侧定位到 Python 源码的第 21 行](docs/preview-outline.png)
 
@@ -193,6 +195,21 @@ make -j4
 共享模式需要图形会话的 `XDG_SESSION_ID`，只连接本机同一用户的私有套接字。交互通过 **Follow me**、**Stay here**、**Hide** 和 **Recall** 控制。**Follow mouse in this window** 让角色在当前窗口跟随鼠标。输入、选择文本或阅读历史期间会让出终端区域。窗口关闭时会等协调器确认撤回，有过授权时还需窗口系统提供已显示清空帧的时间戳。协调器离线或桌面不提供时间戳时，关闭可能一直等待。
 
 启用共享工作区后，在 **Eva → Project** 中手动设置项目 ID。在 **Ask Eva** 中发送问题。默认不带入之前的问答，在 **Conversation** 页可启用连续问答、查看本轮引用的对话或将会话移交给同项目的另一窗口。要附带文件片段，在 **Materials** 页核对快照，点 **Prepare locally** 后再点 **Send once**。可在 **Memory** 管理项目、任务或全局记忆，在 **Plans** 创建依赖计划、移交控制权或签发恢复码。审阅计划后，用 **Prepare task draft** 准备就绪节点，在 **Review draft…** 中检查目标后批准交接。也可以点 **Bind suggestion…**，把 **Needs you** 中的普通任务提案关联到就绪节点，再单独审阅和批准交接。任务执行需单独授权。收到失败验证记录后，可申请修复提案。要保留已完成计划的报告，依次点 **Seal report…**、**Preview retention** 和 **Retire and keep report…**，再从 **Saved reports** 查阅。运行命令时可单独授权共享该条命令的结果。**Needs you** 可查看通知和审阅任务提案。详见[共享工作区与隐私说明](docs/shared-eva.zh-CN.md)。
+
+**搜索 Anvil 和 Forge 的会话。** 在非私密本地 Shell 中按 Ctrl+Shift+P，选择 **Workspace history**，输入 `body:"库存复核"` 并按回车。单击命中项，或按 ↓ 选择后按回车，查看该版本的索引正文。需要同一用户已启动的本机 Workspace v2 服务。此窗口只查本机索引，不启动或恢复会话，不把搜索结果送给模型。可以在 `[keybindings]` 中给 `search_workspace_history` 分配快捷键。
+
+![用中文短语、提供方和项目路径在一段示例会话中查找库存记录](docs/workspace-history.png)
+
+| 在历史搜索窗口中 | 操作 |
+| --- | --- |
+| Ctrl+F、F5 | 定位搜索框，或重新执行当前查询。普通词搜索标题、元数据和正文，`body:` 只查索引正文。 |
+| Ctrl+Shift+F、Ctrl+Shift+R | 展开提供方、项目、类型、待处理、运行中和置顶筛选，或只清除这组筛选。 |
+| Ctrl+L、Ctrl+I | 限定到已选会话或返回全部会话，切换是否含归档。修改条件后按回车或 F5。 |
+| Ctrl+N、Ctrl+O | 加载下一页，或核对并打开选中项的正文。空页也可能有下一页。 |
+| Ctrl+D、Ctrl+Shift+K | 聚焦正文以选择和复制，或清空正文并保留列表。 |
+| Ctrl+.、Esc | 取消当前请求，或关闭窗口。 |
+
+例如，输入 `kind:task is:pinned` 可查置顶任务，`is:archived` 可专查归档记录。每页 30 条，窗口最多保留 240 条。底部显示整个索引的覆盖情况。**Truncated** 表示仅收录了部分原文。打开时若版本已变化，窗口会清空正文，按 F5 重新搜索。私密标签、外部命令窗格和安全模式无法打开历史搜索。
 
 **从 Anvil 或 Forge 查看已保存的任务材料。** 在普通本地终端按 Ctrl+Shift+P，搜索 **Workspace materials**。按 Ctrl+L 或点击 **Missions…**，按标题、项目 ID、目标、仓库名或路径搜索。回车载入首个匹配项目，Esc 取消并保留原预览。也可输入 Mission ID 后点 **Load tasks**。需要同一用户正在运行的本机 Workspace v2 服务。
 

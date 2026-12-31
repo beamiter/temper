@@ -1,5 +1,6 @@
 #include "workspace_wire.hpp"
 #include "bounded_json.hpp"
+#include "workspace_text.hpp"
 #include <algorithm>
 #include <bit>
 #include <cerrno>
@@ -38,26 +39,66 @@ string encode(const string &command) {
     auto parser = parse_bounded_object(command);
     auto *root = json_node_get_object(json_parser_get_root(parser.get()));
     require(json_object_get_size(root) == 1, invalid);
+    auto child = [](JsonObject *o, const char *key) {
+        auto *node = json_object_get_member(o, key);
+        require(node && JSON_NODE_HOLDS_OBJECT(node), invalid);
+        return json_node_get_object(node);
+    };
+    bool search = json_object_has_member(root, "Search");
+    bool document = json_object_has_member(root, "ReadSearchDocument");
     bool reviewed = json_object_has_member(root, "ReadReviewedContext");
-    JsonNode *value = nullptr;
-    for (auto name : {"ReadMission", "InspectNative", "ReadContext", "ReadReviewedContext"})
-        if ((value = json_object_get_member(root, name)))
+    JsonObject *args = nullptr;
+    for (auto name : {"ReadMission", "InspectNative", "ReadContext", "ReadReviewedContext", "Search",
+                      "ReadSearchDocument"})
+        if (json_object_has_member(root, name)) {
+            args = child(root, name);
             break;
-    require(value && JSON_NODE_HOLDS_OBJECT(value), invalid);
-    auto *args = json_node_get_object(value);
-    require(json_object_get_size(args) == (reviewed ? 6u : 1u), invalid);
-    auto field = [&](const char *name, GType type) {
+        }
+    require(args, invalid);
+    auto field = [&](const char *name, GType type, bool nullable = false) -> JsonNode * {
         auto *node = json_object_get_member(args, name);
+        if (nullable && node && JSON_NODE_HOLDS_NULL(node))
+            return nullptr;
         require(node && json_node_get_value_type(node) == type, invalid);
         if (type == G_TYPE_STRING)
             require(*json_node_get_string(node), invalid);
+        return node;
     };
-    field("id", G_TYPE_STRING);
-    if (reviewed) {
-        for (auto key : {"expected_revision", "expected_mission_revision"})
-            field(key, G_TYPE_INT64);
-        for (auto key : {"expected_cwd", "expected_mission", "expected_incarnation"})
-            field(key, G_TYPE_STRING);
+    auto text = [&](const char *name, size_t cap, bool nullable = false, bool multiline = false) {
+        if (auto *node = field(name, G_TYPE_STRING, nullable)) {
+            string s = json_node_get_string(node);
+            require(s.size() <= cap && plain(s, multiline), invalid);
+            auto *p = s.c_str();
+            while (*p && g_unichar_isspace(g_utf8_get_char(p)))
+                p = g_utf8_next_char(p);
+            require(*p, invalid);
+        }
+    };
+    if (search) {
+        require(json_object_get_size(args) == 1, invalid);
+        args = child(args, "request");
+        require(json_object_get_size(args) == 5, invalid);
+        text("query", 4096, false, true);
+        text("conversation", 32768, true);
+        auto count = json_node_get_int(field("limit", G_TYPE_INT64));
+        require(count >= 1 && count <= 100, invalid);
+        field("include_archived", G_TYPE_BOOLEAN);
+        if (auto *n = field("before", G_TYPE_INT64, true))
+            require(json_node_get_int(n) > 0 && json_node_get_int(n) < INT64_MAX, invalid);
+    } else if (document) {
+        require(json_object_get_size(args) == 3, invalid);
+        text("conversation", 32768);
+        text("event_id", 512);
+        text("revision", 256);
+    } else {
+        require(json_object_get_size(args) == (reviewed ? 6u : 1u), invalid);
+        field("id", G_TYPE_STRING);
+        if (reviewed) {
+            for (auto key : {"expected_revision", "expected_mission_revision"})
+                field(key, G_TYPE_INT64);
+            for (auto key : {"expected_cwd", "expected_mission", "expected_incarnation"})
+                field(key, G_TYPE_STRING);
+        }
     }
     // JSON-GLib clamps large integers to INT64_MAX. Check the actual u64
     // tokens and retain them verbatim. Fold only inter-token line breaks.
@@ -79,6 +120,10 @@ string encode(const string &command) {
                 auto [end, ec] = from_chars(frame.data() + i, frame.data() + frame.size(), revision);
                 require(ec == errc{} && revision > 0, invalid);
                 i = size_t(end - frame.data()) - 1;
+            } else if (search && (c == 'n' || c == 't' || c == 'f')) {
+                string_view word = c == 'n' ? "null" : c == 't' ? "true" : "false";
+                require(string_view(frame).substr(i).starts_with(word), invalid);
+                i += word.size() - 1;
             } else
                 require(string_view("{}:, \t").find(c) != string_view::npos, invalid);
         }

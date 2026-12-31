@@ -26,6 +26,10 @@ constexpr size_t limit = 12 * 1024 * 1024;
 const string mission = R"({"ReadMission":{"id":"private-ID"}})";
 const string reviewed =
     R"({"ReadReviewedContext":{"id":"jterm:task:v1:[\"x\"]","expected_revision":18446744073709551615,"expected_cwd":"/项目","expected_mission":"a","expected_mission_revision":4,"expected_incarnation":"b"}})";
+const string history =
+    R"({"Search":{"request":{"query":"body:\"复核\"","conversation":null,"before":null,"limit":30,"include_archived":false}}})";
+const string document =
+    R"({"ReadSearchDocument":{"conversation":"jterm:task:v1:[\"x\"]","event_id":"external:1","revision":"v1"}})";
 atomic_bool stop{false};
 
 void rejected(const string &command, string expected = {}) {
@@ -156,6 +160,32 @@ void exercise(const fs::path &base) {
         rejected(input, "Invalid");
     for (auto number : {"0", "-4", "2.1", "true", "null", "\"1\"", "18446744073709551616"})
         rejected(string(reviewed).replace(reviewed.find("1844"), 20, number), "Invalid");
+    auto invalid_field = [](string command, const string &key, const string &value) {
+        auto pos = command.find(key);
+        assert(pos != string::npos);
+        rejected(command.replace(pos, key.size(), value), "Invalid");
+    };
+    for (auto v : {"-1", "0", "true", "1.5", "\"1\"", "9223372036854775807", "18446744073709551616"})
+        invalid_field(history, R"("before":null)", R"("before":)" + string(v));
+    for (auto v : {"0", "101", "-1", "3.0", "null", "false", "\"10\""})
+        invalid_field(history, "30", v);
+    for (auto v : {"null", "\"true\"", "0", "false,\"other\":0"})
+        invalid_field(history, "false", v);
+    invalid_field(history, "null", "\"\"");
+    invalid_field(history, "null", "false");
+    invalid_field(history, R"(body:\"复核\")", "   ");
+    invalid_field(history, R"(body:\"复核\")", string(4097, 'x'));
+    invalid_field(history, "复核", R"(\u202E)");
+    invalid_field(history, "request", "extra");
+    invalid_field(history, "Search", "IndexText");
+    invalid_field(history, "30", R"(1,"limit":2)");
+    invalid_field(document, R"("v1")", "\"" + string(257, 'v') + "\"");
+    invalid_field(document, "external:1", string(513, 'e'));
+    invalid_field(document, R"("revision":"v1")", R"("revision":2)");
+    invalid_field(document, R"("revision":"v1")", R"("revision":"")");
+    invalid_field(document, R"("revision":"v1")", R"("revision":"r","write":true)");
+    invalid_field(document, R"("revision":"v1")", R"("other":"v1")");
+    invalid_field(document, "external:1", R"(unsafe\nid)");
     rejected(mission + "\n" + mission);
     rejected(string(limit, 'a'));
     for (auto path : {state, host.run, host.run / "leases", host.run / "host.sock"}) {
@@ -178,6 +208,12 @@ void exercise(const fs::path &base) {
     host.exchange("{\r\n\"InspectNative\":{\"id\":\"task:1\"}}", R"({"Reply":{"Err":"not found"}})"
                                                                  "\n");
     host.exchange(R"({"ReadContext":{"id":"x"}})", "{\"Reply\":{\"Ok\":\"文本\"}}\nsecond\n");
+    host.exchange(history, "{}\n");
+    host.exchange(
+        R"({"Search":{"request":{"query":"x","conversation":"jterm:api:x","before":42,"limit":100,"include_archived":true}}})",
+        "{}\n");
+    host.exchange(document, "{}\n");
+    host.exchange(history, "", "cancelled");
     host.exchange(reviewed, "{\"Reply\": {\"Ok\":{}}}\n");
     host.exchange(mission, "{\"Reply\":", "disconnected");
     host.exchange(mission, "\n", "Invalid");

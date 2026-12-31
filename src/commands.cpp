@@ -21,6 +21,7 @@
 #include "wallpaper.hpp"
 #include "window.hpp"
 #include "workflows.hpp"
+#include "workspace_search_ui.hpp"
 #include "workspace_ui.hpp"
 #include <algorithm>
 #include <sstream>
@@ -397,6 +398,11 @@ void Window::setup_commands() {
             if (!local_shell())
                 return notify("Choose a non-private local shell");
             workspace::browse_materials(win);
+        });
+        bind("search_workspace_history", "Workspace history · 跨应用会话搜索", "", [this, local_shell] {
+            if (!local_shell())
+                return notify("Choose a non-private local shell");
+            workspace::show_search(win);
         });
         bind("browse_codex_files", "Codex files and conversations · Codex 会话文件", "", [this, local_shell] {
             if (!local_shell())

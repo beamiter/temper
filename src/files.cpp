@@ -150,6 +150,8 @@ struct Preview {
     Source data;
     double zoom = 0, drag_x = 0, drag_y = 0;
     std::vector<std::pair<int, int>> hits;
+    GtkTextTag *match{}, *current{};
+    size_t active = string::npos;
 
     void status(const string &s) { gtk_label_set_text(GTK_LABEL(message), s.c_str()); }
     void clip(const string &s) {
@@ -232,6 +234,7 @@ struct Preview {
                                               : "");
     }
     void jump(const string &position) {
+        clear_current();
         int first = 0, through = 0, col = 0;
         auto parse = [](std::string_view s) {
             int x = 0;
@@ -268,6 +271,37 @@ struct Preview {
         gtk_text_buffer_place_cursor(buffer, &a);
         status("Invalid position. Try 42, 42:7 or 12-16.");
     }
+    void clear_current() {
+        if (active == string::npos)
+            return;
+        auto a = at(hits[active].first), b = at(hits[active].second);
+        gtk_text_buffer_remove_tag(buffer, current, &a, &b);
+        active = string::npos;
+    }
+    void clear_hits() {
+        clear_current();
+        if (!hits.empty()) {
+            auto a = at(hits.front().first), b = at(hits.back().second);
+            gtk_text_buffer_remove_tag(buffer, match, &a, &b);
+            hits.clear();
+        }
+    }
+    void highlight() {
+        // Keep both search styles above syntax colors. Adjacent hits can
+        // share one background while remaining distinct stops for F3.
+        int top = gtk_text_tag_table_get_size(gtk_text_buffer_get_tag_table(buffer)) - 1;
+        if (gtk_text_tag_get_priority(current) != top)
+            gtk_text_tag_set_priority(current, top);
+        if (gtk_text_tag_get_priority(match) != top - 1)
+            gtk_text_tag_set_priority(match, top - 1);
+        for (size_t i = 0; i < hits.size();) {
+            auto [first, last] = hits[i++];
+            while (i < hits.size() && hits[i].first == last)
+                last = hits[i++].second;
+            auto a = at(first), b = at(last);
+            gtk_text_buffer_apply_tag(buffer, match, &a, &b);
+        }
+    }
     void step(int delta, bool edge = false) {
         if (hits.empty())
             return;
@@ -288,16 +322,20 @@ struct Preview {
             n = (n + int(hits.size())) % int(hits.size());
         }
         auto [x, y] = hits[n];
+        clear_current();
+        active = n;
         a = at(x);
+        b = at(y);
+        gtk_text_buffer_apply_tag(buffer, current, &a, &b);
         line = last = gtk_text_iter_get_line(&a) + 1;
         auto s = start(line);
         column = index(x) - index(gtk_text_iter_get_offset(&s)) + 1;
-        reveal(a, at(y));
+        reveal(a, b);
         status(to_string(n + 1) + " / " + to_string(hits.size()) + (hits.size() == 4096 ? "+" : "") +
                "   ·   " + to_string(line) + ":" + to_string(column));
     }
     void search() {
-        hits.clear();
+        clear_hits();
         auto *q = gtk_editable_get_text(GTK_EDITABLE(find));
         if (!*q)
             return status("");
@@ -313,8 +351,10 @@ struct Preview {
         }
         if (hits.empty())
             status("No matches");
-        else
+        else {
+            highlight();
             step(0);
+        }
     }
     void show_find() {
         gtk_widget_set_visible(bar, true);
@@ -328,6 +368,8 @@ struct Preview {
                 status("Select at most 256 characters on one line.");
             }
         }
+        if (hits.empty() && *gtk_editable_get_text(GTK_EDITABLE(find)))
+            search();
         gtk_widget_grab_focus(find);
     }
     void scale(double level) {
@@ -406,6 +448,7 @@ struct Preview {
                 gtk_button_set_label(GTK_BUTTON(read), "Reload");
                 if (!file.error.empty())
                     return status(file.error);
+                clear_hits();
                 data = std::move(file);
                 bool image = bool(data.image);
                 gtk_widget_set_visible(tools, !image);
@@ -453,6 +496,7 @@ struct Preview {
         key = gdk_keyval_to_lower(key);
         if (key == GDK_KEY_Escape) {
             if (gtk_widget_get_visible(bar)) {
+                clear_hits();
                 gtk_widget_set_visible(bar, false);
                 gtk_widget_grab_focus(view);
             } else if (gtk_widget_get_visible(outline_panel)) {
@@ -584,6 +628,10 @@ struct Preview {
         gtk_source_view_set_show_line_numbers(GTK_SOURCE_VIEW(view), true);
         gtk_source_view_set_tab_width(GTK_SOURCE_VIEW(view), 4);
         buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
+        match = gtk_text_buffer_create_tag(buffer, "preview-match", "background", "#f5db83", "foreground",
+                                           "#352809", nullptr);
+        current = gtk_text_buffer_create_tag(buffer, "preview-current", "background", "#155387", "foreground",
+                                             "#ffffff", "underline", PANGO_UNDERLINE_SINGLE, nullptr);
         gtk_text_buffer_set_enable_undo(buffer, false);
         gtk_source_buffer_set_highlight_matching_brackets(GTK_SOURCE_BUFFER(buffer), false);
         auto *styles = gtk_source_style_scheme_manager_get_default();

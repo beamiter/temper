@@ -134,6 +134,87 @@ struct Preview {
     }
 };
 
+void check_find(GtkWindow *parent, const string &path) {
+    ofstream(path) << "start\naAa aa a\n中文 a\n";
+    Preview p(parent, path);
+    auto *table = gtk_text_buffer_get_tag_table(p.buffer);
+    auto *match = gtk_text_tag_table_lookup(table, "preview-match");
+    auto *current = gtk_text_tag_table_lookup(table, "preview-current");
+    assert(match && current);
+    auto tagged = [&](GtkTextTag *tag, int row, int offset) {
+        auto it = p.line(row);
+        gtk_text_iter_set_line_offset(&it, offset);
+        return gtk_text_iter_has_tag(&it, tag);
+    };
+    auto clear = [&] {
+        for (auto *tag : {match, current}) {
+            auto it = p.line(1);
+            assert(!gtk_text_iter_has_tag(&it, tag) && !gtk_text_iter_forward_to_tag_toggle(&it, tag));
+        }
+    };
+    // The preview window owns Find. The separate view shortcuts own excerpts.
+    g_autoptr(GListModel) controllers = gtk_widget_observe_controllers(p.window);
+    auto press = [&](guint key, GdkModifierType mods = {}) {
+        for (guint i = 0; i < g_list_model_get_n_items(controllers); ++i) {
+            g_autoptr(GtkEventController) c = GTK_EVENT_CONTROLLER(g_list_model_get_item(controllers, i));
+            if (!GTK_IS_EVENT_CONTROLLER_KEY(c) ||
+                gtk_event_controller_get_propagation_phase(c) != GTK_PHASE_CAPTURE)
+                continue;
+            gboolean handled = false;
+            g_signal_emit_by_name(c, "key-pressed", key, key, mods, &handled);
+            if (handled)
+                return;
+        }
+        g_error("Unhandled preview shortcut %u", key);
+    };
+    press('f', GDK_CONTROL_MASK);
+    auto *focus = gtk_window_get_focus(GTK_WINDOW(p.window));
+    auto *query = GTK_EDITABLE(gtk_widget_get_ancestor(focus, GTK_TYPE_ENTRY));
+    assert(query);
+    gtk_editable_set_text(query, "a");
+    p.expect("1 / 7");
+    assert(tagged(current, 1, 2) && tagged(match, 2, 0) && !tagged(match, 2, 1));
+    assert(tagged(match, 3, 3) && !tagged(current, 3, 3));
+    press('w', GDK_ALT_MASK);
+    p.expect("1 / 2");
+    assert(!tagged(match, 1, 2) && !tagged(current, 1, 2) && tagged(current, 2, 7));
+    press('w', GDK_ALT_MASK);
+    press('a', GDK_ALT_MASK);
+    p.expect("7 / 8");
+    assert(tagged(match, 2, 1));
+    press(GDK_KEY_F3, GDK_SHIFT_MASK);
+    assert(tagged(current, 2, 5) && !tagged(current, 2, 4));
+    press(GDK_KEY_F3, GDK_SHIFT_MASK);
+    assert(tagged(current, 2, 4) && !tagged(current, 2, 5) && tagged(match, 2, 5));
+    press(GDK_KEY_End, GDK_CONTROL_MASK);
+    assert(tagged(current, 3, 3) && gtk_text_buffer_get_has_selection(p.buffer));
+    press('c', GDK_ALT_MASK);
+    assert(copied(p.view) == path + ":3:4");
+    press('l', GDK_ALT_MASK);
+    assert(copied(p.view) == "中文 a");
+    press(GDK_KEY_Escape);
+    clear();
+    assert(gtk_text_buffer_get_has_selection(p.buffer));
+    press('f', GDK_CONTROL_MASK);
+    assert(tagged(match, 2, 1));
+    ofstream(path) << "zero\n猫 a\n";
+    press('r', GDK_CONTROL_MASK);
+    p.expect("1 / 1");
+    assert(!tagged(match, 1, 2) && tagged(current, 2, 2));
+    gtk_editable_set_text(query, "absent");
+    p.expect("No matches");
+    clear();
+    gtk_editable_set_text(query, "a");
+    ofstream(path) << string(5000, 'a');
+    press('r', GDK_CONTROL_MASK);
+    p.expect("/ 4096+");
+    press(GDK_KEY_End, GDK_CONTROL_MASK);
+    assert(tagged(match, 1, 0) && tagged(current, 1, 4095) && !tagged(match, 1, 4096));
+    gtk_editable_set_text(query, "");
+    clear();
+    p.close();
+}
+
 void exercise(const fs::path &root) {
     string alpha = root / "A file.cpp", beta = root / "B.py", empty = root / "empty.txt";
     string dir = ui::take(g_uri_escape_string(root.c_str(), "/", true));
@@ -147,6 +228,7 @@ void exercise(const fs::path &root) {
     gtk_window_set_child(parent, row);
     gtk_window_present(parent);
     excerpt::focus(parent, one);
+    check_find(parent, root / "find.py");
     ui::copy(one, "unchanged");
 
     // A selection can move to the right offset yet remain outside the

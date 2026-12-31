@@ -43,6 +43,8 @@ jobs:
           xvfb-run -a -s '-screen 0 1420x850x24' python3 -B tests/live/workspace_materials.py build/temper
           xvfb-run -a python3 -B tests/live/tab_rename.py build/temper
           xvfb-run -a python3 -B tests/live/paste.py build/temper --order --mode block
+      - name: Check Workspace history, filters and revision changes
+        run: xvfb-run -a -s '-screen 0 1420x850x24' python3 -B tests/live/workspace_search.py build/temper
       - name: Check parent folders and source navigation
         run: |
           xvfb-run -a -s '-screen 0 1420x850x24' python3 -B tests/live/ancestor_paths.py build/temper
