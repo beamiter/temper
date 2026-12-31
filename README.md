@@ -4,7 +4,7 @@ Temper 是用 C++20、GTK 4 和 VTE 写的 Linux 桌面终端，参考 [Anvil](h
 
 ![Temper 中的命令卡片、Git 状态与 Winter 壁纸](docs/temper.png)
 
-当前版本为 0.24.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Eva 的跨应用材料同步和计划任务持久化、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
+当前版本为 0.25.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括 Eva 的跨应用材料同步和计划任务持久化、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
 
 ## 构建与安装
 
@@ -165,7 +165,9 @@ make -j4
 
 在本地 Shell 中从文件树点击 `.jtnb.md` 文件（后缀不区分大小写），也可用 `Open notebook` 打开[示例笔记本](examples/welcome.jtnb.md)。Shell 代码块可用至少三个反引号或波浪号包围，结尾要使用同种符号且长度不少于开头。每个单元都在笔记本所在目录单独运行。可以逐单元运行，也可以点击 **Run All** 核对目录和脚本后按顺序执行。默认遇到错误继续运行，勾选 **Stop on first failure** 可在第一次失败时停止。标准输出与错误输出分别拼接分批到达的 UTF-8 字符。即使在查看或选中先前的输出，新内容也会追加到末尾。
 
-在命令面板搜索 **Saved windows**，可查看未被其他窗口占用的 Temper 布局并在新窗口恢复。要导入已有窗口，按 Ctrl+Shift+P 搜索 `Import Anvil` 或 `导入窗口布局`，选择快照后点击 **Preview**。核对标签、分屏和目录，点 **Open local tabs** 追加到当前窗口。原始快照保持不变。导入只启动新的本地 Shell，远程会话和正在运行的程序不会一同迁移。
+在命令面板搜索 **Saved windows**。选择窗口编号，点击 **Inspect** 查看每个标签的嵌套分屏和原来的选中项。预览隐藏目录、标题和命令。用 **Start on** 指定起始标签，再点 **Open in New Window**。原窗口会保留，新窗口按布局启动独立的本地 Shell。列表只显示未被占用的快照。若原编号已被其他窗口使用或内容发生变化，点 **Refresh** 重新检查。仅查看布局不会启动 Shell。
+
+要导入已有窗口，按 Ctrl+Shift+P 搜索 `Import Anvil` 或 `导入窗口布局`，选择快照后点击 **Preview**。核对标签、分屏和目录，点 **Open local tabs** 追加到当前窗口。原始快照保持不变。导入只启动新的本地 Shell，远程会话和正在运行的程序不会一同迁移。
 
 点击 **Eva** 可选择伙伴形象。窗口启动时如指定了 `EVA_COMPANION_SOCKET` 或检测到当前用户的 `jcompanion/eva.sock`，会使用 Shared Eva。也可通过 `TEMPER_EVA=shared` 等待本机协调器，或用 `TEMPER_EVA=local` 选择独立角色。默认未找到协调器时使用独立角色。设置 `eva_companion_enabled = false` 并重启窗口可关闭。
 
@@ -205,7 +207,7 @@ make -j4
 
 **SFTP 传输。** 在远程目录点击 **Upload…** 选择本地文件，或点击远程文件旁的下载按钮选择本地目录。核对主机和两端路径后确认。一次可传输一个最多 16 MiB 的普通文件，保留原文件名，拒绝覆盖已有文件。中途取消或连接断开可能留下不完整的新文件，重试前请检查目标目录。
 
-新建本地 Shell 默认显示 SIXEL、Kitty 直接传输的图片，以及 OSC 1337 内联 PNG、JPEG、GIF 和短视频。Kitty 图片可分块传输、使用 zlib 压缩、按图像和放置标识定位、裁剪和删除。Kitty 图片能力查询仅在前台程序使用独立进程组且关闭回显和规范输入时回复。若查询处理期间前台已切回 Shell，将丢弃回复。MP4 与 WebM 静音预览需要 `/usr/bin/ffmpeg`。按 F12 可查看媒体支持情况。在设置里关闭内联媒体或设置 `terminal_media = false` 后，新建窗格直接使用 VTE。
+新建本地 Shell 默认显示 SIXEL、Kitty 直接传输的图片，以及 OSC 1337 内联 PNG、JPEG、GIF 和短视频。Kitty 图片可分块传输、使用 zlib 压缩、按图像和放置标识定位、裁剪和删除。Kitty 图片能力查询和带图像编号的直接显示请求（`a=T`）只向独立前台进程组回复，且要求终端关闭回显和规范输入。分块传输在最后一块才回复，`q=1` 仅报告错误，`q=2` 不回复。切回 Shell 后不会补发。指定尺寸超出终端范围或超过 256 列、24 行时会拒绝显示。MP4 与 WebM 静音预览需要 `/usr/bin/ffmpeg`。按 F12 可查看媒体支持情况。在设置里关闭内联媒体或设置 `terminal_media = false` 后，新建窗格直接使用 VTE。
 
 打开命令面板搜索 `Remote desktop` 可启动 JWM 独立查看器。默认只读，剪贴板共享关闭。X11 可选嵌入面板，也可单独选择剪贴板内容类型和方向。发送模式会向获准的主机共享本地剪贴板。关闭控制面板会断开查看器。
 

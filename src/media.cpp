@@ -83,42 +83,43 @@ struct Bridge {
             return -1;
         return group;
     }
-    void probe(const MediaEvent &event) {
-        // Answer only explicit single-APC direct probes from a raw-mode
-        // client. Never copy data, arbitrary strings or escape sequences
-        // from a child into its input, or queue a reply for the next reader.
-        if (!event.id || event.quiet >= 2 || !pending.empty())
+    void reply(pid_t client, const MediaEvent &event, KittyStatus status) {
+        // Only protocol constants and validated numeric fields can reach the
+        // client. No input backlog, queued retries, or replies to a new job.
+        if (client <= 0 || !event.kitty || !event.id || event.quiet >= 2 || !pending.empty() ||
+            (event.quiet == 1 && status == KittyStatus::Ok))
             return;
-        auto client = graphics_client();
-        if (client <= 0)
-            return;
-        bool ok = InlineCanvas::probe(event);
-        if (ok && event.quiet)
-            return;
-        auto reply = "\033_Gi=" + std::to_string(event.id) + (ok ? ";OK\033\\" : ";EINVAL\033\\");
-        // The master is nonblocking. A congested PTY drops probe replies
-        // rather than mixing them with the user's input backlog.
+        auto response = "\033_Gi=" + std::to_string(event.id);
+        if (event.placement)
+            response += ",p=" + std::to_string(event.placement);
+        response += status == KittyStatus::Ok            ? ";OK\033\\"
+                    : status == KittyStatus::Unsupported ? ";ENOTSUP\033\\"
+                                                         : ";EINVAL\033\\";
         // Decoding can take long enough for the foreground owner to change.
         if (graphics_client() != client)
             return;
-        auto written = write(master(), reply.data(), reply.size());
+        auto written = write(master(), response.data(), response.size());
         (void)written;
     }
     void receive(std::string_view bytes, bool eof = false) {
-        auto plain = eof ? parser.finish() : parser.feed(bytes);
+        auto client = pending.empty() && !eof ? graphics_client() : -1;
+        auto plain = eof ? parser.finish() : parser.feed(bytes, client);
         size_t begin = 0;
         for (auto &event : events) {
             auto end = std::clamp(event.offset, begin, plain.size());
             feed(std::string_view(plain).substr(begin, end - begin));
             if (event.kind == MediaEvent::Kind::Query) {
-                probe(event);
+                if (client > 0 && event.quiet < 2)
+                    reply(client, event, InlineCanvas::probe(event) ? KittyStatus::Ok : KittyStatus::Invalid);
             } else if (event.format == "sixel") {
                 auto image =
                     decode_sixel({reinterpret_cast<const char *>(event.bytes.data()), event.bytes.size()});
                 if (image)
                     feed(canvas.render(std::move(*image)));
             } else {
-                feed(canvas.render(std::move(event)));
+                feed(canvas.render(std::move(event), [&](const MediaEvent &request, KittyStatus status) {
+                    reply(client, request, status);
+                }));
             }
             begin = end;
         }

@@ -31,9 +31,10 @@ struct Launch {
 };
 int list_windows(bool ids, bool json);
 int inspect_window(unsigned id, bool json, bool layouts);
-std::shared_ptr<RestoreRequest> request_window(unsigned id, unsigned tab);
+std::shared_ptr<RestoreRequest> request_window(unsigned id, unsigned tab, const char *reviewed = nullptr);
 std::string state_dir();
 Config load_config(const std::string &path);
 void save_config(const std::string &path, const Config &config);
-int parse_cli(int argc, char **argv, Launch &launch); // -1 starts the GUI
+// A return value of -1 starts the GUI.
+int parse_cli(int argc, char **argv, Launch &launch, const char *reviewed = nullptr);
 } // namespace temper

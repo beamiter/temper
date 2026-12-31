@@ -7,9 +7,12 @@
 
 namespace temper {
 
+enum class KittyStatus { Ok, Invalid, Unsupported };
+
 struct MediaEvent {
-    enum class Kind { Image, Delete, Show, Query };
+    enum class Kind { Image, Delete, Show, Query, Error };
     Kind kind = Kind::Image;
+    KittyStatus status = KittyStatus::Ok;
     std::string format; // png, jpeg, gif, mp4, webm or sixel
     std::vector<unsigned char> bytes;
     unsigned width{}, height{}, id{}; // pixel dimensions; zero for video and undecoded SIXEL
@@ -30,11 +33,13 @@ class MediaParser {
   public:
     using Callback = std::function<void(MediaEvent)>;
     explicit MediaParser(Callback callback, bool decode_sixel = false);
-    std::string feed(std::string_view bytes);
+    // Crossing a foreground-client boundary disqualifies a partial request
+    // from receiving a PTY reply. The image can still be displayed.
+    std::string feed(std::string_view bytes, int client = 0);
     std::string finish();
 
   private:
-    enum class State { Text, Escape, Prefix, DcsPrefix, Pass, Control, Payload, Sixel, Discard };
+    enum class State { Text, Escape, Prefix, DcsPrefix, Pass, Control, Payload, Oversize, Sixel, Discard };
     State state = State::Text;
     Callback callback;
     bool decode_sixel;
@@ -42,7 +47,9 @@ class MediaParser {
     bool osc = false, escaped = false;
     // Kitty chunks may span many APCs, independently of read boundaries.
     std::string pending_control, pending_payload;
-    unsigned pending_chunks{};
+    unsigned pending_chunks{}, pending_quiet{};
+    int last_client{};
+    bool muted{}, pending_muted{};
     void complete(std::size_t offset);
     void cancel_upload();
 };

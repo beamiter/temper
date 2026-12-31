@@ -69,7 +69,14 @@ static void placements() {
                vte_terminal_get_row_count(vte) >= 10;
     }));
     auto feed = [&](const string &text) { vte_terminal_feed(vte, text.c_str(), text.size()); };
-    MediaParser parser([&](MediaEvent event) { feed(canvas.render(std::move(event))); });
+    vector<KittyStatus> answers;
+    auto respond = [&](const MediaEvent &event, KittyStatus status) {
+        assert(event.id == 91);
+        // Admission and eviction happen only after the reply.
+        assert(canvas.count() == (status == KittyStatus::Ok ? 0u : 1u));
+        answers.push_back(status);
+    };
+    MediaParser parser([&](MediaEvent event) { feed(canvas.render(std::move(event), respond)); });
     auto command = [&](const string &keys, const string &payload = "") {
         assert(parser.feed("\033_G" + keys + ";" + payload + "\033\\").empty());
     };
@@ -108,8 +115,42 @@ static void placements() {
     assert(canvas.count() == 1 && wait_for(left));
     command("a=d,d=I,i=91,p=3");
     assert(canvas.count() == 0 && wait_for([&] { return !magenta(view); }));
+    assert(answers.empty());
+    // A pending CUP is not reflected in VTE's cursor until its next update.
+    feed("\033[1;999H");
+    assert(wait_for([&] { return cursor(vte_terminal_get_column_count(vte) - 1, 0); }));
+    feed("\033[3;5H");
     command("a=T,i=91,f=24,s=2,v=1,c=7,r=3,w=1", "/wD/AP8A");
+    assert(answers == vector{KittyStatus::Ok});
     assert(canvas.count() == 1 && wait_for(left));
+    // Refuse explicit requests that would be silently shrunk, including
+    // single-axis aspect fits. Never replace the old image on failure.
+    auto rejected = [&](const string &geometry) {
+        answers.clear();
+        command("a=T,i=91,f=24,s=2,v=1," + geometry, "/wD/AP8A");
+        assert(answers == vector{KittyStatus::Unsupported});
+        assert(canvas.count() == 1 && wait_for(left));
+    };
+    rejected("c=8192,r=1");
+    rejected("c=" + to_string(vte_terminal_get_column_count(vte) + 1) + ",r=1");
+    rejected("c=1,r=" + to_string(vte_terminal_get_row_count(vte) + 1));
+    rejected("c=1,r=25");
+    rejected("c=1,r=1,x=2");
+    rejected("r=1,X=8192");
+    for (auto shape : {"s=1,v=512,c=1", "s=512,v=1,r=1"}) {
+        answers.clear();
+        command(string("a=T,i=91,f=24,") + shape, string(512 * 4, 'A'));
+        assert(answers == vector{KittyStatus::Unsupported} && wait_for(left));
+    }
+    MediaEvent broken;
+    broken.id = 91;
+    broken.kitty = true;
+    broken.format = "png";
+    broken.width = broken.height = 1;
+    broken.bytes = {0};
+    answers.clear();
+    assert(canvas.render(std::move(broken), respond).empty());
+    assert(answers == vector{KittyStatus::Invalid} && wait_for(left));
     command("a=t,i=91,f=24,s=2,v=1", "/wD/AP8A");
     assert(canvas.count() == 1 && wait_for([&] { return !magenta(view); }));
     feed("\033[3;5H");
@@ -230,6 +271,54 @@ print("query complete")
     send("/usr/bin/python3 -I probe.py");
     assert(blocks.back().status == 0 && blocks.back().output == "query complete\n" &&
            media_images(t->vte) == count);
+
+    ofstream(dir / "display.py") << R"PY(import os, select, termios, tty
+fd=0
+old=termios.tcgetattr(fd)
+def request(keys, data=b'', expected=b''):
+    os.write(1,b'\033_G'+keys+b';'+data+b'\033\\')
+    answer=b''
+    while select.select([fd],[],[],1.0 if expected and not answer.endswith(b'\033\\') else 0.06)[0]:
+        part=os.read(fd,128)
+        assert part and len(answer)<128
+        answer+=part
+    assert answer==expected, (keys,answer,expected)
+try:
+    tty.setraw(fd)
+    base=b'a=T,i=7,f=24,s=1,v=1,c=1,r=1'
+    request(base+b',m=1', b'/w')
+    request(b'm=0', b'AA', b'\033_Gi=7;OK\033\\')
+    request(base+b',p=8,m=1,q=1', b'/w')
+    request(b'm=0', b'%%%', b'\033_Gi=7,p=8;EINVAL\033\\')
+    request(base+b',p=8', b'/wAA', b'\033_Gi=7,p=8;OK\033\\')
+    request(base+b',q=1', b'/wAA')
+    request(base+b',q=2', b'bad')
+    request(base+b',q=2', b'/wAA')
+    request(b'a=T,t=f,i=8', b'ZmFrZQ==', b'\033_Gi=8;ENOTSUP\033\\')
+    request(b'a=T,t=s,i=8,q=1', b'ZmFrZQ==', b'\033_Gi=8;ENOTSUP\033\\')
+    request(b'a=T,i=8,f=24,s=1,v=1,c=8192,r=1', b'/wAA', b'\033_Gi=8;ENOTSUP\033\\')
+    request(b'a=T,i=8,f=24,s=1,v=1,c=1,r=8192', b'/wAA', b'\033_Gi=8;ENOTSUP\033\\')
+    request(b'a=T,i=8,t=f,q=2')
+    request(b'a=T,t=f')
+    request(b'a=T,i=8,i=9,t=f')
+    request(b'a=d,d=I,i=7')
+    # A split request cannot be answered after changing tty mode between chunks.
+    settings=termios.tcgetattr(fd)
+    settings[3] |= termios.ECHO
+    termios.tcsetattr(fd,termios.TCSANOW,settings)
+    request(base,b'%')
+    request(base+b',m=1',b'/w')
+    tty.setraw(fd)
+    request(b'm=0',b'%%%')
+finally:
+    termios.tcsetattr(fd,termios.TCSANOW,old)
+print("display complete")
+)PY";
+    send("/usr/bin/python3 -I display.py");
+    if (blocks.back().status)
+        cerr << blocks.back().output;
+    assert(blocks.back().status == 0 && blocks.back().output.ends_with("display complete\n") &&
+           media_images(t->vte) == count);
     // Simulate a late frame while readline owns the foreground again.
     // Readline also disables ICANON and ECHO, but it is not a graphics client.
     auto master = vte_pty_get_fd(media_pty(t->vte));
@@ -239,7 +328,8 @@ print("query complete")
     }));
     int peer = ioctl(master, TIOCGPTPEER, O_NOCTTY | O_CLOEXEC | O_WRONLY);
     assert(peer >= 0);
-    const string late = "\033_Ga=q,i=73,f=24,s=1,v=1;/wAA\033\\late frame processed\r\n";
+    const string late = "\033_Ga=q,i=73,f=24,s=1,v=1;/wAA\033\\"
+                        "\033_Ga=T,i=75,t=f;ZmFrZQ==\033\\late frame processed\r\n";
     assert(write(peer, late.data(), late.size()) == ssize_t(late.size()));
     close(peer);
     assert(wait_for([&] { return t->text().find("late frame processed") != string::npos; }));

@@ -61,7 +61,7 @@ bool inline_file(View controls) {
 
 // g_base64_decode accepts arbitrary nonalphabet bytes. Reject malformed input
 // explicitly and allow an unpadded final quantum without growing past the cap.
-Bytes decode(View encoded) {
+Bytes decode(View encoded, bool &oversize) {
     if (encoded.empty() || encoded.size() > max_encoded)
         return {};
     static constexpr auto table = [] {
@@ -78,7 +78,8 @@ Bytes decode(View encoded) {
             return {};
         encoded.remove_suffix(1);
     }
-    if ((pad && (encoded.size() + pad) % 4) || encoded.size() % 4 == 1 || encoded.size() * 3 / 4 > max_bytes)
+    oversize = encoded.size() * 3 / 4 > max_bytes;
+    if ((pad && (encoded.size() + pad) % 4) || encoded.size() % 4 == 1 || oversize)
         return {};
     Bytes data;
     data.reserve(encoded.size() * 3 / 4);
@@ -101,7 +102,7 @@ Bytes decode(View encoded) {
 
 // Kitty zlib transport is a single stream across all APC chunks. Enforce
 // the byte cap on both sides of the converter and reject trailing streams.
-Bytes inflate(const Bytes &compressed) {
+Bytes inflate(const Bytes &compressed, bool &oversize) {
     if (compressed.empty())
         return {};
     g_autoptr(GZlibDecompressor) decoder = g_zlib_decompressor_new(G_ZLIB_COMPRESSOR_FORMAT_ZLIB);
@@ -113,7 +114,8 @@ Bytes inflate(const Bytes &compressed) {
         auto status =
             g_converter_convert(G_CONVERTER(decoder), compressed.data() + offset, compressed.size() - offset,
                                 buffer.data(), buffer.size(), G_CONVERTER_INPUT_AT_END, &in, &out, nullptr);
-        if (status == G_CONVERTER_ERROR || out > max_bytes - result.size())
+        oversize = out > max_bytes - result.size();
+        if (status == G_CONVERTER_ERROR || oversize)
             return {};
         offset += in;
         result.insert(result.end(), buffer.begin(), buffer.begin() + out);
@@ -264,7 +266,7 @@ bool identify(MediaEvent &e, bool png_only) {
     return false;
 }
 
-bool raw_png(MediaEvent &e, unsigned format) {
+bool raw_png(MediaEvent &e, unsigned format, bool &oversize) {
     unsigned channels = format / 8;
     if (!dimensions(e.width, e.height) || e.bytes.size() != e.width * e.height * channels)
         return false;
@@ -273,8 +275,10 @@ bool raw_png(MediaEvent &e, unsigned format) {
                                  e.width * channels, nullptr, nullptr);
     g_autofree gchar *data = nullptr;
     gsize size = 0;
-    if (!pixbuf || !gdk_pixbuf_save_to_buffer(pixbuf, &data, &size, "png", nullptr, nullptr) ||
-        size > max_bytes)
+    if (!pixbuf || !gdk_pixbuf_save_to_buffer(pixbuf, &data, &size, "png", nullptr, nullptr))
+        return false;
+    oversize = size > max_bytes;
+    if (oversize)
         return false;
     g_clear_object(&pixbuf);
     e.bytes.assign(data, data + size);
@@ -288,6 +292,10 @@ struct Kitty {
     unsigned format = 32;
     bool more = false, continuation = true, compressed = false;
 
+    bool quiet_specified = false;
+
+    // Parse the reply address strictly, even on errors. Never echo a malformed
+    // or ambiguous identity/quiet field, and never search inside the payload.
     bool parse(View header) {
         std::array<bool, 256> seen{};
         if (header.ends_with(',') || !fields(header, ',', [&](View key, View value) {
@@ -295,70 +303,35 @@ struct Kitty {
                     return false;
                 if (key != "m" && key != "q")
                     continuation = false;
-                if (key == "t")
-                    return value == "d"; // direct data only, never files or shared memory
-                if (key == "o") {
-                    compressed = true;
-                    return value == "z";
-                }
                 if (key == "a") {
                     action = value.front();
                     return value.size() == 1 && View("Ttdpq").find(action) != View::npos;
                 }
-                if (key == "d") {
-                    deletion = g_ascii_tolower(value.front());
-                    event.free_data = g_ascii_isupper(value.front());
-                    return value.size() == 1 && (deletion == 'a' || deletion == 'i');
-                }
-                auto n = number(value);
-                if (!n)
-                    return false;
-                if (key == "i")
-                    event.id = *n;
-                else if (key == "p")
-                    event.placement = *n;
-                else if (key == "m") {
-                    more = *n != 0;
-                    return *n <= 1;
-                } else if (key == "q") {
-                    event.quiet = *n;
-                    return *n <= 2;
-                } else if (key == "f") {
-                    format = *n;
-                    return format == 24 || format == 32 || format == 100;
-                } else if (key == "s")
-                    event.width = *n;
-                else if (key == "v")
-                    event.height = *n;
-                else if (key == "C") {
-                    event.move_cursor = *n == 0;
-                    return *n <= 1;
-                } else if (key == "z")
-                    return *n == 0; // the overlay cannot render behind terminal text
-                else {
-                    if (*n > 8192)
+                if (key == "i" || key == "p" || key == "q") {
+                    auto n = number(value);
+                    if (!n)
                         return false;
-                    if (key == "c")
-                        event.columns = *n;
-                    else if (key == "r")
-                        event.rows = *n;
-                    else if (key == "x")
-                        event.x = *n;
-                    else if (key == "y")
-                        event.y = *n;
-                    else if (key == "w")
-                        event.crop_width = *n;
-                    else if (key == "h")
-                        event.crop_height = *n;
-                    else if (key == "X")
-                        event.offset_x = *n;
-                    else if (key == "Y")
-                        event.offset_y = *n;
-                    else
-                        return false;
+                    if (key == "i")
+                        event.id = *n;
+                    else if (key == "p")
+                        event.placement = *n;
+                    else {
+                        quiet_specified = true;
+                        event.quiet = *n;
+                        return *n <= 2;
+                    }
+                    return true;
                 }
+                if (key == "I")
+                    return false; // no image-number allocation or ambiguous i/I replies
+                if (!option(key, value) && event.status == KittyStatus::Ok)
+                    event.status = key == "m" ? KittyStatus::Invalid : KittyStatus::Unsupported;
                 return true;
             }))
+            return false;
+        if (action == 'T' && ((seen['c'] && !event.columns) || (seen['r'] && !event.rows)))
+            event.status = KittyStatus::Unsupported;
+        if (event.status != KittyStatus::Ok && action != 'T' && !continuation)
             return false;
         if (event.placement && !event.id)
             return false;
@@ -378,6 +351,61 @@ struct Kitty {
             return event.id && !more && !event.placement;
         return true;
     }
+
+    bool option(View key, View value) {
+        if (key == "t")
+            return value == "d"; // never files or shared memory
+        if (key == "o") {
+            compressed = true;
+            return value == "z";
+        }
+        if (key == "d") {
+            deletion = g_ascii_tolower(value.front());
+            event.free_data = g_ascii_isupper(value.front());
+            return value.size() == 1 && (deletion == 'a' || deletion == 'i');
+        }
+        auto n = number(value);
+        if (!n)
+            return false;
+        if (key == "m") {
+            more = *n != 0;
+            return *n <= 1;
+        }
+        if (key == "f") {
+            format = *n;
+            return format == 24 || format == 32 || format == 100;
+        }
+        if (key == "s")
+            event.width = *n;
+        else if (key == "v")
+            event.height = *n;
+        else if (key == "C") {
+            event.move_cursor = *n == 0;
+            return *n <= 1;
+        } else if (key == "z")
+            return *n == 0;
+        else if (*n > 8192)
+            return false;
+        else if (key == "c")
+            event.columns = *n;
+        else if (key == "r")
+            event.rows = *n;
+        else if (key == "x")
+            event.x = *n;
+        else if (key == "y")
+            event.y = *n;
+        else if (key == "w")
+            event.crop_width = *n;
+        else if (key == "h")
+            event.crop_height = *n;
+        else if (key == "X")
+            event.offset_x = *n;
+        else if (key == "Y")
+            event.offset_y = *n;
+        else
+            return false;
+        return true;
+    }
 };
 } // namespace
 
@@ -393,10 +421,11 @@ void MediaParser::cancel_upload() {
 void MediaParser::complete(std::size_t offset) {
     MediaEvent event;
     event.offset = offset;
+    bool oversize = state == State::Oversize;
     if (osc) {
         if (!inline_file(control))
             return;
-        event.bytes = decode(payload);
+        event.bytes = decode(payload, oversize);
         if (event.bytes.empty() || !fields(control, ';', [&](View key, View value) {
                 if (key == "size")
                     return number(value) == event.bytes.size();
@@ -418,6 +447,23 @@ void MediaParser::complete(std::size_t offset) {
             cancel_upload();
             return;
         }
+        // A rejected display transfer is reply-only. Do not forward its
+        // payload, and never reinterpret its remaining chunks as a new one.
+        auto reject = [&](const Kitty &request, KittyStatus status) {
+            cancel_upload();
+            if (muted || request.action != 'T' || !request.event.id || request.event.quiet >= 2 || !callback)
+                return;
+            MediaEvent error;
+            error.kind = MediaEvent::Kind::Error;
+            error.status = status;
+            error.offset = offset;
+            error.kitty = true;
+            error.display = false;
+            error.id = request.event.id;
+            error.placement = request.event.placement;
+            error.quiet = request.event.quiet;
+            callback(std::move(error));
+        };
         if (!pending_control.empty()) {
             Kitty start;
             if (!start.parse(pending_control)) {
@@ -425,10 +471,16 @@ void MediaParser::complete(std::size_t offset) {
                 return;
             }
             if (k.continuation) {
-                if (++pending_chunks > 4096 || payload.size() > max_encoded - pending_payload.size()) {
-                    cancel_upload();
-                    return;
-                }
+                if (k.quiet_specified)
+                    pending_quiet = k.event.quiet;
+                start.event.quiet = pending_quiet;
+                pending_muted |= muted;
+                muted = pending_muted;
+                if (k.event.status != KittyStatus::Ok)
+                    return reject(start, k.event.status);
+                if (oversize || ++pending_chunks > 4096 ||
+                    payload.size() > max_encoded - pending_payload.size())
+                    return reject(start, KittyStatus::Unsupported);
                 pending_payload += payload;
                 if (k.more)
                     return;
@@ -442,14 +494,20 @@ void MediaParser::complete(std::size_t offset) {
                 cancel_upload();
             }
         }
+        if (oversize || k.event.status != KittyStatus::Ok)
+            return reject(k, oversize ? KittyStatus::Unsupported : k.event.status);
         if (k.more) {
+            pending_muted = muted;
+            pending_quiet = k.event.quiet;
             pending_control = std::move(control);
             pending_payload = std::move(payload);
             pending_chunks = 1;
             return;
         }
 
-        event = std::move(k.event);
+        event = k.event;
+        if (muted)
+            event.quiet = 2;
         event.kitty = true;
         event.offset = offset;
         if (k.action == 'd' || k.action == 'p') {
@@ -458,10 +516,10 @@ void MediaParser::complete(std::size_t offset) {
             event.kind = k.action == 'd' ? MediaEvent::Kind::Delete : MediaEvent::Kind::Show;
         } else {
             event.display = k.action == 'T';
-            event.bytes = decode(payload);
+            event.bytes = decode(payload, oversize);
             if (k.compressed)
-                event.bytes = inflate(event.bytes);
-            bool valid = k.format == 100 ? identify(event, true) : raw_png(event, k.format);
+                event.bytes = inflate(event.bytes, oversize);
+            bool valid = k.format == 100 ? identify(event, true) : raw_png(event, k.format, oversize);
             if (k.action == 'q') {
                 // A query validates a sample but must never become an upload.
                 if (event.quiet == 2)
@@ -472,8 +530,9 @@ void MediaParser::complete(std::size_t offset) {
                     event.bytes.clear();
                 }
             } else if (!valid) {
-                cancel_upload();
-                return;
+                oversize |= event.width > 8192 || event.height > 8192 ||
+                            uint64_t(event.width) * event.height > max_pixels;
+                return reject(k, oversize ? KittyStatus::Unsupported : KittyStatus::Invalid);
             }
         }
     }
@@ -481,15 +540,20 @@ void MediaParser::complete(std::size_t offset) {
         callback(std::move(event));
 }
 
-std::string MediaParser::feed(View bytes) {
+std::string MediaParser::feed(View bytes, int client) {
+    if (client != last_client) {
+        muted = pending_muted = true;
+        last_client = client;
+    }
     if (state == State::Text && bytes.find('\x1b') == View::npos)
         return std::string(bytes);
     std::string out;
     auto prefix = [this] { return osc ? osc_prefix : kitty_prefix; };
     auto regular = [&](char c) {
-        if (c == '\x1b')
+        if (c == '\x1b') {
             state = State::Escape;
-        else {
+            muted = false;
+        } else {
             out += c;
             state = State::Text;
         }
@@ -520,13 +584,13 @@ std::string MediaParser::feed(View bytes) {
             std::string{}.swap(payload);
     };
     auto discard = [&] {
-        if (!osc && (state == State::Control || state == State::Payload))
+        if (!osc && (state == State::Control || state == State::Payload || state == State::Oversize))
             cancel_upload();
         state = State::Discard;
         clear();
     };
     auto stop = [&] {
-        if (state == State::Control || state == State::Payload)
+        if (state == State::Control || state == State::Payload || state == State::Oversize)
             complete(out.size());
         else if (state == State::Sixel && callback) {
             MediaEvent image;
@@ -614,7 +678,7 @@ std::string MediaParser::feed(View bytes) {
             out += c;
             continue;
         }
-        if (state == State::Discard)
+        if (state == State::Discard || state == State::Oversize)
             continue;
         if (state == State::Sixel) {
             // Reserve space for the trailing two-byte string terminator.
@@ -643,7 +707,12 @@ std::string MediaParser::feed(View bytes) {
         }
         if ((osc && (c == '\r' || c == '\n')) || (!osc && g_ascii_isspace(c)))
             continue;
-        if (payload.size() == max_encoded)
+        if (!osc && payload.size() == max_encoded) {
+            // Keep only the bounded header until ST. Abort/cancel sequences
+            // still get no reply.
+            state = State::Oversize;
+            std::string{}.swap(payload);
+        } else if (payload.size() == max_encoded)
             discard();
         else
             payload += c;

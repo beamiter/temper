@@ -42,6 +42,77 @@ std::string file(const std::string &encoded) {
 }
 using Events = std::vector<MediaEvent>;
 
+void display_replies() {
+    Events events;
+    MediaParser parser([&](auto event) { events.emplace_back(std::move(event)); });
+    const auto start = "a=T,i=7,p=17,f=24,s=1,v=1,c=1,r=1,m=1"s;
+    auto error = [&](KittyStatus status, unsigned id, unsigned quiet = 0) {
+        assert(events.size() == 1);
+        auto &e = events.front();
+        assert(e.kind == MediaEvent::Kind::Error && e.kitty && e.status == status && e.id == id &&
+               e.quiet == quiet && !e.display && e.bytes.empty() && e.format.empty());
+        events.clear();
+    };
+    parser.feed(kitty(start, "/w"));
+    assert(events.empty());
+    assert(parser.feed("prefix" + kitty("m=0", "%%%") + "tail") == "prefixtail");
+    assert(events.size() == 1 && events[0].placement == 17 && events[0].offset == 6);
+    error(KittyStatus::Invalid, 7);
+    parser.feed(kitty("m=0", "AA"));
+    assert(events.empty());
+    parser.feed(kitty(start + ",q=1", "/w") + kitty("m=0", "%%%"));
+    error(KittyStatus::Invalid, 7, 1);
+    parser.feed(kitty(start + ",q=2", "/w") + kitty("m=0", "%%%"));
+    parser.feed(kitty(start, "/w") + kitty("m=0,q=2", "%%%"));
+    assert(events.empty());
+    parser.feed(kitty(start + ",q=2", "/w") + kitty("m=0,q=0", "%%%"));
+    error(KittyStatus::Invalid, 7);
+    parser.feed(kitty(start, "/w") + kitty("m=1,q=1", "A") + kitty("m=0", "A"));
+    assert(events.size() == 1 && events[0].kind == MediaEvent::Kind::Image && events[0].id == 7 &&
+           events[0].placement == 17 && events[0].quiet == 1);
+    events.clear();
+    // A bad interleaved display cannot claim the first transfer's identity.
+    parser.feed(kitty(start, "/w") + kitty("a=T,i=8,f=100", "%%%") + kitty("m=0", "AA"));
+    error(KittyStatus::Invalid, 8);
+
+    for (auto key : {"t=f", "t=t", "t=s", "f=8", "o=x", "c=0", "r=0", "c=4294967296", "r=bad", "C=2",
+                     "s=8193,v=1", "s=4096,v=4096", "z=-1", "U=1"}) {
+        parser.feed(kitty("a=T,"s + key + ",i=42", "/wAA"));
+        error(KittyStatus::Unsupported, 42);
+    }
+    for (auto key : {"i=0", "i=7,i=8", "i=4294967296", "i=-42", "i=2x", "I=8", "i=2,I=3", "i=1,p=1a",
+                     "i=8,q=3", "i=1,q=2,q=0", "i=2,q=2"})
+        parser.feed(kitty("a=T,t=f,"s + key, "i=91"));
+    parser.feed(kitty("a=T,t=f", "i=91"));
+    assert(events.empty());
+
+    parser.feed(kitty(start, "/w"), 101);
+    parser.feed(kitty("m=0", "%%%"), 102);
+    assert(events.empty());
+    parser.feed(kitty(start, "/w"), 101);
+    parser.feed("unrelated", -1);
+    parser.feed(kitty("m=0", "AA"), 101);
+    assert(events.size() == 1 && events[0].quiet == 2 && events[0].display);
+    events.clear();
+    parser.feed("\033_Ga=T,i=56,f=100;", 101);
+    parser.feed("%%%\033\\", 102);
+    assert(events.empty());
+
+    parser.feed(kitty(start, "/w"));
+    parser.feed("\033_Gm=0;" + std::string(6 * 1024 * 1024, 'A'));
+    assert(events.empty()); // no reply for an unterminated string
+    assert(parser.feed("\033\\after") == "after");
+    error(KittyStatus::Unsupported, 7);
+    parser.feed(kitty("a=T,i=3,f=100,o=z", base64(zlib_data(std::string(4 * 1024 * 1024 + 1, 'x')))));
+    error(KittyStatus::Unsupported, 3);
+    parser.feed(kitty(start, "/w"));
+    for (unsigned i = 1; i < 4096; ++i)
+        parser.feed(kitty("m=1", "A"));
+    assert(events.empty());
+    parser.feed(kitty("m=0", "A"));
+    error(KittyStatus::Unsupported, 7);
+}
+
 void segmented(const std::string &wire, const std::string &raw, const std::string &format) {
     std::string expected = "中文\033[0m\r\n";
     std::string stream = expected + wire + "after";
@@ -71,6 +142,7 @@ void segmented(const std::string &wire, const std::string &raw, const std::strin
 } // namespace
 
 int main() {
+    display_replies();
     const auto png = picture("png"), jpeg = picture("jpeg"), encoded = base64(png);
     segmented(file(encoded), png, "png");
     segmented(file(base64(jpeg)), jpeg, "jpeg");

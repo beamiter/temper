@@ -141,17 +141,27 @@ struct InlineCanvas::State {
                ch = max(1L, vte_terminal_get_char_height(vte));
         if (p.offset_x >= cw || p.offset_y >= ch)
             return {};
-        auto cols = clamp<long>(vte_terminal_get_column_count(vte), 1, 256);
-        auto lines = clamp<long>(vte_terminal_get_row_count(vte), 1, 24);
+        auto terminal_cols = vte_terminal_get_column_count(vte),
+             terminal_rows = vte_terminal_get_row_count(vte);
+        auto cols = clamp<long>(terminal_cols, 1, 256);
+        auto lines = clamp<long>(terminal_rows, 1, 24);
         double scale = min({1., (cols * cw - p.offset_x) / p.w, (lines * ch - p.offset_y) / p.h});
         if (event.columns || event.rows) {
             double sx = (double(event.columns) * cw - p.offset_x) / p.w;
             double sy = (double(event.rows) * ch - p.offset_y) / p.h;
             scale = event.columns && event.rows ? min(sx, sy) : max(sx, sy);
         }
-        p.columns =
-            clamp<unsigned>(event.columns ? event.columns : ceil((scale * p.w + p.offset_x) / cw), 1, cols);
-        p.rows = clamp<unsigned>(event.rows ? event.rows : ceil((scale * p.h + p.offset_y) / ch), 1, lines);
+        auto requested_cols = event.columns ? event.columns : ceil((scale * p.w + p.offset_x) / cw);
+        auto requested_rows = event.rows ? event.rows : ceil((scale * p.h + p.offset_y) / ch);
+        if (event.kitty && event.kind == MediaEvent::Kind::Image && (event.columns || event.rows)) {
+            // Check the requested extent, including a one-axis aspect fit.
+            // VTE consumes feed() asynchronously: its current cursor may still
+            // precede a pending CR or CUP. Only the markers know the anchor.
+            if (terminal_cols < 1 || terminal_rows < 1 || requested_cols > cols || requested_rows > lines)
+                return {};
+        }
+        p.columns = clamp<double>(requested_cols, 1, cols);
+        p.rows = clamp<double>(requested_rows, 1, lines);
         p.sized = event.columns && event.rows;
         return p;
     }
@@ -217,9 +227,18 @@ struct InlineCanvas::State {
             pictures.erase(old);
     }
 
-    string add(MediaEvent event) {
+    string add(MediaEvent event, const Reply &reply) {
         if (event.kind == MediaEvent::Kind::Query)
             return {};
+        if (event.kind == MediaEvent::Kind::Error) {
+            if (reply)
+                reply(event, event.status);
+            return {};
+        }
+        auto respond = [&](KittyStatus status) {
+            if (reply && event.kind == MediaEvent::Kind::Image && event.kitty && event.display && event.id)
+                reply(event, status);
+        };
         if (area)
             gtk_widget_queue_draw(area);
         if (event.kind == MediaEvent::Kind::Delete) {
@@ -237,8 +256,10 @@ struct InlineCanvas::State {
         optional<Placement> placement;
         if (event.display) {
             placement = resolve(event, width, height);
-            if (!placement)
+            if (!placement) {
+                respond(KittyStatus::Unsupported);
                 return {};
+            }
         } else if (!event.id) {
             return {}; // a transmit-only image with no reusable identifier
         }
@@ -259,8 +280,11 @@ struct InlineCanvas::State {
                 }
             } else {
                 pic.image = load(event);
-                if (!pic.image)
+                if (!pic.image) {
+                    respond(KittyStatus::Invalid);
                     return event.kitty ? "" : "[Invalid inline image]\r\n";
+                }
+                respond(KittyStatus::Ok);
                 if (!gdk_pixbuf_animation_is_static_image(pic.image.get())) {
                     erase_if(pictures, [](auto &p) { return bool(p.animation); });
                     pic.animation.reset(gdk_pixbuf_animation_get_iter(pic.image.get(), nullptr),
@@ -426,8 +450,8 @@ InlineCanvas::InlineCanvas(VteTerminal *vte, GtkOverlay *overlay)
     : state(std::make_unique<State>(vte, overlay)) {
 }
 InlineCanvas::~InlineCanvas() = default;
-std::string InlineCanvas::render(MediaEvent event) {
-    return state->add(std::move(event));
+std::string InlineCanvas::render(MediaEvent event, const Reply &reply) {
+    return state->add(std::move(event), reply);
 }
 bool InlineCanvas::probe(const MediaEvent &event) {
     return event.kind == MediaEvent::Kind::Query && bool(load(event));

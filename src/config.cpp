@@ -358,7 +358,7 @@ void save_config(const std::string &path, const Config &config) {
     replace_file(path, data);
 }
 
-int parse_cli(int argc, char **argv, Launch &launch) try {
+int parse_cli(int argc, char **argv, Launch &launch, const char *reviewed) try {
     launch = {};
     const char *override_path = g_getenv("TEMPER_CONFIG");
     launch.config = override_path && *override_path
@@ -480,7 +480,7 @@ int parse_cli(int argc, char **argv, Launch &launch) try {
         if (utility == "--help" || utility == "-h")
             std::cout << help;
         else if (utility == "--version" || utility == "-V")
-            std::cout << "temper 0.24.0\n";
+            std::cout << "temper 0.25.0\n";
         else if (utility == "--config-path" || utility == "--print-config-path")
             std::cout << launch.config << '\n';
         else if (utility == "--print-default-config")
@@ -515,7 +515,7 @@ int parse_cli(int argc, char **argv, Launch &launch) try {
     if (!fs::is_directory(launch.cwd))
         throw Error("working directory unavailable");
     if (restore_id)
-        launch.request = request_window(restore_id, restore_tab);
+        launch.request = request_window(restore_id, restore_tab, reviewed);
     return -1;
 } catch (const fs::filesystem_error &) {
     std::cerr << "temper: file or directory unavailable\n";

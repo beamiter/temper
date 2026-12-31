@@ -19,6 +19,8 @@ button { border-radius:7px; padding:5px 10px; font-weight:500; }
 button.flat { padding:4px 7px; }
 button:hover { background-color:alpha(#9eb7cf,.15); }
 button.suggested-action { background:#e69456; color:#161c26; font-weight:bold; }
+button.suggested-action:disabled { background:#39465a; color:#b4bfce; }
+label.error { color:#ff978c; }
 entry { border-radius:7px; }
 .sidebar { background:#171f2b; border-right:1px solid #2e3846; }
 .file-tree .directory { color:#b5d9ff; }

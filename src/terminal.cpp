@@ -294,6 +294,46 @@ void Terminal::event(const vector<string> &fields) {
     first_ = -1;
 }
 
+namespace {
+string terminal_line(VteTerminal *vte, long pos) {
+    string s = ui::take(vte_terminal_get_text_range_format(vte, VTE_FORMAT_TEXT, pos, 0, pos,
+                                                           vte_terminal_get_column_count(vte), nullptr));
+    if (s.ends_with('\n'))
+        s.pop_back();
+    return s;
+}
+
+// A slow PROMPT_COMMAND can leave an unterminated output row visible
+// before the actual prompt. Complete lines are already frozen. Only accept
+// the exact same row plus the old prompt, never a new command or draft.
+struct PendingTail {
+    weak_ptr<Terminal> owner;
+    Block block;
+    long first, row;
+    string text, prompt;
+
+    void check(unsigned remaining) {
+        auto t = owner.lock();
+        if (!t)
+            return;
+        long cursor;
+        vte_terminal_get_cursor_position(t->vte, nullptr, &cursor);
+        if (cursor == row && t->last_sequence() == block.id && t->row_current(block.id)) {
+            auto now = terminal_line(t->vte, row);
+            if (now == text + prompt)
+                block.output += text;
+            else if (remaining && now == text) {
+                ui::later([state = std::move(*this), remaining]() mutable { state.check(remaining - 1); },
+                          40);
+                return;
+            }
+        }
+        if (t->completed)
+            t->completed(std::move(block), first);
+    }
+};
+} // namespace
+
 void Terminal::finish(Block block, long first, unsigned sequence, unsigned attempts) {
     long row, column;
     vte_terminal_get_cursor_position(vte, &column, &row);
@@ -325,21 +365,20 @@ void Terminal::finish(Block block, long first, unsigned sequence, unsigned attem
         }
         block.output = std::move(text);
     }
-    // An unterminated final line shares the next prompt's row. Only use
-    // the prefix when the unchanged prompt can be identified exactly.
     if (block.output_available && !block.command.empty() && first > 0) {
-        auto line = [this](long pos) {
-            string s = ui::take(vte_terminal_get_text_range_format(
-                vte, VTE_FORMAT_TEXT, pos, 0, pos, vte_terminal_get_column_count(vte), nullptr));
-            if (s.ends_with('\n'))
-                s.pop_back();
-            return s;
-        };
-        auto before = line(first - 1), last = line(row);
-        if (before.ends_with(block.command)) {
-            auto prompt = before.substr(0, before.size() - block.command.size());
-            if (!prompt.empty() && last.ends_with(prompt) && last.size() > prompt.size()) {
-                block.output += last.substr(0, last.size() - prompt.size());
+        auto prompt = terminal_line(vte, first - 1);
+        if (prompt.ends_with(block.command)) {
+            prompt.resize(prompt.size() - block.command.size());
+            if (!prompt.empty()) {
+                auto last = terminal_line(vte, row);
+                if (last.ends_with(prompt))
+                    block.output += last.substr(0, last.size() - prompt.size());
+                else if (!last.empty() && attempts < 8) {
+                    PendingTail tail{weak_from_this(), std::move(block), first, row,
+                                     std::move(last),  std::move(prompt)};
+                    tail.check(8 - attempts);
+                    return;
+                }
             }
         }
     }

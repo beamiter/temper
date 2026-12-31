@@ -1,3 +1,4 @@
+#include "saved_windows.hpp"
 #include "session_import.hpp"
 #include "window.hpp"
 
@@ -142,14 +143,41 @@ string encode(const Snapshot &pages) {
     return ui::take(g_key_file_to_data(f, nullptr, nullptr));
 }
 
-Snapshot decode(const string &path) {
+// Use the identity and change times of the file we actually read. Hash the
+// same bounded bytes passed to the parser, including non-displayed fields.
+string version_of(const struct stat &st, const vector<char> &bytes) {
+    ostringstream text;
+    text << st.st_dev << '-' << st.st_ino << '-' << st.st_mtim.tv_sec << '-' << st.st_mtim.tv_nsec << '-'
+         << st.st_ctim.tv_sec << '-' << st.st_ctim.tv_nsec << '-'
+         << ui::take(g_compute_checksum_for_data(
+                G_CHECKSUM_SHA256, reinterpret_cast<const guchar *>(bytes.data()), bytes.size()));
+    return text.str();
+}
+
+Snapshot decode(const string &path, string *revision = nullptr) {
     int fd = open(path.c_str(), O_CLOEXEC | O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0)
         return {};
-    vector<char> data(max_bytes + 1);
-    ssize_t size = private_file(fd) ? read(fd, data.data(), data.size()) : -1;
+    struct stat st{};
+    if (!private_file(fd) || fstat(fd, &st) || st.st_size <= 0 || st.st_size > off_t(max_bytes)) {
+        close(fd);
+        return {};
+    }
+    vector<char> data(st.st_size);
+    size_t size = 0;
+    while (size < data.size()) {
+        ssize_t n = read(fd, data.data() + size, data.size() - size);
+        if (n == -1 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        size += n;
+    }
+    struct stat after{};
+    bool stable = fstat(fd, &after) == 0 && after.st_nlink == 1 && after.st_size == st.st_size &&
+                  after.st_ctim.tv_sec == st.st_ctim.tv_sec && after.st_ctim.tv_nsec == st.st_ctim.tv_nsec;
     close(fd);
-    if (size <= 0 || size > ssize_t(max_bytes) || !g_utf8_validate(data.data(), size, nullptr))
+    if (!stable || size != data.size() || !g_utf8_validate(data.data(), size, nullptr))
         return {};
     Ini ini(g_key_file_new(), g_key_file_unref);
     auto *f = ini.get();
@@ -192,6 +220,12 @@ Snapshot decode(const string &path) {
         if (!visit(visit, 0))
             return {};
     }
+    // The selected tab can be ineligible for saving, e.g. a private tab.
+    // Preview the same fallback that append_layout will actually open.
+    if (ranges::none_of(pages, &Page::active))
+        pages.front().active = true;
+    if (revision)
+        *revision = version_of(st, data);
     return pages;
 }
 
@@ -334,12 +368,17 @@ struct RestoreRequest {
     Snapshot pages;
 };
 
-shared_ptr<RestoreRequest> request_window(unsigned id, unsigned tab) {
+shared_ptr<RestoreRequest> request_window(unsigned id, unsigned tab, const char *reviewed) {
     auto files = inventory(id);
     auto s = files.empty() ? nullptr : claim(files.front().path);
-    auto pages = s ? decode(s->path) : Snapshot{};
+    // The parent owns a different slot. Compare again *after* gaining this
+    // slot’s lock and restore only from the bytes that passed the check.
+    string revision;
+    auto pages = s ? decode(s->path, reviewed ? &revision : nullptr) : Snapshot{};
     if (pages.empty())
         throw runtime_error("saved window unavailable");
+    if (reviewed && revision != reviewed)
+        throw runtime_error("saved window changed since inspection");
     if (tab > pages.size())
         throw runtime_error("requested tab does not exist");
     if (tab) {
@@ -416,54 +455,89 @@ bool Window::restore() {
     return true;
 }
 
-void Window::saved_windows() {
-    using namespace ui;
-    if (closing || launch.safe)
-        return;
-    auto *box = pad(column(12), 18);
-    auto *d = dialog(win, "Saved windows", 570, 400, box);
-    add(box, label("Saved windows", "title"));
-    add(box, label("Restore opens fresh shells. Windows already in use are excluded.", "muted"));
-    auto *list = column(10);
-    add(box, scroll(list));
-    size_t count = 0;
+vector<SavedWindow> saved_window_list() {
+    vector<SavedWindow> result;
     for (const auto &file : inventory()) {
-        auto pages = decode(file.path);
+        SavedWindow item;
+        item.id = file.id;
+        auto pages = decode(file.path, &item.revision);
         if (pages.empty())
             continue;
-        size_t total = 0;
-        for (const auto &page : pages)
-            total += (page.nodes.size() + 1) / 2;
-        auto *line = add(list, row(10));
-        auto *summary = add(line, expand(column(2)));
-        add(summary, label("Window " + to_string(file.id) + "   ·   " + to_string(pages.size()) +
-                           " tabs   ·   " + to_string(total) + " panes"));
         g_autoptr(GDateTime) time = g_date_time_new_from_unix_local(file.modified.tv_sec);
         if (time)
-            add(summary, label(take(g_date_time_format(time, "%Y-%m-%d   %H:%M")), "muted"));
-        add(line, button("Restore", [this, d, id = file.id] {
-                auto files = inventory(id);
-                if (files.empty()) {
-                    gtk_window_destroy(d);
-                    return notify("Saved window is already in use or missing");
-                }
-                g_autoptr(GError) error = nullptr;
-                g_autoptr(GSubprocess) process = g_subprocess_new(
-                    G_SUBPROCESS_FLAGS_NONE, &error, "/proc/self/exe", "-c", launch.config.c_str(),
-                    "--restore-window", to_string(id).c_str(), nullptr);
-                gtk_window_destroy(d);
-                if (!process)
-                    notify(error->message);
-            }));
-        ++count;
+            item.modified = ui::take(g_date_time_format(time, "%Y-%m-%d   %H:%M"));
+        for (const auto &page : pages) {
+            auto &layout = item.pages.emplace_back();
+            layout.active = page.active;
+            for (const auto &node : page.nodes)
+                layout.nodes.push_back(node.type == "columns" ? SavedSplit::Columns
+                                       : node.type == "rows"  ? SavedSplit::Rows
+                                                              : SavedSplit::Pane);
+        }
+        result.push_back(move(item));
     }
-    if (!count)
-        add(list, label("No saved windows available", "muted"));
-    add(box, button("Import an Anvil or Forge layout", [this, d] {
-            gtk_window_destroy(d);
-            import_session();
-        }));
-    gtk_window_present(d);
+    return result;
+}
+
+string check_saved_window(const SavedWindow &reviewed, unsigned tab) {
+    if (!reviewed.id || reviewed.id > max_slots || reviewed.revision.empty())
+        return "Refresh and inspect a saved window first.";
+    auto files = inventory(reviewed.id);
+    if (files.empty())
+        return "This window is in use or missing. Refresh the list.";
+    string revision;
+    auto pages = decode(files.front().path, &revision);
+    if (pages.empty() || revision != reviewed.revision || tab > pages.size())
+        return "This window changed. Refresh the list and inspect the layout again.";
+    return {};
+}
+
+namespace {
+string start_saved_window(GtkWindow *parent, const string &config, const SavedWindow &reviewed,
+                          unsigned tab) {
+    if (auto error = check_saved_window(reviewed, tab); !error.empty())
+        return error;
+    g_autoptr(GSubprocessLauncher) launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_NONE);
+    g_subprocess_launcher_setenv(launcher, reviewed_window_env, reviewed.revision.c_str(), true);
+    g_autoptr(GError) error = nullptr;
+    g_autoptr(GSubprocess) process = g_subprocess_launcher_spawn(
+        launcher, &error, "/proc/self/exe", "-c", config.c_str(), "--restore-window",
+        to_string(reviewed.id).c_str(), tab ? "--restore-tab" : nullptr, to_string(tab).c_str(), nullptr);
+    if (!process)
+        return "Could not start Temper. Check the installation and try again.";
+    auto *owner = new GWeakRef{};
+    g_weak_ref_init(owner, parent);
+    g_subprocess_wait_check_async(
+        process, nullptr,
+        [](GObject *source, GAsyncResult *res, gpointer data) {
+            auto *weak = static_cast<GWeakRef *>(data);
+            g_autoptr(GtkWindow) parent = GTK_WINDOW(g_weak_ref_get(weak));
+            g_weak_ref_clear(weak);
+            delete weak;
+            if (!g_subprocess_wait_check_finish(G_SUBPROCESS(source), res, nullptr) && parent &&
+                gtk_widget_get_visible(GTK_WIDGET(parent))) {
+                g_autoptr(GtkAlertDialog) alert =
+                    gtk_alert_dialog_new("The saved window process exited with an error.");
+                gtk_alert_dialog_set_detail(
+                    alert,
+                    "Refresh Saved windows and check whether the layout changed or is already in use.");
+                gtk_alert_dialog_show(alert, parent);
+            }
+        },
+        owner);
+    return {};
+}
+} // namespace
+
+void Window::saved_windows() {
+    if (closing || launch.safe)
+        return;
+    saved_windows_dialog(
+        win, saved_window_list,
+        [this](const SavedWindow &reviewed, unsigned tab) {
+            return start_saved_window(win, launch.config, reviewed, tab);
+        },
+        [this] { import_session(); });
 }
 
 void Window::import_session() {

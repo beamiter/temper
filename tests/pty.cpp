@@ -36,7 +36,18 @@ int main() {
     };
     auto temp = g_dir_make_tmp("temper-pty-XXXXXX", nullptr);
     g_setenv("HOME", temp, true);
-    std::ofstream(std::string(temp) + "/.bashrc") << R"(PS1="READY> "; HISTCONTROL=ignorespace)" << std::endl;
+    std::ofstream(std::string(temp) + "/.bashrc") << R"(
+PS1="READY> "
+HISTCONTROL=ignorespace
+# PROMPT_COMMAND runs after the metadata hook. Simulate a slow prompt.
+__test_prompt() {
+    if [[ ${delay_prompt-} == yes ]]; then
+        unset delay_prompt
+        sleep 0.16
+    fi
+}
+PROMPT_COMMAND=(__test_prompt)
+)" << std::endl;
     t->spawn("/", {"/bin/bash"}, true);
     auto send = [&](const char *line) {
         t->note_input();
@@ -79,6 +90,40 @@ int main() {
         if (!until([&] { return blocks.size() == count + 1; }) || blocks.back().output != expected)
             return 9;
     }
+    // A partial row can be visible before the prompt joins it. A nonzero
+    // cursor column is insufficient evidence that the command is captured.
+    const auto prior = blocks.size();
+    send("delay_prompt=yes; printf 'slow\\nlast'\r");
+    if (!until([&] { return blocks.size() == prior + 1; }) || blocks.back().output != "slow\nlast") {
+        std::cerr << "Missing last line before a delayed prompt: " << t->text() << "\n";
+        return 16;
+    }
+    // A different prompt is not a continuation of the last output row.
+    // Keep completed lines even if Enter or a wrapped draft arrives before
+    // the bounded prompt check has expired.
+    auto wait_for_prompt = [&](const char *marker) {
+        if (!until([&] { return t->text().find(marker) != std::string::npos && !t->busy(); }))
+            return false;
+        auto start = std::chrono::steady_clock::now();
+        return until([&] { return std::chrono::steady_clock::now() - start >= 135ms; });
+    };
+    const auto changed = blocks.size();
+    send("PS1='NEW> '; echo first\r");
+    if (!wait_for_prompt("\nfirst\nNEW>"))
+        return 17;
+    send("echo second\r");
+    if (!until([&] { return blocks.size() == changed + 2; }) || blocks[changed].output != "first\n" ||
+        blocks[changed + 1].output != "second\n")
+        return 18;
+    send("PS1='READY> '; echo third\r");
+    if (!wait_for_prompt("\nthird\nREADY>"))
+        return 19;
+    t->paste(std::string(145, 'x'));
+    if (!until([&] { return blocks.size() == changed + 3; }) || blocks.back().output != "third\n")
+        return 20;
+    vte_terminal_feed_child(t->vte, "\025", 1); // Ctrl+U clears the unsubmitted draft.
+    if (!until([&] { return t->text().find("xxxxx") == std::string::npos; }))
+        return 21;
     // Even returning to the same width cannot authenticate old row numbers.
     // Do not consult row_current between the two resizes.
     auto old_id = blocks.back().id;

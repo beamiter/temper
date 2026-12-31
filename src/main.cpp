@@ -1,11 +1,16 @@
 #include "completion.hpp"
 #include "managed.hpp"
+#include "saved_windows.hpp"
 #include "shells.hpp"
 #include "window.hpp"
 #include <iostream>
 
 int main(int argc, char **argv) {
     using namespace temper;
+    // Capture the picker’s one-shot value before starting GTK or any PTY.
+    g_autofree char *reviewed = g_strdup(g_getenv(reviewed_window_env));
+    if (reviewed)
+        g_unsetenv(reviewed_window_env);
     if (argc == 3 && std::string_view(argv[1]) == "--shell-integration") {
         auto hook = shell_integration(argv[2]);
         if (hook.empty()) {
@@ -23,7 +28,7 @@ int main(int argc, char **argv) {
     }
     Launch options;
     auto managed = managed_cli(argc, argv, options);
-    int status = managed ? *managed : parse_cli(argc, argv, options);
+    int status = managed ? *managed : parse_cli(argc, argv, options, reviewed);
     if (status >= 0)
         return status;
     g_set_prgname("temper");

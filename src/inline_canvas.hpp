@@ -8,7 +8,9 @@ class InlineCanvas {
   public:
     InlineCanvas(VteTerminal *terminal, GtkOverlay *overlay);
     ~InlineCanvas();
-    std::string render(MediaEvent event);
+    // Report the outcome of a Kitty display after validation, before admission.
+    using Reply = std::function<void(const MediaEvent &, KittyStatus)>;
+    std::string render(MediaEvent event, const Reply &reply = {});
     static bool probe(const MediaEvent &event);
     size_t count() const;
 
