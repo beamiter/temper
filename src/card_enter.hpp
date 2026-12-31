@@ -4,8 +4,8 @@
 #include <utility>
 
 namespace temper {
-// Only a card action can claim Enter. Once recall clears the selection,
-// repeats of that same physical key must not submit the new prompt draft.
+// A card action or pending clipboard read may consume Enter. Repeats of
+// that physical key must not submit a recalled or partially pasted draft.
 class CardEnter {
     using Key = std::pair<guint, guint>;
     std::map<Key, guint32> held;

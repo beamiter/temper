@@ -12,6 +12,7 @@
 #include "managed.hpp"
 #include "notebook.hpp"
 #include "phone.hpp"
+#include "prompt_paste.hpp"
 #include "quick.hpp"
 #include "remote.hpp"
 #include "review.hpp"
@@ -194,7 +195,16 @@ void Window::setup_commands() {
         auto *p = active();
         if (p->index >= 0 && (p->mode == "block" || p->mode == "chat"))
             navigate(p, -1);
-        vte_terminal_paste_clipboard(p->term->vte);
+        if (p->external || p->term->busy()) {
+            vte_terminal_paste_clipboard(p->term->vte);
+            return;
+        }
+        paste_prompt(
+            win, p->term,
+            [this, p, privacy = p->tab->privacy] {
+                return !closing && has(p) && active() == p && p->tab->privacy == privacy;
+            },
+            [this](string message) { notify(std::move(message)); });
     });
     bind("copy_current_directory", "Copy current directory · 复制当前目录", "", [this] {
         if (current->privacy || active()->external)
@@ -575,6 +585,9 @@ bool Window::key(guint keyval, guint code, GdkModifierType state) {
     if (!active())
         return false;
     auto mods = state & gtk_accelerator_get_default_mod_mask();
+    if (pending_paste_key(win, keyval, code, mods, shortcuts.contains({gdk_keyval_to_lower(keyval), mods}),
+                          card_enter))
+        return true;
     if (welcome && (keyval < GDK_KEY_Shift_L || keyval > GDK_KEY_Hyper_R)) {
         if (!mods && welcome_key(keyval))
             return true;
