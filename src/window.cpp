@@ -427,10 +427,11 @@ void Window::rename() {
     if (!current->privacy)
         gtk_editable_set_text(GTK_EDITABLE(e), current->custom.c_str());
     gtk_entry_set_max_length(GTK_ENTRY(e), 128);
-    auto accept = [this, d, e, tab = current] {
+    auto accept = [this, d, e, tab = current, source = weak_ptr(active()->term)] {
         auto text = string(gtk_editable_get_text(GTK_EDITABLE(e)));
         gtk_window_destroy(d);
-        if (tab != current || (text.empty() && tab->privacy))
+        auto owner = source.lock();
+        if (closing || !owner || tab != current || active()->term != owner || (text.empty() && tab->privacy))
             return;
         tab->custom = text;
         refresh_tabs();

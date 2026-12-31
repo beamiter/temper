@@ -147,7 +147,8 @@ void exercise(const fs::path &base) {
     rejected(mission, "cancelled");
     stop = false;
     for (auto input :
-         {"null", "{}", "[]", R"({"Unknown":{"id":"private-ID"}})", R"({"SaveContext":{"id":"private-ID"}})",
+         {"null", "{}", "[]", R"("Refresh")", R"({"MissionList":{}})", R"("MissionList" "Refresh")",
+          R"({"Unknown":{"id":"private-ID"}})", R"({"SaveContext":{"id":"private-ID"}})",
           R"({"ReadMission":null})", R"({"ReadMission":{"id":2}})", R"({"ReadMission":{"id":"a","v":0}})",
           R"({"InspectNative":{"id":"first","id":"second"}})",
           R"({"ReadContext":{"id":"x"},"ReadMission":{"id":"y"}})", R"({"ReadReviewedContext":{"id":"x"}})",
@@ -170,6 +171,8 @@ void exercise(const fs::path &base) {
         fs::rename(saved, path);
     }
     host.untouched();
+    host.exchange(R"("MissionList")", R"({"Reply":{"Ok":{"Missions":{"missions":[]}}}})"
+                                      "\n");
     host.exchange(mission, R"({"Reply":{"Ok":{"Mission":{}}}})"
                            "\n");
     host.exchange("{\r\n\"InspectNative\":{\"id\":\"task:1\"}}", R"({"Reply":{"Err":"not found"}})"

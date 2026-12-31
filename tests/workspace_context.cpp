@@ -91,6 +91,42 @@ void rejects(auto f) {
     assert(replies.empty());
 }
 
+void catalog() {
+    const string command = R"("MissionList")";
+    const string empty = R"({"Missions":{"missions":[]}})";
+    auto rows = [&](const string &content) { expect(command, change(empty, "[]", "[" + content + "]")); };
+    const string demo = R"({"id":"alpha","revision":7,"title":"仓库盘点","goal":"Verify\ncount",
+                "required_environment":"local","repositories":[]})";
+    auto begin = mission.find(R"({"id":"alpha")");
+    auto real = mission.substr(begin, mission.find(R"(,"report")") - begin);
+    expect(command, empty);
+    assert(list_missions(running).empty());
+    rows(real + "," + change(demo, "alpha", "beta"));
+    auto items = list_missions(running);
+    assert(items.size() == 2 && items[0].id == "alpha" && items[0].revision == 7);
+    assert(items[0].repositories.size() == 1);
+    auto &r = items[0].repositories.front();
+    assert(r.name == "test/project" && r.path == "/fixture/project" && r.runs == 1);
+    assert(items[1].title == "仓库盘点" && items[1].goal == "Verify\ncount" && items[1].repositories.empty());
+    for (const auto &bad : {demo + "," + demo, change(demo, "alpha", "a.b"), change(demo, "alpha", ""),
+                            change(demo, "仓库盘点", R"(\u202e)"), change(demo, "Verify", string(16385, 'x')),
+                            change(demo, "7", "0"), change(real, "/fixture/project", "relative")}) {
+        rows(bad);
+        rejects([] { list_missions(running); });
+    }
+    string large;
+    for (int i = 0; i < 65; ++i)
+        large += (i ? "," : "") + change(demo, "alpha", to_string(i));
+    rows(large);
+    rejects([] { list_missions(running); });
+    const atomic_bool stop{true};
+    rejects([&] { list_missions(stop); });
+    expect(read_mission, mission);
+    rejects([] { list_tasks("alpha", running, 6); });
+    expect(read_mission, mission);
+    assert(list_tasks("alpha", running, 7) == vector<Task>{task});
+}
+
 void success() {
     expect(read_mission, mission);
     assert(list_tasks("alpha", running) == vector<Task>{task});
@@ -286,6 +322,7 @@ string temper::workspace::request(const string &command_json, const atomic_bool 
 }
 
 int main() {
+    catalog();
     success();
     membership();
     anchors();

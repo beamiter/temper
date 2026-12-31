@@ -17,7 +17,7 @@ install -m644 integration/jwm/README.md integration/jwm/temper.patch "$docs/inte
 install -m644 config.toml.example examples/welcome.jtnb.md "$docs/examples/"
 # Keep the README's relative links usable from the installed package.
 install -d "$docs/docs"
-install -m644 docs/temper.png docs/welcome.png docs/vim-completion.png docs/codex-files.png docs/workspace-materials.png "$docs/docs/"
+install -m644 docs/temper.png docs/welcome.png docs/vim-completion.png docs/codex-files.png docs/workspace-materials.png docs/workspace-missions.png "$docs/docs/"
 install -m644 LICENSE-MIT LICENSE-APACHE "$docs/"
 ln -s ../parity.zh-CN.md "$docs/docs/parity.zh-CN.md"
 ln -s ../shared-eva.zh-CN.md "$docs/docs/shared-eva.zh-CN.md"

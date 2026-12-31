@@ -106,6 +106,8 @@ def exercise(proc, home, repo, env, shots, reader, host):
     picker = window(title)
     assert not host.calls
     shot(picker, "04-choose")
+    key("ctrl+l")
+    assert not find("^Workspace .*Missions$") and not host.calls
     key("Return")
     wait(lambda: host.calls == ["ReadMission"], "Mission lookup")
     time.sleep(.35)

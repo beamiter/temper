@@ -595,6 +595,8 @@ void Window::setup_commands() {
             if (cmd.keys.empty() || custom != overridden.contains(cmd.id))
                 continue;
             shortcuts[binding(cmd.keys)] = cmd.id == "paste" ? Action(PasteShortcut{cmd.run}) : cmd.run;
+            if (!custom && cmd.id == "paste")
+                shortcuts[binding("Shift+Insert")] = PasteShortcut{cmd.run};
         }
 }
 bool Window::key(guint keyval, guint code, GdkModifierType state) {
@@ -644,6 +646,9 @@ bool Window::key(guint keyval, guint code, GdkModifierType state) {
             return false;
     }
     auto *pane = active();
+    if (found != shortcuts.end() && found->second.target<PasteShortcut>() &&
+        gtk_window_get_focus(win) != pane->term->widget())
+        return false;
     // IDE defaults shadow workspace defaults only on the actual Vim grid.
     // An explicitly bound workspace command still wins a conflicting chord.
     if (pane->vim_ide && !launch.safe && gtk_window_get_focus(win) == pane->term->widget()) {
@@ -651,6 +656,11 @@ bool Window::key(guint keyval, guint code, GdkModifierType state) {
         if (action && !overrides_ide(keyval, mods))
             return ide_action(pane->term, win, *action);
     }
+    // After a rebind, VTE's own Shift+Insert would paste PRIMARY into the
+    // prompt, bypassing both the user's binding and ordered clipboard reads.
+    if (keyval == GDK_KEY_Insert && mods == GDK_SHIFT_MASK && found == shortcuts.end() &&
+        gtk_window_get_focus(win) == pane->term->widget() && !pane->external && !pane->term->busy())
+        return true;
     bool at_cards = (pane->mode == "block" || pane->mode == "chat") && !pane->term->busy() &&
                     !pane->running && !pane->blocks.empty();
     if (!mods && (keyval == GDK_KEY_Delete || keyval == GDK_KEY_KP_Delete)) {
@@ -674,6 +684,15 @@ bool Window::key(guint keyval, guint code, GdkModifierType state) {
         }
     }
     if (found == shortcuts.end() && at_cards && gtk_window_get_focus(win) == pane->term->widget()) {
+        if (!mods && (keyval == GDK_KEY_Page_Up || keyval == GDK_KEY_Page_Down) && !pane->external &&
+            pane->term->alive() && gtk_widget_get_mapped(pane->feed)) {
+            auto *a = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(pane->feed));
+            double row = max(1L, vte_terminal_get_char_height(pane->term->vte));
+            double step = max(row, gtk_adjustment_get_page_size(a) - 2 * row);
+            gtk_adjustment_set_value(a, gtk_adjustment_get_value(a) +
+                                            (keyval == GDK_KEY_Page_Up ? -step : step));
+            return true;
+        }
         if (pane->index >= 0) {
             if (!mods && keyval == GDK_KEY_Escape) {
                 navigate(pane, -1);

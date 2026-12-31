@@ -13,6 +13,7 @@ using namespace ui;
 using Token = shared_ptr<atomic_bool>;
 using Snapshot = shared_ptr<const Context>;
 struct Result {
+    vector<Mission> missions;
     vector<Task> tasks;
     Snapshot snapshot;
     string text, error;
@@ -43,10 +44,93 @@ GtkWidget *area(GtkWidget *box, const char *title, GtkTextBuffer *buffer = nullp
         gtk_text_buffer_set_enable_undo(gtk_text_view_get_buffer(v), false);
     return w;
 }
+// Catalog rows carry descriptive metadata only. Opening a row requires
+// another read of that exact mission at the selected revision.
+void choose_mission(GtkWindow *parent, vector<Mission> missions,
+                    function<void(const string &, int64_t)> pick) {
+    auto *root = pad(column(12), 18);
+    auto *dialogue = dialog(parent, "Workspace · Missions", 740, 540, root);
+    auto *head = add(root, row(12));
+    add(head, expand(label("Saved missions", "title")));
+    auto *count = add(head, label("", "muted"));
+    add(head, icon("window-close-symbolic", "Close   Esc", [dialogue] { gtk_window_destroy(dialogue); }));
+    auto *search = add(root, gtk_entry_new());
+    gtk_entry_set_placeholder_text(GTK_ENTRY(search), "Search by title, ID, goal, repository or path");
+    gtk_entry_set_max_length(GTK_ENTRY(search), 256);
+    auto *rows = column(6);
+    add(root, scroll(rows));
+    auto *empty = add(rows, pad(label(missions.empty() ? "This Workspace has no saved missions."
+                                                       : "No matching missions. Try a different search.",
+                                      "muted"),
+                                12));
+    auto *hint =
+        add(root, label("Choose a mission to load its tasks. Press Enter to open the first match.", "muted"));
+    visible(hint, !missions.empty());
+    // ui::connect copies its callable for each signal. Keep the search index
+    // shared so typing never copies every goal and repository path.
+    auto entries = make_shared<vector<pair<GtkWidget *, string>>>();
+    auto line = [](string s) {
+        ranges::replace_if(s, [](char c) { return c == '\t' || c == '\n'; }, ' ');
+        return s;
+    };
+    for (auto &m : missions) {
+        auto *item = add(rows, styled(button("",
+                                             [dialogue, pick, id = m.id, revision = m.revision] {
+                                                 gtk_window_destroy(dialogue);
+                                                 pick(id, revision);
+                                             }),
+                                      "flat"));
+        auto *body = pad(column(4), 6);
+        gtk_button_set_child(GTK_BUTTON(item), body);
+        auto *title = add(body, row(12));
+        add(title, expand(label(line(m.title), "heading")));
+        add(title, label("v" + to_string(m.revision), "muted"));
+        add(body, label(m.id, "good"));
+        add(body, label(line(m.goal), "muted"));
+        string detail = m.goal + "\n\nEnvironment   " + m.environment;
+        string names;
+        unsigned links = 0;
+        for (auto &repo : m.repositories) {
+            detail += "\n" + repo.name + "    " + repo.path;
+            names += (names.empty() ? "" : "   ·   ") + repo.name;
+            links += repo.runs;
+        }
+        auto *info = add(body, row(12));
+        add(info, expand(label(names.empty() ? "No repositories" : names, "muted")));
+        add(info, label(to_string(links) + (links == 1 ? " linked run" : " linked runs"), "muted"));
+        auto tip = m.title + "\n" + m.id + "\n" + detail;
+        if (g_utf8_strlen(tip.c_str(), -1) > 520)
+            tip = take(g_utf8_substring(tip.c_str(), 0, 519)) + "…";
+        gtk_widget_set_tooltip_text(item, tip.c_str());
+        entries->emplace_back(item, local::fold(m.title + "\n" + m.id + "\n" + detail));
+    }
+    auto update = [search, count, empty, entries] {
+        auto query = local::fold(gtk_editable_get_text(GTK_EDITABLE(search)));
+        size_t n = 0;
+        for (auto &[item, text] : *entries) {
+            bool match = query.empty() || text.find(query) != string::npos;
+            visible(item, match);
+            n += match;
+        }
+        set(count, to_string(n) + " of " + to_string(entries->size()));
+        visible(empty, !n);
+    };
+    update();
+    connect(search, "changed", std::move(update));
+    connect(search, "activate", [rows] {
+        for (auto *w = gtk_widget_get_first_child(rows); w; w = gtk_widget_get_next_sibling(w))
+            if (GTK_IS_BUTTON(w) && gtk_widget_get_visible(w)) {
+                g_signal_emit_by_name(w, "clicked");
+                return;
+            }
+    });
+    gtk_window_present(dialogue);
+    gtk_widget_grab_focus(search);
+}
 struct Browser {
     GtkWindow *win{};
-    GtkWidget *entry{}, *load{}, *filter{}, *list{}, *counts{}, *heading{}, *subtitle{}, *preview{}, *sheet{},
-        *inspect{}, *verify{}, *use{}, *status{}, *cancel{}, *spinner{}, *question{};
+    GtkWidget *catalog{}, *entry{}, *load{}, *filter{}, *list{}, *counts{}, *heading{}, *subtitle{},
+        *preview{}, *sheet{}, *inspect{}, *verify{}, *use{}, *status{}, *cancel{}, *spinner{}, *question{};
     vector<Task> tasks;
     string bound_task;
     Review review;
@@ -74,6 +158,8 @@ struct Browser {
         }
         gtk_widget_set_sensitive(entry, !on);
         gtk_widget_set_sensitive(load, !on);
+        if (catalog)
+            gtk_widget_set_sensitive(catalog, !on);
         gtk_widget_set_sensitive(list, !on);
         gtk_widget_set_sensitive(filter, !on && !tasks.empty());
         gtk_widget_set_sensitive(verify, !on && bool(selection));
@@ -181,7 +267,27 @@ struct Browser {
                 busy(false);
             });
     }
-    void reload() {
+    void browse() {
+        if (fixed || review || token)
+            return;
+        // An exploratory search must not discard an open preview on Escape.
+        fetch(
+            [](const atomic_bool &stop) {
+                Result r;
+                r.missions = list_missions(stop);
+                return r;
+            },
+            [this](Result r) {
+                say(selection ? "Still showing the previous selection. Use Ctrl+R to verify its sources."
+                              : "Choose a saved mission or enter its ID.");
+                choose_mission(win, std::move(r.missions), [this](const string &id, int64_t revision) {
+                    gtk_editable_set_text(GTK_EDITABLE(entry), id.c_str());
+                    reload(revision);
+                });
+            },
+            "Reading saved missions from the local Workspace host…");
+    }
+    void reload(int64_t expected_revision = 0) {
         if (token)
             return;
         string project = gtk_editable_get_text(GTK_EDITABLE(entry));
@@ -189,9 +295,9 @@ struct Browser {
         if (project.empty())
             return say("Enter a saved Workspace Mission ID.", true);
         fetch(
-            [project](const atomic_bool &stop) {
+            [project, expected_revision](const atomic_bool &stop) {
                 Result r;
-                r.tasks = list_tasks(project, stop);
+                r.tasks = list_tasks(project, stop, expected_revision);
                 return r;
             },
             [this](Result r) {
@@ -273,6 +379,9 @@ struct Browser {
         gtk_editable_set_text(GTK_EDITABLE(entry), project.c_str());
         fixed = !project.empty();
         gtk_editable_set_editable(GTK_EDITABLE(entry), !fixed);
+        if (!fixed && !review)
+            catalog =
+                add(source, button("Missions…", [this] { browse(); }, "Search saved missions   Ctrl+L"));
         load = add(source, styled(button(
                                       "Load tasks", [this] { reload(); }, "Load saved project   F5"),
                                   "suggested-action"));
@@ -358,6 +467,8 @@ struct Browser {
                                  return false;
                              if (!mods && key == GDK_KEY_F5)
                                  self->reload();
+                             else if (mods == GDK_CONTROL_MASK && key == GDK_KEY_l && self->catalog)
+                                 self->browse();
                              else if (mods == GDK_CONTROL_MASK && key == GDK_KEY_f && !self->tasks.empty()) {
                                  gtk_widget_grab_focus(self->filter);
                                  gtk_editable_select_region(GTK_EDITABLE(self->filter), 0, -1);
@@ -374,7 +485,7 @@ struct Browser {
                                [](gpointer p) { delete static_cast<Browser *>(p); });
         clear_project();
         say(fixed ? "Load tasks for this Eva project. Your local materials draft stays separate."
-                  : "Enter the mission ID, then press Enter to load its saved tasks.");
+                  : "Press Ctrl+L to find a mission or enter its ID to load saved tasks.");
         gtk_window_present(win);
         gtk_widget_grab_focus(fixed ? load : entry);
     }

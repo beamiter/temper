@@ -4,7 +4,7 @@ Temper 是用 C++20、GTK 4 和 VTE 写的 Linux 桌面终端，参考 [Anvil](h
 
 ![Temper 中的命令卡片、Git 状态与 Winter 壁纸](docs/temper.png)
 
-当前版本为 0.30.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括任务的持久化与修复、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
+当前版本为 0.31.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括任务的持久化与修复、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
 
 ## 构建与安装
 
@@ -26,7 +26,9 @@ make -j4
 
 打开窗口后直接输入命令。欢迎页上可以用方向键或鼠标悬停预览壁纸，按 Enter 或点击保存，按 Esc 取消预览。顶栏的 Shell、Unified、Block 和 Chat 按钮会在当前目录新开标签。Shell 提供普通终端，Unified 在连续滚屏中显示命令导航，Block 使用命令卡片，Chat 把命令与结果分开排列。
 
-在空闲的本地命令行按 Ctrl+Shift+V 粘贴。启用括号粘贴时，多行文本会进入同一份草稿。关闭时只插入第一行并提示，首行为空则不写入。剪贴板响应较慢时，可连续粘贴，也可在两次粘贴之间输入普通英文、数字、空格和标点。内容按操作顺序进入草稿。普通回车可等完整粘贴后提交一次。截断、超时、失焦、读取失败或等待回车时继续编辑都会取消尚未送出的输入。已经插入的部分会保留。使用输入法时，请先等粘贴完成。粘贴后想先检查内容，请等草稿显示后再按回车。前台交互程序、显式外部命令和其他原生粘贴入口仍由 VTE 和目标程序处理。
+在顶栏或侧栏双击标签名可以直接改名。按 Enter 保存，Esc 取消。私密标签改名时不预填旧名称。
+
+在空闲的本地命令行按 Ctrl+Shift+V 或 Shift+Insert 粘贴。两者都读系统剪贴板，重新绑定或禁用 `paste` 会取消默认的 Shift+Insert 绑定。启用括号粘贴时，多行文本会进入同一份草稿。关闭时只插入第一行并提示，首行为空则不写入。剪贴板响应较慢时，可连续粘贴，也可在两次粘贴之间输入普通英文、数字、空格和标点。内容按操作顺序进入草稿。普通回车可等完整粘贴后提交一次。截断、超时、失焦、读取失败或等待回车时继续编辑都会取消尚未送出的输入。已经插入的部分会保留。使用输入法时，请先等粘贴完成。粘贴后想先检查内容，请等草稿显示后再按回车。前台交互程序、显式外部命令和其他原生粘贴入口仍由 VTE 和目标程序处理。
 
 | 操作 | 快捷键 |
 | --- | --- |
@@ -37,6 +39,7 @@ make -j4
 | 切换标签、上次访问的标签 | Ctrl+Tab、Ctrl+Alt+P |
 | 命令面板、历史、筛选标签 | Ctrl+Shift+P、Ctrl+Shift+H、Ctrl+Shift+L |
 | 查找、跨块审阅和导出、下一个失败命令 | Ctrl+Shift+F、Ctrl+Shift+G、Ctrl+Shift+X |
+| 在 Block 或 Chat 向前、向后翻页 | PageUp、PageDown |
 | 选择上一张、下一张卡片 | Ctrl+Up、Ctrl+Down |
 | 在选中卡片后移动或扩选 | ↑、↓ 移动，Shift+↑、Shift+↓ 扩选或缩回 |
 | 复制选中文字或卡片、只复制卡片输出 | Ctrl+Shift+C、Ctrl+Alt+Shift+C |
@@ -51,7 +54,9 @@ make -j4
 | Shell Agent、本地任务队列 | Ctrl+Alt+G、Ctrl+Alt+Shift+G |
 | 设置、重新加载、诊断 | Ctrl+Shift+O、Ctrl+Shift+R、F12 |
 
-在 Block 或 Chat 视图中，可以从标题或输出正文拖到另一张卡片，按显示顺序复制或审阅整段记录。只在一张卡片内拖动正文时，可以按字符选择。按 Alt+Shift+F 筛选当前卡片的输出行。未选中时使用最新卡片，Esc 返回提示符。按 Ctrl+Shift+G 打开审阅，单选一条记录后按 Alt+R，对比同目录下同一命令的上一次运行。也可用 Alt+B 固定基准，调整筛选后再选择另一条命令比较。
+在 Block 或 Chat 的空闲本地提示符上，PageUp 和 PageDown 滚动当前窗格的历史，翻页时保留约两行重叠。光标、输入草稿和卡片选区保持原位。按键仍可交给前台程序或自定义快捷键。
+
+可以从标题或输出正文拖到另一张卡片，按显示顺序复制或审阅整段记录。只在一张卡片内拖动正文时，可以按字符选择。按 Alt+Shift+F 筛选当前卡片的输出行。未选中时使用最新卡片，Esc 返回提示符。按 Ctrl+Shift+G 打开审阅，单选一条记录后按 Alt+R，对比同目录下同一命令的上一次运行。也可用 Alt+B 固定基准，调整筛选后再选择另一条命令比较。
 
 在 Block 和 Chat 中右键点击卡片，可以复制命令或输出、切换书签、审阅、与上一次运行比较，或选择 **Insert at prompt** 回填。Unified 在可以确认命令位置的行上提供同样的操作。
 
@@ -183,7 +188,11 @@ make -j4
 
 启用共享工作区后，在 **Eva → Project** 中手动设置项目 ID。在 **Ask Eva** 中发送问题。默认不带入之前的问答，在 **Conversation** 页可启用连续问答、查看本轮引用的对话或将会话移交给同项目的另一窗口。要附带文件片段，在 **Materials** 页核对快照，点 **Prepare locally** 后再点 **Send once**。可在 **Memory** 管理项目、任务或全局记忆，在 **Plans** 创建依赖计划、移交控制权或签发恢复码。审阅计划后，用 **Prepare task draft** 准备就绪节点，在 **Review draft…** 中检查目标后批准交接。也可以点 **Bind suggestion…**，把 **Needs you** 中的普通任务提案关联到就绪节点，再单独审阅和批准交接。任务执行需单独授权。收到失败验证记录后，可申请修复提案。要保留已完成计划的报告，依次点 **Seal report…**、**Preview retention** 和 **Retire and keep report…**，再从 **Saved reports** 查阅。运行命令时可单独授权共享该条命令的结果。**Needs you** 可查看通知和审阅任务提案。详见[共享工作区与隐私说明](docs/shared-eva.zh-CN.md)。
 
-**从 Anvil 或 Forge 查看已保存的任务材料。** 在普通本地终端按 Ctrl+Shift+P，搜索 **Workspace materials**，输入上游已保存的 Mission ID，点 **Load tasks**。需要同一用户正在运行的本机 Workspace v2 服务。按 Ctrl+F 筛选仓库、任务或运行编号，回车查看首个匹配项。Ctrl+R 重新核对来源，F5 重载任务列表。此入口独立于 Eva，不需要模型或账号。
+**从 Anvil 或 Forge 查看已保存的任务材料。** 在普通本地终端按 Ctrl+Shift+P，搜索 **Workspace materials**。按 Ctrl+L 或点击 **Missions…**，按标题、项目 ID、目标、仓库名或路径搜索。回车载入首个匹配项目，Esc 取消并保留原预览。也可输入 Mission ID 后点 **Load tasks**。需要同一用户正在运行的本机 Workspace v2 服务。
+
+![从已保存的项目中选择任务来源](docs/workspace-missions.png)
+
+按 Ctrl+F 筛选仓库、任务或运行编号，回车查看首个匹配项。Ctrl+R 重新核对来源，F5 重载任务列表。此入口独立于 Eva，不需要模型或账号。
 
 **用这份材料提问。** 在 Shared Eva 设置相同的项目 ID，打开 **Ask Eva → Materials → Workspace…**。选中任务，核对内容和截断标记后输入问题。点 **Review question** 检查全文，再点 **Prepare locally**。取得回执后可在 60 秒内点 **Send once**。准备和发送前都会重新核对，材料变动会中止操作。本地材料草稿仍保留。详见[来源、权限和验证步骤](docs/shared-eva.zh-CN.md#从-anvil-或-forge-读取任务材料)。
 

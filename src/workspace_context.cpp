@@ -206,13 +206,50 @@ Context reviewed(const Context &candidate, const atomic_bool &cancelled) {
 }
 } // namespace
 
-vector<Task> list_tasks(const string &project, const atomic_bool &cancelled) {
+vector<Mission> list_missions(const atomic_bool &cancelled) {
+    if (cancelled)
+        throw runtime_error("Cancelled.");
+    Reply reply(request(R"("MissionList")", cancelled), "Missions");
+    auto *missions = list(reply.body, "missions", 64);
+    vector<Mission> out;
+    set<string> ids;
+    for (unsigned i = 0; i < json_array_get_length(missions); ++i) {
+        if (cancelled)
+            throw runtime_error("Cancelled.");
+        auto *o = object(json_array_get_element(missions, i));
+        Mission m;
+        m.id = key(o, "id", 128);
+        check(mission_id(m.id) && ids.insert(m.id).second);
+        m.revision = number(o, "revision");
+        m.title = str(json_object_get_member(o, "title"), 256, true);
+        m.goal = str(json_object_get_member(o, "goal"), 16384, true);
+        m.environment = str(json_object_get_member(o, "required_environment"), 512, true);
+        auto *repos = list(o, "repositories", 16);
+        for (unsigned j = 0; j < json_array_get_length(repos); ++j) {
+            auto *repo = object(json_array_get_element(repos, j));
+            Mission::Repository r;
+            r.name = key(child(repo, "identity"), "full_name", 256);
+            r.path = key(repo, "path", 4096);
+            check(r.path.starts_with('/'));
+            // Counts describe links only. Never use catalog data as an authorization
+            // to read materials, a local path to open, or a task snapshot.
+            r.runs = json_array_get_length(list(repo, "tasks", 32));
+            m.repositories.push_back(std::move(r));
+        }
+        out.push_back(std::move(m));
+    }
+    return out;
+}
+
+vector<Task> list_tasks(const string &project, const atomic_bool &cancelled, int64_t expected_revision) {
     check(mission_id(project),
           "Use a saved mission ID with 1–128 letters, digits, hyphens, underscores or colons.");
     auto reply = call(cancelled, "ReadMission", "Mission", project);
     auto *mission = child(reply.body, "mission");
     check(key(mission, "id", 128) == project);
     auto revision = number(mission, "revision");
+    check(!expected_revision || revision == expected_revision,
+          "The mission changed. Refresh the mission list and select it again.");
     auto *repos = list(mission, "repositories", 16);
     vector<Task> out;
     for (unsigned i = 0; i < json_array_get_length(repos); ++i) {

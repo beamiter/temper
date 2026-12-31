@@ -26,7 +26,7 @@ def xdo(*args):
     return sp.check_output(["xdotool", *map(str, args)], timeout=12, text=True).strip()
 
 
-def exercise(proc, reader, home, label, bracketed, screenshots, order):
+def exercise(proc, reader, home, label, bracketed, screenshots, order, override):
     def pump(seconds, until=lambda: False):
         end = time.monotonic() + seconds
         while time.monotonic() < end:
@@ -47,7 +47,8 @@ def exercise(proc, reader, home, label, bracketed, screenshots, order):
     def state():
         return prompts.stat().st_size, log.read_text().splitlines() if log.exists() else []
 
-    def trial(action, text, expected, *, keys=(), second=None, submit=(), blur=False, delay=.18):
+    def trial(action, text, expected, *, keys=(), second=None, submit=(), blur=False, delay=.18,
+              first="ctrl+shift+v", blocked=False):
         name = f"{label}-{action}"
         before = state()
         offered = []
@@ -68,11 +69,16 @@ def exercise(proc, reader, home, label, bracketed, screenshots, order):
             reply = replies[min(len(offered), len(replies)) - 1]
             return reply[int(offset):int(offset) + int(length)]
 
+        # VTE's native Shift+Insert reads PRIMARY. It must not bypass the
+        # ordered CLIPBOARD queue, even when Paste is disabled or rebound.
+        reader.selection_handle(lambda *_: "PRIMARY", selection="PRIMARY", type="UTF8_STRING")
+        reader.selection_own(selection="PRIMARY")
         reader.selection_handle(provide, selection="CLIPBOARD", type="UTF8_STRING")
         reader.selection_own(selection="CLIPBOARD")
         reader.update()
-        xdo("key", "--clearmodifiers", "ctrl+shift+v")
-        assert pump(5, lambda: len(offered) >= len(replies)), f"{name} missing clipboard read"
+        xdo("key", "--clearmodifiers", first)
+        if not blocked:
+            assert pump(5, lambda: len(offered) >= len(replies)), f"{name} missing clipboard read"
         if submit:
             pump(3, lambda: state() != before)
         pump(.45)
@@ -86,6 +92,7 @@ def exercise(proc, reader, home, label, bracketed, screenshots, order):
         assert pump(4, lambda: draft.exists() and draft.stat().st_size), f"{name} Bash not editable"
         actual = draft.read_text().removesuffix("\n")
         draft.unlink()
+        assert not blocked or not offered, f"{name} read clipboard despite override"
         assert all(s == before for s in offered), f"{name} premature execution: {offered}"
         assert actual == expected, f"{name} expected draft {expected!r}, got {actual!r}"
         wanted = (before[0] + 1, before[1] + list(submit)) if submit else before
@@ -94,6 +101,15 @@ def exercise(proc, reader, home, label, bracketed, screenshots, order):
 
     if order:
         paste = "ctrl+shift+v"
+        alternate = "shift+Insert"
+        if override:
+            trial("unbound", "echo ONE", "", first=alternate, blocked=True)
+            if override == "rebound":
+                trial("custom", "echo ONE", "", first="F6", keys=("Return",), submit=("echo ONE",))
+            return
+        trial("insert", PAYLOAD, "" if bracketed else "echo ONE", first=alternate,
+              keys=("Return",), submit=PAYLOAD.splitlines() if bracketed else ())
+        trial("mixed", "echo ", "echo ONE!", first=paste, second="ONE", keys=(alternate, "exclam"))
         trial("two-pastes", "echo ", "echo ONE aB-2", second="ONE",
               keys=(paste, "space", "a", "shift+b", "minus", "2"))
         trial("interleaved", "echo", "", second="ON", submit=("echo ONE",),
@@ -117,16 +133,18 @@ def exercise(proc, reader, home, label, bracketed, screenshots, order):
         trial("empty", "\necho TWO", "", keys=("Return",))
 
 
-def run(binary, reader, tmp, mode, bracketed, screenshots, order):
+def run(binary, reader, tmp, mode, bracketed, screenshots, order, override=""):
     setting = "on" if bracketed else "off"
-    label = mode + "-" + setting
+    label = mode + "-" + (override or setting)
     home = Path(tmp) / label
     cfg = home / "config/temper"
     cfg.mkdir(parents=True)
     (home / "runtime").mkdir(mode=0o700)
+    bindings = {"": "", "disabled": "[keybindings]\npaste=false\n", "rebound": '[keybindings]\npaste="F6"\n'}
     (cfg / "config.toml").write_text(
         'shell="/bin/bash"\nshow_welcome_on_startup=false\nworkspace_wallpaper=false\n'
-        'wallpaper_animation=false\ncommand_history_enabled=false\neva_companion_enabled=false\nai_enabled=false\n')
+        'wallpaper_animation=false\ncommand_history_enabled=false\neva_companion_enabled=false\nai_enabled=false\n'
+        + bindings[override])
     (home / ".bashrc").write_text(f"bind 'set enable-bracketed-paste {setting}'\n" + BASHRC)
     env = dict(os.environ, HOME=str(home), PWD=str(home), SHELL="/bin/bash",
                XDG_RUNTIME_DIR=str(home / "runtime"), XDG_CONFIG_HOME=str(home / "config"),
@@ -134,7 +152,7 @@ def run(binary, reader, tmp, mode, bracketed, screenshots, order):
                XDG_CACHE_HOME=str(home / "cache"))
     proc = sp.Popen([binary, "--mode", mode, "--no-restore"], cwd=home, env=env)
     try:
-        exercise(proc, reader, home, label, bracketed, screenshots, order)
+        exercise(proc, reader, home, label, bracketed, screenshots, order, override)
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -171,5 +189,8 @@ if __name__ == "__main__":
             for mode in ([args.mode] if args.mode else ["block", "unified"]):
                 for bracketed in (True, False):
                     run(binary, reader, tmp, mode, bracketed, args.screenshots, args.order)
+            if args.order:
+                for override in ("disabled", "rebound"):
+                    run(binary, reader, tmp, args.mode or "block", True, args.screenshots, True, override)
         finally:
             reader.destroy()

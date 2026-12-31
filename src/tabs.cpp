@@ -571,6 +571,19 @@ void Window::cycle(int delta, int number) {
         focus(list[index]->current);
 }
 namespace {
+// Keep the same title button across a focus change. Rebuilding it after
+// the first press would lose GTK's double-click gesture on a background tab.
+struct TabRow {
+    Tab *tab;
+    weak_ptr<Terminal> terminal;
+    size_t panes;
+    bool plain_press = false;
+};
+
+TabRow *tab_row(GtkWidget *button) {
+    return button ? static_cast<TabRow *>(g_object_get_data(G_OBJECT(button), "temper-tab-row")) : nullptr;
+}
+
 void tab_menu(GtkGestureClick *click, int, double x, double y, Action *duplicate) {
     auto *group = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(click));
     gtk_gesture_set_state(GTK_GESTURE(click), GTK_EVENT_SEQUENCE_CLAIMED);
@@ -609,42 +622,85 @@ void tab_menu(GtkGestureClick *click, int, double x, double y, Action *duplicate
 void Window::refresh_tabs() {
     if (!current || closing)
         return;
-    clear(tabs);
-    clear(top);
     auto *dest = cfg.tab_placement == "top" ? top : tabs;
+    clear(dest == top ? tabs : top);
+    auto *prior = gtk_widget_get_first_child(dest);
+    auto discard_tail = [&] {
+        while (prior) {
+            auto *removed = prior;
+            prior = gtk_widget_get_next_sibling(prior);
+            gtk_box_remove(GTK_BOX(dest), removed);
+        }
+    };
     int n = 0;
     for (auto &item : groups) {
         auto *t = item.get();
         if (!matches(t))
             continue;
         ++n;
-        auto *group = add(dest, styled(row(0), t == current ? "tab-active" : "tab-inactive"));
-        if (dest == top)
-            gtk_widget_set_size_request(group, 164, -1);
+        auto *group = prior;
+        auto *go = group ? gtk_widget_get_first_child(group) : nullptr;
+        auto *item_row = tab_row(go);
+        if (!item_row || item_row->tab != t || item_row->terminal.lock() != t->current->term ||
+            item_row->panes != t->panes.size()) {
+            discard_tail();
+            group = add(dest, row(0));
+            if (dest == top)
+                gtk_widget_set_size_request(group, 164, -1);
+            go = add(group, expand(styled(button("", [this, t] { focus(t->current); }), "flat")));
+            if (t->panes.size() == 1)
+                drag_source(go, t->current);
+            auto *click = gtk_gesture_click_new();
+            gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), GDK_BUTTON_SECONDARY);
+            gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(click), GTK_PHASE_CAPTURE);
+            auto *duplicate = new Action([this, t, pane = t->current, weak = weak_ptr(t->current->term)] {
+                auto owner = weak.lock();
+                if (owner && has(pane) && pane->tab == t && pane->term == owner)
+                    duplicate_tab(t);
+            });
+            g_signal_connect_data(
+                click, "pressed", G_CALLBACK(tab_menu), duplicate,
+                [](gpointer p, GClosure *) { delete static_cast<Action *>(p); }, G_CONNECT_DEFAULT);
+            gtk_widget_add_controller(group, GTK_EVENT_CONTROLLER(click));
+            auto *title = label("");
+            gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_MIDDLE);
+            gtk_button_set_child(GTK_BUTTON(go), title);
+            g_object_set_data_full(G_OBJECT(go), "temper-tab-row",
+                                   new TabRow{t, t->current->term, t->panes.size()},
+                                   [](gpointer p) { delete static_cast<TabRow *>(p); });
+            auto *press = gtk_gesture_click_new();
+            gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(press), GDK_BUTTON_PRIMARY);
+            gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(press), GTK_PHASE_CAPTURE);
+            auto pressed = +[](GtkGestureClick *gesture, int count, double, double, Window *self) {
+                auto *controller = GTK_EVENT_CONTROLLER(gesture);
+                auto *item = tab_row(gtk_event_controller_get_widget(controller));
+                if (!item || self->closing)
+                    return;
+                auto mods = gtk_event_controller_get_current_event_state(controller);
+                bool plain = !(mods & gtk_accelerator_get_default_mod_mask());
+                bool twice = count == 2 && plain && item->plain_press;
+                item->plain_press = count == 1 && plain;
+                if (!twice || self->current != item->tab || item->terminal.lock() != self->active()->term)
+                    return;
+                gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+                self->rename();
+            };
+            g_signal_connect(press, "pressed", G_CALLBACK(pressed), this);
+            gtk_widget_add_controller(go, GTK_EVENT_CONTROLLER(press));
+            if (t->panes.size() > 1)
+                add(group, label(to_string(t->panes.size()), "muted"));
+            add(group, icon("window-close-symbolic", "Close tab", [this, t] { confirm_close_tab(t); }));
+        } else {
+            prior = gtk_widget_get_next_sibling(group);
+        }
+        gtk_widget_remove_css_class(group, t == current ? "tab-inactive" : "tab-active");
+        styled(group, t == current ? "tab-active" : "tab-inactive");
         string prefix = t->bell ? "●  " : t->pinned ? "◆  " : t->marked ? "✓  " : "";
-        auto *go = add(group, expand(styled(button("", [this, t] { focus(t->current); }), "flat")));
-        if (t->panes.size() == 1)
-            drag_source(go, t->current);
-        auto *click = gtk_gesture_click_new();
-        gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), GDK_BUTTON_SECONDARY);
-        gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(click), GTK_PHASE_CAPTURE);
-        auto *duplicate = new Action([this, t, pane = t->current, weak = weak_ptr(t->current->term)] {
-            auto owner = weak.lock();
-            if (owner && has(pane) && pane->tab == t && pane->term == owner)
-                duplicate_tab(t);
-        });
-        g_signal_connect_data(
-            click, "pressed", G_CALLBACK(tab_menu), duplicate,
-            [](gpointer p, GClosure *) { delete static_cast<Action *>(p); }, G_CONNECT_DEFAULT);
-        gtk_widget_add_controller(group, GTK_EVENT_CONTROLLER(click));
-        auto *title = label(prefix + t->title());
-        gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_MIDDLE);
-        gtk_button_set_child(GTK_BUTTON(go), title);
-        gtk_widget_set_tooltip_text(go, t->title().c_str());
-        if (t->panes.size() > 1)
-            add(group, label(to_string(t->panes.size()), "muted"));
-        add(group, icon("window-close-symbolic", "Close tab", [this, t] { confirm_close_tab(t); }));
+        auto text = t->title();
+        gtk_label_set_text(GTK_LABEL(gtk_button_get_child(GTK_BUTTON(go))), (prefix + text).c_str());
+        gtk_widget_set_tooltip_text(go, text.c_str());
     }
+    discard_tail();
     if (!n)
         add(dest, pad(label("No matching tabs", "muted"), 12));
     if (dest == top)

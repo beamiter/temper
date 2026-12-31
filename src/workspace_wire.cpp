@@ -32,6 +32,9 @@ string encode(const string &command) {
     constexpr string_view prefix = R"({"Command":{"version":2,"command":)";
     constexpr string_view suffix = "}}\n";
     require(command.size() <= limit - prefix.size() - suffix.size(), invalid);
+    // The list query is a unit variant. Do not accept arbitrary string commands.
+    if (command == R"("MissionList")")
+        return string(prefix) + command + string(suffix);
     auto parser = parse_bounded_object(command);
     auto *root = json_node_get_object(json_parser_get_root(parser.get()));
     require(json_object_get_size(root) == 1, invalid);

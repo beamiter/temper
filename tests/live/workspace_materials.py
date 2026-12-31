@@ -55,7 +55,17 @@ def type_text(text):
 def exercise(proc, host, home, reader, shots, safe):
     def find(pattern):
         args = ['xdotool', 'search', '--onlyvisible', '--all', '--pid', str(proc.pid), '--name', pattern]
-        return sp.run(args, text=True, stdout=sp.PIPE, timeout=10).stdout.splitlines()
+        # A transient may disappear between XQueryTree and XGetWindowAttributes.
+        # Do not treat a failed search as evidence that a dialog has closed.
+        for attempt in range(4):
+            result = sp.run(args, text=True, capture_output=True, timeout=10)
+            if result.returncode == 0:
+                return result.stdout.splitlines()
+            if result.returncode == 1 and not result.stderr.strip():
+                return []
+            if 'BadWindow' not in result.stderr or attempt == 3:
+                raise AssertionError((pattern, result.returncode, result.stderr))
+            time.sleep(.05)
 
     def wait(check, name):
         deadline = time.monotonic() + 9
@@ -97,11 +107,11 @@ def exercise(proc, host, home, reader, shots, safe):
         time.sleep(.21)
         assert host.calls == plan, (host.calls, plan)
 
-    def shot(name):
+    def shot(name, target=None):
         if shots:
             xdo('mousemove', 1, 1)
             time.sleep(.16)
-            sp.run(['import', '-window', win, shots / f'{name}.png'], check=True, timeout=12)
+            sp.run(['import', '-window', target or win, shots / f'{name}.png'], check=True, timeout=12)
 
     def copied(task_id=False):
         reader.clipboard_clear()
@@ -122,6 +132,62 @@ def exercise(proc, host, home, reader, shots, safe):
         key('Return')
 
     assert not host.calls
+    catalog = '^Workspace .*Missions$'
+    key('ctrl+l')
+    check('MissionList')
+    chooser = focus(catalog)
+    shot('00a-missions', chooser)
+    type_text('not-a-match')
+    key('Return')
+    assert find(catalog)
+    check()
+    key('ctrl+a')
+    type_text('DEMO/FORMATTER')
+    shot('00b-filter', chooser)
+    host.mission['revision'] += 1
+    key('Return')
+    check(*LOAD)
+    assert not find(catalog)
+    focus(TITLE)
+    shot('00c-changed')
+    xdo('mousemove', '--window', win, 100, 210, 'click', 1)
+    check()
+    host.mission['revision'] -= 1
+    key('ctrl+l')
+    check('MissionList')
+    focus(catalog)
+    type_text('altitude')
+    key('Return')
+    check(*LOAD)
+    focus(TITLE)
+    filter_tasks('SUMMIT')
+    check(*OPEN)
+    assert copied() == expected(host)
+    key('ctrl+l')
+    check('MissionList')
+    focus(catalog)
+    key('Escape')
+    focus(TITLE)
+    check()
+    assert copied() == expected(host)
+    catalog_rows = host.catalog
+    host.catalog = []
+    key('ctrl+l')
+    check('MissionList')
+    chooser = focus(catalog)
+    key('Return')
+    assert find(catalog)
+    check()
+    key('Escape')
+    focus(TITLE)
+    host.catalog = catalog_rows
+    assert copied(True) == host.task_id
+    print('PASS mission search, revision change, empty catalog, Escape preserves selection', flush=True)
+    key('Escape')
+    wait(lambda: not find(TITLE), 'closed after catalog')
+    xdo('windowfocus', '--sync', main)
+    key('F6')
+    win = focus(TITLE)
     type_text(host.project)
     key('Return')
     check(*LOAD)

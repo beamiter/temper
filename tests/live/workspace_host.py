@@ -53,13 +53,17 @@ class WorkspaceHost:
 
         def repo(path, task, run):
             link = dict(conversation=_conversation(task), task_id=task, run_id=run, source_sequence=19)
-            return dict(path=str(path), tasks=[link])
+            return dict(path=str(path), tasks=[link], identity=dict(full_name=f'demo/{Path(path).name}'))
 
         repos = [repo(self.cwd, task_id, RUN)]
         if extra:
             repos.insert(0, repo(home / 'formatter', 'ca787c67-c177-44d7-8869-336634df9f97',
                                  '82c247e6-c741-457e-bde3-c17c8667e478'))
-        self.mission = dict(id=project, revision=7, repositories=repos)
+        self.mission = dict(id=project, revision=7, repositories=repos, title="Weather station",
+                            goal="Review the altitude limit.", required_environment="local")
+        self.catalog = [dict(id="inventory", revision=1, repositories=[], title="库存复核",
+                             goal="Check remaining stock.", required_environment="local"),
+                        deepcopy(self.mission)]
         self.native = dict(id=self.conversation, incarnation=RUN, sequence=20, ownership_locked=False,
                            task=dict(id=task_id, repo_root=self.cwd, status='ready_for_review'))
         self.native['namespace'] = 'demo'
@@ -95,6 +99,10 @@ class WorkspaceHost:
             raise self._error
 
     def _reply(self, request):
+        if request == {"Command": dict(version=2, command="MissionList")}:
+            self.requests.append(request)
+            self.calls.append('MissionList')
+            return {'Missions': dict(missions=self.catalog)}
         command, = request['Command']['command']
         assert command in ('ReadMission', 'InspectNative', 'ReadContext', 'ReadReviewedContext')
         params = dict(id=self.project if command == 'ReadMission' else self.conversation)
