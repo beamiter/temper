@@ -23,7 +23,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             ca-certificates git build-essential pkg-config \
-            libgtk-4-dev libvte-2.91-gtk4-dev libtomlplusplus-dev \
+            libgtk-4-dev libgtksourceview-5-dev libvte-2.91-gtk4-dev libtomlplusplus-dev \
             libjson-glib-dev libyaml-dev libcurl4-openssl-dev libgit2-dev libpcre2-dev \
             ffmpeg vim python3 python3-tk xvfb xauth xdotool dbus-x11 fonts-dejavu-core fonts-noto-cjk adwaita-icon-theme
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -43,6 +43,10 @@ jobs:
           xvfb-run -a -s '-screen 0 1420x850x24' python3 -B tests/live/workspace_materials.py build/temper
           xvfb-run -a python3 -B tests/live/tab_rename.py build/temper
           xvfb-run -a python3 -B tests/live/paste.py build/temper --order --mode block
+      - name: Check parent folders and source navigation
+        run: |
+          xvfb-run -a -s '-screen 0 1420x850x24' python3 -B tests/live/ancestor_paths.py build/temper
+          xvfb-run -a -s '-screen 0 1420x850x24' python3 -B tests/live/preview_outline.py build/temper
       - name: Check staged installation
         run: |
           stage=$(mktemp -d)

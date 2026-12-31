@@ -4,6 +4,7 @@
 #include <cassert>
 #include <filesystem>
 #include <fstream>
+#include <gtksourceview/gtksource.h>
 #include <optional>
 #include <string_view>
 
@@ -147,6 +148,41 @@ void exercise(const fs::path &root) {
     gtk_window_present(parent);
     excerpt::focus(parent, one);
     ui::copy(one, "unchanged");
+
+    // A selection can move to the right offset yet remain outside the
+    // window if the text view does not own the vertical adjustment.
+    string script = root / "timetable.py";
+    string timetable;
+    for (int n = 1; n <= 500; ++n)
+        timetable += n == 490 ? "def 发车():\n" : "# platform " + to_string(n) + "\n";
+    ofstream(script) << timetable;
+    Preview long_file(parent, script);
+    assert(GTK_SOURCE_IS_VIEW(long_file.view));
+    assert(gtk_source_view_get_show_line_numbers(GTK_SOURCE_VIEW(long_file.view)));
+    assert(gtk_source_buffer_get_language(GTK_SOURCE_BUFFER(long_file.buffer)));
+    assert(!gtk_text_buffer_get_enable_undo(long_file.buffer));
+    auto *scroller = gtk_widget_get_ancestor(long_file.view, GTK_TYPE_SCROLLED_WINDOW);
+    assert(scroller && gtk_scrollable_get_vadjustment(GTK_SCROLLABLE(long_file.view)) ==
+                           gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroller)));
+    auto *go = find(long_file.window, GTK_TYPE_ENTRY);
+    assert(go);
+    gtk_widget_grab_focus(go);
+    gtk_editable_set_text(GTK_EDITABLE(go), "490");
+    g_signal_emit_by_name(go, "activate");
+    long_file.expect("Line 490");
+    wait_for(
+        [&] {
+            auto pos = long_file.line(490);
+            auto *view = GTK_TEXT_VIEW(long_file.view);
+            GdkRectangle rect, visible;
+            gtk_text_view_get_iter_location(view, &pos, &rect);
+            gtk_text_view_get_visible_rect(view, &visible);
+            return visible.y > 0 && visible.height <= gtk_widget_get_height(long_file.window) &&
+                   rect.height > 0 && rect.y >= visible.y &&
+                   rect.y + rect.height <= visible.y + visible.height;
+        },
+        "line 490 in visible window");
+    long_file.close();
 
     Preview a(parent, alpha);
     // Partial first line and an endpoint at the very start of the next line.

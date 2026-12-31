@@ -29,14 +29,47 @@ struct Item {
     bool operator==(const Item &) const = default;
 };
 
+bool same_item(const Item &item) {
+    if (!valid_path(item.path))
+        return false;
+    Fd ref{lookup(item.path)};
+    struct stat st{};
+    return !fstat(ref.fd, &st) && st.st_dev == item.device && st.st_ino == item.inode &&
+           (item.dir ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode));
+}
+
+using FolderId = pair<dev_t, ino_t>;
+struct ParentChoice {
+    Item origin;
+    FolderId target;
+};
+
 struct Listing {
     Item base;
     vector<Item> entries;
+    vector<FolderId> ancestors;
     bool clipped = false;
     string error;
 };
 
-Listing scan(const string &path) {
+// Capture the parents from / downwards during the existing O_PATH walk. Only
+// the tree's root listing needs these IDs, not each expanded subdirectory.
+int lookup_with_parents(const string &path, vector<FolderId> &ancestors) {
+    Fd dir{open("/", O_PATH | O_DIRECTORY | O_CLOEXEC)};
+    for (const auto &part : fs::path(path).relative_path()) {
+        struct stat st{};
+        if (fstat(dir.fd, &st) || !S_ISDIR(st.st_mode))
+            return -1;
+        ancestors.emplace_back(st.st_dev, st.st_ino);
+        int next = descend(dir, part);
+        if (next < 0)
+            return -1;
+        dir.fd = next;
+    }
+    return exchange(dir.fd, -1);
+}
+
+Listing scan(const string &path, bool tree_root = false, const optional<ParentChoice> &choice = {}) {
     Listing result;
     auto fail = [&](const char *message) {
         result.error = message;
@@ -44,10 +77,12 @@ Listing scan(const string &path) {
     };
     if (!valid_path(path))
         return fail("Enter a valid local path.");
-    Fd ref{lookup(path)};
+    Fd ref{tree_root ? lookup_with_parents(path, result.ancestors) : lookup(path)};
     struct stat st{};
     if (fstat(ref.fd, &st) || (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)))
         return fail("Cannot open this path. Check permissions and avoid links.");
+    if (choice && (choice->target != FolderId{st.st_dev, st.st_ino} || !same_item(choice->origin)))
+        return fail("Folder changed. Refresh and try again.");
     result.base = {path, S_ISDIR(st.st_mode), st.st_dev, st.st_ino};
     if (!result.base.dir)
         return result;
@@ -123,7 +158,7 @@ vector<Item> top_level(vector<Item> selected) {
 
 struct Tree : enable_shared_from_this<Tree> {
     GtkWidget *panel{}, *location{}, *filter{}, *rows{}, *hidden{}, *multiple{}, *status{}, *back{},
-        *forward{}, *up{}, *root_menu{}, *tools{}, *actions{}, *paste_button{};
+        *forward{}, *up{}, *root_menu{}, *tools{}, *actions{}, *paste_button{}, *parents{};
     function<void(string)> open, edit;
     function<bool(string)> open_notebook;
     function<string()> current;
@@ -154,6 +189,9 @@ struct Tree : enable_shared_from_this<Tree> {
         gtk_widget_set_sensitive(back, !writing && position > 0);
         gtk_widget_set_sensitive(forward, !writing && position + 1 < history.size());
         gtk_widget_set_sensitive(up, !writing && !root.empty() && root != "/");
+        gtk_entry_set_icon_sensitive(GTK_ENTRY(location), GTK_ENTRY_ICON_SECONDARY, active && root != "/");
+        if (!active && parents)
+            gtk_popover_popdown(GTK_POPOVER(parents));
         gtk_widget_set_sensitive(rows, active);
         gtk_widget_set_sensitive(root_menu, active);
         gtk_widget_set_sensitive(tools, !writing);
@@ -183,17 +221,7 @@ struct Tree : enable_shared_from_this<Tree> {
         if (!ready())
             return;
         background<bool>(
-            panel,
-            [items] {
-                return ranges::all_of(items, [](const Item &item) {
-                    if (!valid_path(item.path))
-                        return false;
-                    Fd ref{lookup(item.path)};
-                    struct stat st{};
-                    return !fstat(ref.fd, &st) && st.st_dev == item.device && st.st_ino == item.inode &&
-                           (item.dir ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode));
-                });
-            },
+            panel, [items] { return ranges::all_of(items, same_item); },
             [this, launch = std::move(launch), token = generation](bool ok) {
                 if (!live(token))
                     return;
@@ -234,7 +262,8 @@ struct Tree : enable_shared_from_this<Tree> {
         navigate(cwd, {}, false, true);
     }
 
-    void navigate(string path, optional<size_t> step = {}, bool allow_file = false, bool follow = false) {
+    void navigate(string path, optional<size_t> step = {}, bool allow_file = false, bool follow = false,
+                  optional<ParentChoice> choice = {}) {
         if (writing)
             return;
         if (path.empty()) {
@@ -250,7 +279,7 @@ struct Tree : enable_shared_from_this<Tree> {
         update();
         note("Opening…");
         background<Listing>(
-            panel, [path] { return scan(path); },
+            panel, [path, choice = std::move(choice)] { return scan(path, true, choice); },
             [this, step, token, allow_file, follow,
              draft = string(gtk_editable_get_text(GTK_EDITABLE(location)))](Listing listing) {
                 if (token != generation)
@@ -303,6 +332,82 @@ struct Tree : enable_shared_from_this<Tree> {
                 }
                 render();
             });
+    }
+    void show_parents() {
+        if (parents || !live(generation) || root == "/")
+            return;
+        // Build from the last successful listing, never from an address draft.
+        // Keep the paths separate from the abbreviated, ellipsized UI labels.
+        auto *menu = parents = gtk_popover_new();
+        gtk_widget_set_vexpand(menu, false);
+        gtk_widget_set_parent(menu, gtk_widget_get_parent(location));
+        gtk_popover_set_has_arrow(GTK_POPOVER(menu), false);
+        auto *body = column(4);
+        gtk_popover_set_child(GTK_POPOVER(menu), body);
+        add(body, pad(label("Parent folders", "sidehead"), 6));
+        auto *list = gtk_list_box_new();
+        auto *view = GTK_SCROLLED_WINDOW(add(body, scroll(list)));
+        gtk_widget_set_vexpand(GTK_WIDGET(view), false);
+        gtk_widget_set_size_request(GTK_WIDGET(view), clamp(gtk_widget_get_width(panel) - 10, 230, 340), -1);
+        gtk_scrolled_window_set_max_content_height(view, 320);
+        gtk_scrolled_window_set_propagate_natural_height(view, true);
+        gtk_list_box_set_selection_mode(GTK_LIST_BOX(list), GTK_SELECTION_SINGLE);
+        auto home = string(g_get_home_dir());
+        vector<size_t> ends;
+        for (auto path = fs::path(root).parent_path(); !path.empty(); path = path.parent_path()) {
+            ends.push_back(path.native().size());
+            auto *line = pad(row(8), 4);
+            add(line, label(to_string(ends.size()), "muted"));
+            auto *info = add(line, expand(column(1)));
+            auto name = path == "/" ? "/" : path == home ? "Home" : path.filename().string();
+            auto text = path.string();
+            if (text == home || text.starts_with(home + "/"))
+                text.replace(0, home.size(), "~");
+            gtk_label_set_ellipsize(GTK_LABEL(add(info, label(name))), PANGO_ELLIPSIZE_MIDDLE);
+            auto *full = add(info, label(text, "caption"));
+            gtk_label_set_ellipsize(GTK_LABEL(full), PANGO_ELLIPSIZE_START);
+            gtk_widget_set_tooltip_text(line, path.c_str());
+            gtk_list_box_append(GTK_LIST_BOX(list), line);
+            if (path == path.root_path())
+                break;
+        }
+        using Pick = function<void(int)>;
+        auto *activate =
+            new Pick([weak = weak_from_this(), token = generation, menu, ends = std::move(ends)](int index) {
+                auto self = weak.lock();
+                if (!self || self->parents != menu || !self->live(token) || index < 0 ||
+                    size_t(index) >= ends.size())
+                    return;
+                auto path = self->root.substr(0, ends[index]);
+                gtk_popover_popdown(GTK_POPOVER(menu));
+                if (!self->live(token))
+                    return;
+                const auto &listing = self->loaded.at(self->root);
+                if (listing.ancestors.size() != ends.size())
+                    return self->note("Folder changed. Refresh and try again.", true);
+                auto target = listing.ancestors[ends.size() - 1 - index];
+                self->navigate(std::move(path), {}, false, false, ParentChoice{listing.base, target});
+            });
+        g_signal_connect_data(
+            list, "row-activated", G_CALLBACK(+[](GtkListBox *, GtkListBoxRow *row, Pick *pick) {
+                auto run = *pick;
+                run(gtk_list_box_row_get_index(row));
+            }),
+            activate, [](gpointer p, GClosure *) { delete static_cast<Pick *>(p); }, G_CONNECT_DEFAULT);
+        connect(menu, "closed", [weak = weak_from_this(), menu] {
+            if (auto self = weak.lock(); self && self->parents == menu)
+                self->parents = nullptr;
+            g_object_ref(menu);
+            later([menu] {
+                if (gtk_widget_get_parent(menu))
+                    gtk_widget_unparent(menu);
+                g_object_unref(menu);
+            });
+        });
+        install_keys(menu);
+        gtk_widget_grab_focus(location);
+        gtk_popover_popup(GTK_POPOVER(menu));
+        gtk_widget_grab_focus(GTK_WIDGET(gtk_list_box_get_row_at_index(GTK_LIST_BOX(list), 0)));
     }
     void move_history(bool next) {
         if (next ? position + 1 < history.size() : position > 0) {
@@ -778,10 +883,34 @@ struct Tree : enable_shared_from_this<Tree> {
         update();
     }
 
+    void install_keys(GtkWidget *widget) {
+        auto *keys = gtk_event_controller_key_new();
+        gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
+        g_signal_connect_object(
+            keys, "key-pressed",
+            G_CALLBACK(+[](GtkEventControllerKey *controller, guint key, guint, GdkModifierType mods,
+                           GtkWidget *panel) -> gboolean {
+                auto *holder = static_cast<shared_ptr<Tree> *>(g_object_get_data(G_OBJECT(panel), tree_key));
+                auto *target = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(controller));
+                return holder && (target == panel || target == (*holder)->parents) &&
+                       (*holder)->key(key, mods);
+            }),
+            panel, G_CONNECT_DEFAULT);
+        gtk_widget_add_controller(widget, keys);
+    }
+
     bool key(guint value, GdkModifierType state) {
         auto mods = state & gtk_accelerator_get_default_mod_mask();
         auto key = gdk_keyval_to_lower(value);
-        if (mods == GDK_ALT_MASK && (key == GDK_KEY_Left || key == GDK_KEY_Right))
+        if (parents) {
+            if (mods != GDK_ALT_MASK ||
+                (key != GDK_KEY_Left && key != GDK_KEY_Right && key != GDK_KEY_Up && key != GDK_KEY_Home))
+                return false; // Let the popover own its navigation and editing keys.
+            gtk_popover_popdown(GTK_POPOVER(parents));
+        }
+        if (mods == GDK_ALT_MASK && key == GDK_KEY_Down)
+            show_parents();
+        else if (mods == GDK_ALT_MASK && (key == GDK_KEY_Left || key == GDK_KEY_Right))
             move_history(key == GDK_KEY_Right);
         else if (mods == GDK_ALT_MASK && key == GDK_KEY_Up)
             navigate(fs::path(root).parent_path());
@@ -904,6 +1033,15 @@ struct Tree : enable_shared_from_this<Tree> {
         gtk_widget_set_name(location, "file-location");
         gtk_editable_set_width_chars(GTK_EDITABLE(location), 8);
         gtk_entry_set_placeholder_text(GTK_ENTRY(location), "Local path · Ctrl+L");
+        gtk_entry_set_icon_from_icon_name(GTK_ENTRY(location), GTK_ENTRY_ICON_SECONDARY, "pan-down-symbolic");
+        gtk_entry_set_icon_tooltip_text(GTK_ENTRY(location), GTK_ENTRY_ICON_SECONDARY,
+                                        "Parent folders · Alt+Down");
+        g_signal_connect(location, "icon-press",
+                         G_CALLBACK(+[](GtkEntry *, GtkEntryIconPosition icon, Tree *tree) {
+                             if (icon == GTK_ENTRY_ICON_SECONDARY)
+                                 tree->show_parents();
+                         }),
+                         this);
         connect(location, "activate",
                 [this] { navigate(gtk_editable_get_text(GTK_EDITABLE(location)), {}, true); });
         root_menu = add(path, menu_button());
@@ -943,13 +1081,7 @@ struct Tree : enable_shared_from_this<Tree> {
             notice.clear();
             render();
         });
-        auto *keys = gtk_event_controller_key_new();
-        gtk_event_controller_set_propagation_phase(keys, GTK_PHASE_CAPTURE);
-        g_signal_connect(keys, "key-pressed",
-                         G_CALLBACK(+[](GtkEventControllerKey *, guint key, guint, GdkModifierType mods,
-                                        Tree *tree) -> gboolean { return tree->key(key, mods); }),
-                         this);
-        gtk_widget_add_controller(panel, keys);
+        install_keys(panel);
         if (writable)
             install_drop();
         navigate(directory, {}, false, true);

@@ -22,6 +22,8 @@ bool until(const function<bool()> &done) {
 struct Ink {
     int left = 0, visual = 0, folded = 0, tail = 0, right = 0, nested = 0;
     int popup = 0, over = 0, menu = 0, chosen = 0;
+    int track = 0, thumb = 0;
+    int menu_y = -1, chosen_y = -1, thumb_y = -1;
     bool visual_left = false, visual_right = false;
 };
 unsigned painted(GtkWidget *widget, Ink *ink = nullptr) {
@@ -56,10 +58,19 @@ unsigned painted(GtkWidget *widget, Ink *ink = nullptr) {
                 ++ink->over;
                 break;
             case 0x23494a:
-                ++ink->menu;
+                if (ink->menu++ == 0)
+                    ink->menu_y = i / width;
                 break;
             case 0x961635:
-                ++ink->chosen;
+                if (ink->chosen++ == 0)
+                    ink->chosen_y = i / width;
+                break;
+            case 0x223344:
+                ++ink->track;
+                break;
+            case 0xfacade:
+                if (ink->thumb++ == 0)
+                    ink->thumb_y = i / width;
                 break;
             case 0x204060:
                 ++ink->left;
@@ -598,7 +609,8 @@ void mapped() {
             })) {
             cerr << "Native Vim paint missing after " << keys << " · colors " << last.left << " "
                  << last.visual << " " << last.folded << " " << last.tail << " " << last.right << " "
-                 << last.nested << "\n"
+                 << last.nested << " · menu, selection, thumb at " << last.menu_y << " " << last.chosen_y
+                 << " " << last.thumb_y << "\n"
                  << term->text() << endl;
             abort();
         }
@@ -651,6 +663,65 @@ void mapped() {
     send(":call popup_create('border', {'border': []})\r");
     assert(until([&] { return !gtk_widget_get_visible(view); }));
     expect(":call popup_clear()\r", native_splits);
+
+    // Exercise completion in the actual Vim process. Compare native pixels with
+    // the text Vim committed (or kept on cancel), independently of our renderer.
+    auto cleared = [](Ink i) { return !i.menu && !i.chosen && !i.track && !i.thumb; };
+    auto wrote = [&](const char *name, const char *expected) {
+        assert(until([&] {
+            string text;
+            return getline(ifstream(dir + "/" + name), text) && text == expected;
+        }));
+    };
+    send(":only!\r:enew!\r:set completeopt=menuone,noinsert,noselect pumheight=5 pumwidth=22\r"
+         ":hi PmenuSbar guibg=#223344 | hi PmenuThumb guibg=#facade\r"
+         ":inoremap <C-L> <Cmd>call complete(col('.'), map(range(1,20), "
+         "{_,i -> {'word':'alpha'..i, 'kind':'f', 'menu':'函数'}}))<CR>\r");
+    const int row = int(vte_terminal_get_char_height(term->vte));
+    expect("i\014", [=](Ink i) {
+        return i.menu && !i.chosen && i.track >= 3 * cell && i.thumb && i.thumb_y == i.menu_y;
+    });
+    assert(until([&] { return !vim::navigation_state(term->vte).ticket; }));
+    expect(string(20, '\016').c_str(), [=](Ink i) {
+        return i.menu && i.track && i.thumb && i.chosen && i.thumb_y == i.menu_y + 4 * row &&
+               i.chosen_y == i.thumb_y;
+    });
+    // Cycling to no selection does not imply that the first page is visible.
+    expect("\016", [=](Ink i) {
+        return i.menu && i.track && i.thumb && !i.chosen && i.thumb_y == i.menu_y + 4 * row;
+    });
+    expect("\020\031\033:call writefile([getline(1)], 'accept.txt')\r", cleared);
+    wrote("accept.txt", "alpha20");
+
+    send(":enew!\r:autocmd CompleteChanged * ++once call writefile([string(has_key("
+         "complete_info(['items','matches']).items[0], 'match'))], 'fields.txt')\r"
+         ":inoremap <C-L> <Cmd>call complete(col('.'), ['ignore', 'test', 'text'])<CR>\r");
+    expect("i\014", [=](Ink i) { return i.menu > 30 * cell && !i.chosen; });
+    // 'ignore' is hidden. The original index of 'test' is 1, but it must
+    // be the first selected row. Early Vim 9.1 omits the match flag.
+    int has_match = -1;
+    assert(ifstream(dir + "/fields.txt") >> has_match);
+    if (has_match)
+        expect("te\016",
+               [=](Ink i) { return i.menu && i.chosen > 5 * cell && i.chosen_y < i.menu_y && !i.thumb; });
+    else {
+        send("te\016");
+        assert(until([&] { return !gtk_widget_get_visible(view); }));
+    }
+    expect("\005\033:call writefile([getline(1)], 'cancel.txt')\r", cleared);
+    wrote("cancel.txt", "te");
+
+    // Identical pages cannot be disambiguated. Wait for the actual menu
+    // in VTE so command-line fallback alone cannot satisfy the assertion.
+    send(":enew!\r:inoremap <C-L> <Cmd>call complete(col('.'), "
+         "repeat([{'word':'same_item', 'dup':1}], 12))<CR>\ri\014");
+    assert(until([&] {
+        auto text = term->text();
+        auto first = text.find("same_item");
+        return !gtk_widget_get_visible(view) && first != string::npos &&
+               text.find("same_item", first + 1) != string::npos;
+    }));
+    expect("\005\033", cleared);
     language(term->vte, GTK_MENU_BUTTON(code), dir);
     // Full-screen redraw after growing beyond the initial PTY size must
     // keep the first line visible in VTE, even under native rendering.

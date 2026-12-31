@@ -1,11 +1,13 @@
 #include "files.hpp"
 #include "excerpt_ui.hpp"
 #include "file_access.hpp"
+#include "preview_outline.hpp"
 #include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <fcntl.h>
 #include <filesystem>
+#include <gtksourceview/gtksource.h>
 #include <memory>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -50,6 +52,8 @@ struct Source {
     // Buffer offset of every original scalar, plus a sentinel.
     std::vector<int> offsets;
     std::shared_ptr<GdkPixbuf> image;
+    Outline outline;
+    bool highlight{};
 };
 Source read_source(const string &path, const ProjectRoot *project) {
     Source result;
@@ -130,12 +134,14 @@ Source read_source(const string &path, const ProjectRoot *project) {
         }
     }
     result.offsets.push_back(offset);
+    result.outline = preview_outline(path, result.source);
+    result.highlight = preview_can_highlight(result.text);
     return result;
 }
 
 struct Preview {
     GtkWidget *window{}, *go{}, *bar{}, *find{}, *match_case{}, *word{}, *message{}, *view{}, *scroll{},
-        *picture{}, *read{}, *tools{}, *zoom_bar{};
+        *picture{}, *read{}, *tools{}, *zoom_bar{}, *outline{}, *outline_panel{}, *text_scroll{};
     GtkTextBuffer *buffer{};
     string path, reported;
     std::shared_ptr<const ProjectRoot> project;
@@ -335,6 +341,45 @@ struct Preview {
         status(to_string(w) + " × " + to_string(h) + "   ·   " +
                (zoom ? to_string(int(zoom * 100)) + "%" : "Fit"));
     }
+    void show_outline(bool show) {
+        show = show && !data.outline.items.empty();
+        gtk_widget_set_visible(outline_panel, show);
+        auto *pane = GTK_SCROLLED_WINDOW(outline_panel);
+        gtk_scrolled_window_set_child(pane, nullptr);
+        if (!show)
+            return;
+        auto *list = GTK_LIST_BOX(gtk_list_box_new());
+        gtk_list_box_set_activate_on_single_click(list, true);
+        for (const auto &item : data.outline.items) {
+            auto *row = box();
+            gtk_widget_set_margin_start(row, 6 + 10 * std::min(4, item.level - 1));
+            gtk_widget_set_margin_end(row, 6);
+            gtk_widget_set_margin_top(row, 6);
+            gtk_widget_set_margin_bottom(row, 6);
+            auto *name = add(row, gtk_label_new(item.label.c_str()), true);
+            gtk_label_set_xalign(GTK_LABEL(name), 0);
+            gtk_label_set_ellipsize(GTK_LABEL(name), PANGO_ELLIPSIZE_END);
+            gtk_widget_set_tooltip_text(name, item.label.c_str());
+            auto *number = add(row, gtk_label_new(to_string(item.line).c_str()));
+            gtk_widget_add_css_class(number, "caption");
+            gtk_list_box_append(list, row);
+        }
+        g_signal_connect_object(
+            list, "row-activated", G_CALLBACK(+[](GtkListBox *list, GtkListBoxRow *row, GtkWidget *win) {
+                // The old list is detached before a reload can replace the snapshot.
+                if (gtk_widget_get_root(GTK_WIDGET(list)) != GTK_ROOT(win))
+                    return;
+                auto *self = static_cast<Preview *>(g_object_get_data(G_OBJECT(win), "preview"));
+                size_t index = gtk_list_box_row_get_index(row);
+                if (index >= self->data.outline.items.size())
+                    return;
+                gtk_widget_grab_focus(self->view);
+                self->jump(to_string(self->data.outline.items[index].line));
+            }),
+            window, G_CONNECT_DEFAULT);
+        gtk_scrolled_window_set_child(pane, GTK_WIDGET(list));
+        gtk_widget_grab_focus(GTK_WIDGET(gtk_list_box_get_row_at_index(list, 0)));
+    }
     void load() {
         static std::atomic_flag busy{};
         if (busy.test_and_set())
@@ -342,6 +387,9 @@ struct Preview {
         approved = true;
         status("Loading…");
         gtk_widget_set_sensitive(read, false);
+        show_outline(false);
+        gtk_widget_set_visible(outline, false);
+        data.outline = {};
         background<Source>(
             window,
             [name = path, anchor = project] {
@@ -362,17 +410,41 @@ struct Preview {
                 bool image = bool(data.image);
                 gtk_widget_set_visible(tools, !image);
                 gtk_widget_set_visible(zoom_bar, image);
+                gtk_widget_set_visible(text_scroll, !image);
+                gtk_widget_set_visible(scroll, image);
                 if (image) {
                     auto *texture = gdk_texture_new_for_pixbuf(data.image.get());
                     gtk_picture_set_paintable(GTK_PICTURE(picture), GDK_PAINTABLE(texture));
                     g_object_unref(texture);
                     scale(0);
                 } else {
+                    // Highlight the displayed (escaped) snapshot in place.
+                    // No loader, extra file read or source transformation.
+                    auto *source = GTK_SOURCE_BUFFER(buffer);
+                    // Replace the text and the language in one layout pass.
+                    // Otherwise the scrollbar can render with stale geometry.
+                    gtk_widget_set_visible(view, false);
+                    gtk_source_buffer_set_language(source, nullptr);
                     gtk_text_buffer_set_text(buffer, data.text.c_str(), -1);
+                    if (data.highlight) {
+                        auto name = string(preview_language_hint(path));
+                        auto *manager = gtk_source_language_manager_get_default();
+                        if (!name.empty())
+                            gtk_source_buffer_set_language(source, gtk_source_language_manager_guess_language(
+                                                                       manager, name.c_str(), nullptr));
+                    }
+                    gtk_widget_set_visible(view, true);
                     gtk_widget_grab_focus(view);
                     jump(!line && project ? reported : position());
                     if (gtk_widget_get_visible(bar))
                         search();
+                    if (!data.outline.items.empty()) {
+                        gtk_button_set_label(GTK_BUTTON(outline),
+                                             data.outline.truncated ? "Outline (160+)" : "Outline");
+                        gtk_widget_set_visible(outline, true);
+                        if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(outline)))
+                            show_outline(true);
+                    }
                 }
             });
     }
@@ -382,6 +454,9 @@ struct Preview {
         if (key == GDK_KEY_Escape) {
             if (gtk_widget_get_visible(bar)) {
                 gtk_widget_set_visible(bar, false);
+                gtk_widget_grab_focus(view);
+            } else if (gtk_widget_get_visible(outline_panel)) {
+                gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(outline), false);
                 gtk_widget_grab_focus(view);
             } else
                 gtk_window_close(GTK_WINDOW(window));
@@ -403,7 +478,10 @@ struct Preview {
             show_find();
         else if (ctrl && key == GDK_KEY_g)
             gtk_widget_grab_focus(go);
-        else if (alt && key == GDK_KEY_c)
+        else if (alt && key == GDK_KEY_o && gtk_widget_get_visible(outline)) {
+            auto *toggle = GTK_TOGGLE_BUTTON(outline);
+            gtk_toggle_button_set_active(toggle, !gtk_toggle_button_get_active(toggle));
+        } else if (alt && key == GDK_KEY_c)
             copy(true);
         else if (alt && key == GDK_KEY_l)
             copy(false);
@@ -443,6 +521,13 @@ struct Preview {
         gtk_label_set_selectable(GTK_LABEL(label), true);
         gtk_label_set_wrap(GTK_LABEL(label), true);
         gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_CHAR);
+        outline = add(row, gtk_toggle_button_new_with_label("Outline"));
+        gtk_widget_set_visible(outline, false);
+        gtk_widget_set_tooltip_text(outline, "Show document headings and symbols   Alt+O");
+        g_signal_connect(outline, "toggled", G_CALLBACK(+[](GtkToggleButton *button, Preview *s) {
+                             s->show_outline(gtk_toggle_button_get_active(button));
+                         }),
+                         this);
         button(row, "Copy path", [this] { clip(path); });
         read = button(row, "Read local file", [this] { load(); });
         tools = add(root, box());
@@ -478,11 +563,32 @@ struct Preview {
         message = add(root, gtk_label_new("Check the local path above before reading this file."));
         gtk_label_set_wrap(GTK_LABEL(message), true);
         gtk_label_set_wrap_mode(GTK_LABEL(message), PANGO_WRAP_WORD_CHAR);
-        scroll = add(root, gtk_scrolled_window_new());
+        auto *body = add(root, box());
+        outline_panel = add(body, gtk_scrolled_window_new());
+        gtk_widget_set_visible(outline_panel, false);
+        gtk_widget_set_hexpand(outline_panel, false);
+        gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(outline_panel), GTK_POLICY_NEVER,
+                                       GTK_POLICY_AUTOMATIC);
+        gtk_widget_set_size_request(outline_panel, 220, -1);
+        // Give the text view the actual scroll adjustments. A surrounding
+        // stack makes GTK insert a viewport, so Go and Find move the
+        // selection without revealing it when focus is in an entry.
+        text_scroll = add(body, gtk_scrolled_window_new(), true);
+        gtk_widget_set_vexpand(text_scroll, true);
+        scroll = add(body, gtk_scrolled_window_new(), true);
+        gtk_widget_set_visible(scroll, false);
         gtk_widget_set_vexpand(scroll, true);
         picture = gtk_picture_new();
-        view = gtk_text_view_new();
+        gtk_source_init();
+        view = gtk_source_view_new();
+        gtk_source_view_set_show_line_numbers(GTK_SOURCE_VIEW(view), true);
+        gtk_source_view_set_tab_width(GTK_SOURCE_VIEW(view), 4);
         buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
+        gtk_text_buffer_set_enable_undo(buffer, false);
+        gtk_source_buffer_set_highlight_matching_brackets(GTK_SOURCE_BUFFER(buffer), false);
+        auto *styles = gtk_source_style_scheme_manager_get_default();
+        if (auto *dark = gtk_source_style_scheme_manager_get_scheme(styles, "Adwaita-dark"))
+            gtk_source_buffer_set_style_scheme(GTK_SOURCE_BUFFER(buffer), dark);
         gtk_text_view_set_editable(GTK_TEXT_VIEW(view), false);
         gtk_text_view_set_monospace(GTK_TEXT_VIEW(view), true);
         gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
@@ -492,16 +598,8 @@ struct Preview {
             add(tools, excerpt::menu(
                            parent, path, view, [this] { return selection(); },
                            [this](const string &text) { status(text); }));
-        auto *stack = gtk_stack_new();
-        gtk_stack_add_child(GTK_STACK(stack), view);
-        gtk_stack_add_child(GTK_STACK(stack), picture);
-        gtk_stack_set_hhomogeneous(GTK_STACK(stack), false);
-        gtk_stack_set_vhomogeneous(GTK_STACK(stack), false);
-        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), stack);
-        g_signal_connect(picture, "notify::paintable", G_CALLBACK(+[](GtkWidget *w, GParamSpec *, gpointer) {
-                             gtk_stack_set_visible_child(GTK_STACK(gtk_widget_get_parent(w)), w);
-                         }),
-                         nullptr);
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(text_scroll), view);
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), picture);
         auto *click = gtk_gesture_click_new();
         g_signal_connect(
             click, "released", G_CALLBACK(+[](GtkGestureClick *, int n, double, double, Preview *s) {

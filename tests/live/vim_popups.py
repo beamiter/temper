@@ -71,7 +71,7 @@ sidebar_visible = false
 background = "#131d2d"
 """
 
-# Keep GUI and terminal colors intentionally different. The three marker
+# Keep GUI and terminal colors intentionally different. The marker
 # backgrounds below can only come from the GTK/Pango renderer.
 VIMRC = r"""
 set nocompatible noswapfile viminfo= nomodeline hidden ttimeout ttimeoutlen=50
@@ -99,6 +99,8 @@ hi Identifier guifg=#dfe8f5
 hi Special guifg=#edb176
 hi Pmenu guibg=#304564 guifg=#ecf4ff ctermbg=24
 hi PmenuSel guibg=#6ee3ca guifg=#112437 gui=bold ctermbg=130
+hi PmenuSbar guibg=#455577 ctermbg=24
+hi PmenuThumb guibg=#eab77b ctermbg=130
 hi Guide guibg=#28465c guifg=#e0f1ff ctermbg=23
 hi Model guibg=#233852 guifg=#83d5ff gui=bold
 func! Setup()
@@ -126,6 +128,7 @@ endfunc
 au VimEnter * call Setup()
 nnoremap <F6> <Cmd>call Help()<CR>
 nnoremap <F7> <Cmd>call popup_clear() <Bar> call cursor(18, 19)<CR>
+inoremap <F8> <Cmd>set pumheight=4<CR>
 inoremap <C-L> <Cmd>call complete(col('.'), g:fields)<CR>
 """
 
@@ -156,7 +159,7 @@ def capture(binary, shots, home):
             xdo('key', '--clearmodifiers', '--delay', 28, name)
             time.sleep(.15)
 
-    def check(stage, guide=False, menu=False, selected=False, save=False):
+    def check(stage, guide=False, menu=False, selected=False, save=False, bar=None):
         deadline = time.monotonic() + 9
         while True:
             time.sleep(.2)
@@ -167,7 +170,14 @@ def capture(binary, shots, home):
             left = sum(rgb[i:i+stride//2].count(split) for i in range(0, len(rgb), stride))
             right = rgb.count(split) - left
             counts = [rgb.count(bytes.fromhex(code)) for code in ('28465c', '304564', '6ee3ca')]
-            if min(left, right) > 300 and [n > 900 for n in counts] == [guide, menu, selected]:
+            grip, track = (bytes.fromhex(code) for code in ('eab77b', '455577'))
+            bar_ok = grip * 5 not in rgb and track * 5 not in rgb
+            if bar:
+                grip_y = rgb.find(grip * 5) // stride
+                track_y = rgb.find(track * 5) // stride
+                bar_ok = (min(grip_y, track_y) >= 0 and min(rgb.count(grip), rgb.count(track)) > 80
+                          and (grip_y < track_y if bar == 'first' else grip_y > track_y))
+            if bar_ok and min(left, right) > 300 and [n > 900 for n in counts] == [guide, menu, selected]:
                 if save:
                     (shots / (stage + '.png')).write_bytes(png)
                 print(f'PASS {stage} native split pixels {left}/{right}, popup/menu/selection {counts}', flush=True)
@@ -193,6 +203,12 @@ def capture(binary, shots, home):
         check('menu', menu=True)
         key('ctrl+n', 'ctrl+n', 'ctrl+n')
         check('vim-completion', menu=True, selected=True, save=True)
+        key('ctrl+e', 'F8', 'ctrl+l')
+        check('vim-first-page', menu=True, bar='first', save=True)
+        key(*(['ctrl+n'] * 6))
+        check('vim-last-page', menu=True, selected=True, bar='last', save=True)
+        key('ctrl+n')
+        check('vim-last-unselected', menu=True, bar='last', save=True)
         key('ctrl+e', 'Escape')
         check('dismissed')
     finally:

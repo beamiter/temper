@@ -307,6 +307,110 @@ def HasPopup(): bool
     return false
 enddef
 
+# The selected index includes candidates hidden by the current prefix.
+# Keep indices in filtered order. The terminal keeps any unsupported layout.
+def Completion(menu: dict<any>): list<number>
+    if mode(1) !~# '^i' || menu.size > 256 || menu.height < 1 || menu.height > 64
+            || menu.width < 1 || menu.width > 511 || menu.size < menu.height
+            || (menu.size > menu.height) != !!menu.scrollbar
+            || menu.row < 0 || menu.row + menu.height > &lines || menu.col < 0
+            || menu.col + menu.width + (menu.scrollbar ? 1 : 0) > &columns
+            || menu.height * (menu.width + (menu.col > 0 ? 1 : 0) + (menu.scrollbar ? 1 : 0)) > 2048
+            || &completeopt =~# '\<fuzzy\>' || &rightleft
+        throw 'Unsupported completion geometry'
+    endif
+    for opt in ['pumborder', 'pumshadow', 'pumopt']
+        if exists('+' .. opt) && !empty(eval('&' .. opt))
+            throw 'Decorated completion menu'
+        endif
+    endfor
+    if (exists('+completeitemalign') && index(['', 'abbr,kind,menu'], eval('&completeitemalign')) < 0)
+            || (exists('+pumopacity') && index([0, 100], eval('&pumopacity')) < 0)
+        throw 'Custom completion layout'
+    endif
+
+    var info = complete_info(['items', 'matches', 'selected'])
+    var items = info.items
+    if len(items) > 512 || len(items) < menu.size || info.selected < -1 || info.selected >= len(items)
+        throw 'Inconsistent completion entries'
+    endif
+    var filtered = len(items) != menu.size
+    var selected = -1
+    var fields: list<list<string>> = []
+    var wordWidth = 0
+    var kindWidth = 0
+    var bytes = 65536
+    for i in range(len(items))
+        var item = items[i]
+        if filtered && !get(item, 'match', false)
+            continue
+        endif
+        if info.selected == i
+            selected = len(fields)
+        endif
+        var name = empty(item.abbr) ? item.word : item.abbr
+        var columns = [name, item.kind, item.menu]
+        for text in columns
+            bytes -= len(text)
+            if len(text) > 2048 || bytes < 0 || !Safe(text) || text =~# '[\t\u200b-\u200d\ufeff]'
+                throw 'Unsupported completion label'
+            endif
+        endfor
+        wordWidth = max([wordWidth, strdisplaywidth(name)])
+        if !empty(item.kind)
+            kindWidth = max([kindWidth, 1 + strdisplaywidth(item.kind)])
+        endif
+        fields->add(columns)
+    endfor
+    if len(fields) != menu.size || (info.selected >= 0 && selected < 0)
+        throw 'Cannot map filtered completion selection'
+    endif
+    if !menu.scrollbar
+        return [selected, 0, 0]
+    endif
+
+    # Vim has no API for the first visible row. Match its rendered cells
+    # against consecutive complete labels, even when nothing is selected.
+    var labels: list<string> = []
+    for parts in fields
+        var value = parts[0]
+        if !empty(parts[1])
+            value ..= repeat(' ', wordWidth + 1 - strdisplaywidth(value)) .. parts[1]
+        endif
+        if !empty(parts[2])
+            value ..= repeat(' ', wordWidth + 1 + kindWidth - strdisplaywidth(value)) .. parts[2]
+        endif
+        if strdisplaywidth(value) > menu.width
+            throw 'Clipped completion label'
+        endif
+        labels->add(trim(value, ' ', 2))
+    endfor
+    var seen: list<string> = []
+    for offset in range(menu.height)
+        var shown = ScreenCells(menu.row + 1 + offset, menu.col + 1, menu.width)
+        if empty(shown)
+            throw 'Unreadable completion row'
+        endif
+        seen->add(trim(shown, ' ', 2))
+    endfor
+    var first = -1
+    var travel = menu.size - menu.height
+    for start in range(travel + 1)
+        if labels[start] ==# seen[0] && labels[start : start + menu.height - 1] ==# seen
+            if first >= 0
+                throw 'Ambiguous completion page'
+            endif
+            first = start
+        endif
+    endfor
+    if first < 0 || (selected >= 0 && (selected < first || selected >= first + menu.height))
+        throw 'Completion page does not match selection'
+    endif
+    var grip = max([1, menu.height * menu.height / menu.size])
+    var thumb = (first * (menu.height - grip) + travel / 2) / travel
+    return [selected < 0 ? -1 : selected - first, thumb, grip]
+enddef
+
 # Coordinates are absolute screen cells. Vim has already resolved the
 # text, including abbreviations, CJK widths and overlapping windows.
 # Sample only small plain overlays. Decorated surfaces stay with VTE.
@@ -325,19 +429,15 @@ def Overlays(): list<any>
                 return []
             endif
             var group = empty(opts.highlight) ? 'Pmenu' : opts.highlight
-            layers->add([opts.zindex, id, p.line, p.col, p.width, p.height, group, -1])
+            layers->add([opts.zindex, id, p.line, p.col, p.width, p.height, group, -1, 0, 0])
         endfor
     endif
     if pumvisible()
         var menu = pum_getpos()
-        if empty(menu) || menu.scrollbar || menu.height != menu.size
-            failed = true
-            return []
-        endif
+        var page = Completion(menu)
         var margin = menu.col > 0 ? 1 : 0
-        var chosen = complete_info(['selected']).selected
         layers->add([100, 2147483647, menu.row + 1, menu.col + 1 - margin,
-            menu.width + margin, menu.height, 'Pmenu', chosen])
+            menu.width + margin, menu.height, 'Pmenu', page[0], page[1], page[2]])
     endif
     if empty(layers)
         return []
@@ -352,9 +452,12 @@ def Overlays(): list<any>
         var left = layer[3]
         var width = layer[4]
         var height = layer[5]
-        remaining -= width * height
+        var scrolling = layer[9] > 0
+        var extent = width + (scrolling ? 1 : 0)
+        remaining -= extent * height
         if remaining < 0 || width < 1 || height < 1 || top < 1 || left < 1
-                || top + height - 1 > &lines || left + width - 1 > &columns || len(result) + height > 128
+                || top + height - 1 > &lines || left + extent - 1 > &columns
+                || len(result) + (scrolling ? 2 : 1) * height > 128
             failed = true
             return []
         endif
@@ -366,6 +469,15 @@ def Overlays(): list<any>
                 return []
             endif
             result->add([top + i, left, width, style, label])
+            if scrolling
+                var thumb = i >= layer[8] && i < layer[8] + layer[9]
+                var bar = synIDtrans(hlID(thumb ? 'PmenuThumb' : 'PmenuSbar'))
+                if bar <= 0
+                    failed = true
+                    return []
+                endif
+                result->add([top + i, left + width, 1, bar, ' '])
+            endif
         endfor
     endfor
     return result
