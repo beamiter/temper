@@ -49,6 +49,8 @@ jobs:
         run: |
           xvfb-run -a -s '-screen 0 1420x850x24' python3 -B tests/live/ancestor_paths.py build/temper
           xvfb-run -a -s '-screen 0 1420x850x24' python3 -B tests/live/preview_outline.py build/temper
+      - name: Read Markdown and return to the correct source location
+        run: xvfb-run -a -s '-screen 0 1420x850x24' python3 -B tests/live/markdown_preview.py build/temper
       - name: Check staged installation
         run: |
           stage=$(mktemp -d)

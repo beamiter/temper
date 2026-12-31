@@ -1,5 +1,6 @@
 #include "preview_outline.hpp"
 #include "file_access.hpp"
+#include "markdown_syntax.hpp"
 #include <algorithm>
 #include <initializer_list>
 
@@ -49,7 +50,7 @@ Language language(Text path) {
     string ext(name.substr(pos + 1));
     for (auto &ch : ext)
         ch = g_ascii_tolower(ch);
-    if (one_of(ext, {"md", "markdown", "mdx"}))
+    if (markdown::syntax::extension(ext))
         return Markdown;
     if (one_of(ext, {"py", "pyi"}))
         return Python;
@@ -74,36 +75,6 @@ Text trim(Text s) {
     auto start = s.find_first_not_of(" \t\r");
     return start == Text::npos ? Text{} : s.substr(start, s.find_last_not_of(" \t\r") - start + 1);
 }
-
-struct Fence {
-    char marker{};
-    size_t width{};
-    Text heading(Text line, int &level) {
-        size_t indent = line.find_first_not_of(' ');
-        if (indent > 3 || line[indent] == '\t')
-            return {};
-        line = trim(line);
-        if (line.empty())
-            return {};
-        auto ch = line.front();
-        auto n = min(line.size(), line.find_first_not_of(ch));
-        if ((ch == '`' || ch == '~') && n >= 3) {
-            if (!marker && (ch != '`' || line.find('`', n) == Text::npos))
-                *this = {ch, n};
-            else if (ch == marker && n >= width && n == line.size())
-                *this = {};
-            return {};
-        }
-        if (marker || ch != '#' || n > 6 || n == line.size() || (line[n] != ' ' && line[n] != '\t'))
-            return {};
-        auto title = trim(line.substr(n));
-        auto end = title.find_last_not_of('#');
-        if (end != Text::npos && (title[end] == ' ' || title[end] == '\t'))
-            title = trim(title.substr(0, end));
-        level = int(n);
-        return title;
-    }
-};
 
 Text identifier(Text s) {
     size_t n = 0;
@@ -226,15 +197,27 @@ Outline preview_outline(Text path, Text source) {
         return result;
     if (source.starts_with("\xef\xbb\xbf"))
         source.remove_prefix(3);
-    Fence fence;
+    markdown::syntax::Fence fence;
     for (int row = 1; !source.empty(); ++row) {
         auto line = source.substr(0, source.find('\n'));
         source.remove_prefix(min(source.size(), line.size() + 1));
         int level = 1;
         string label;
-        if (lang == Language::Markdown)
-            label = fence.heading(line, level);
-        else {
+        if (lang == Language::Markdown) {
+            if (line.ends_with('\r'))
+                line.remove_suffix(1);
+            auto marker = markdown::syntax::fence(line);
+            if (fence.marker) {
+                if (marker.closes(fence))
+                    fence = {};
+                continue;
+            }
+            if (marker.marker) {
+                fence = marker;
+                continue;
+            }
+            label = markdown::syntax::heading(line, level);
+        } else {
             auto indent = line.find_first_not_of(" \t");
             if (indent > 4 || line.size() > 320)
                 continue;

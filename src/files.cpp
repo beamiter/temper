@@ -1,10 +1,14 @@
 #include "files.hpp"
 #include "excerpt_ui.hpp"
 #include "file_access.hpp"
+#include "markdown_view.hpp"
+#include "preview_image.hpp"
 #include "preview_outline.hpp"
+#include "preview_position.hpp"
 #include <algorithm>
 #include <atomic>
 #include <charconv>
+#include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <gtksourceview/gtksource.h>
@@ -53,6 +57,7 @@ struct Source {
     std::vector<int> offsets;
     std::shared_ptr<GdkPixbuf> image;
     Outline outline;
+    markdown::Blocks blocks;
     bool highlight{};
 };
 Source read_source(const string &path, const ProjectRoot *project) {
@@ -135,24 +140,51 @@ Source read_source(const string &path, const ProjectRoot *project) {
     }
     result.offsets.push_back(offset);
     result.outline = preview_outline(path, result.source);
+    if (markdown::supported(path) && !result.source.empty())
+        result.blocks = markdown::parse(result.source);
     result.highlight = preview_can_highlight(result.text);
     return result;
 }
 
 struct Preview {
-    GtkWidget *window{}, *go{}, *bar{}, *find{}, *match_case{}, *word{}, *message{}, *view{}, *scroll{},
-        *picture{}, *read{}, *tools{}, *zoom_bar{}, *outline{}, *outline_panel{}, *text_scroll{};
+    GtkWidget *window{}, *go{}, *bar{}, *find{}, *match_case{}, *word{}, *message{}, *view{}, *read{},
+        *tools{}, *outline{}, *outline_panel{}, *text_scroll{}, *rendered{}, *render_scroll{}, *render_copy{},
+        *wrap{}, *notice{}, *details{}, *matches{}, *prev{}, *next{};
     GtkTextBuffer *buffer{};
     string path, reported;
     std::shared_ptr<const ProjectRoot> project;
     bool approved = false;
     int line = 1, last = 1, column = 0;
     Source data;
-    double zoom = 0, drag_x = 0, drag_y = 0;
+    PreviewImage image_view;
+    PreviewPosition reader;
     std::vector<std::pair<int, int>> hits;
     GtkTextTag *match{}, *current{};
     size_t active = string::npos;
+    guint scroll_tick{};
+    int scroll_frame{}, scroll_offset{};
 
+    void describe() {
+        auto *language = gtk_source_buffer_get_language(GTK_SOURCE_BUFFER(buffer));
+        string label = language ? gtk_source_language_get_name(language) : "Text";
+        size_t bytes = data.text.size();
+        char size[32];
+        if (bytes < 1024)
+            g_snprintf(size, sizeof size, "%zu B", bytes);
+        else if (bytes < 1024 * 1024)
+            g_snprintf(size, sizeof size, "%.1f KiB", bytes / 1024.);
+        else
+            g_snprintf(size, sizeof size, "%.2f MiB", bytes / (1024. * 1024.));
+        int lines = gtk_text_buffer_get_line_count(buffer);
+        label += "   ·   " + string(size) + "   ·   " +
+                 (data.text.empty() ? "Empty file" : to_string(lines) + (lines == 1 ? " line" : " lines"));
+        gtk_label_set_text(GTK_LABEL(details), label.c_str());
+    }
+    void location() {
+        auto value = line && !data.text.empty() ? position() : string();
+        gtk_editable_set_text(GTK_EDITABLE(go), value.c_str());
+        status(line && !data.text.empty() ? "Line " + value : "");
+    }
     void status(const string &s) { gtk_label_set_text(GTK_LABEL(message), s.c_str()); }
     void clip(const string &s) {
         gdk_clipboard_set_text(gtk_widget_get_clipboard(window), s.c_str());
@@ -185,10 +217,42 @@ struct Preview {
         g_free(raw);
         return text;
     }
+    void reveal_cursor() {
+        reader.cancel(GTK_TEXT_VIEW(view));
+        GtkTextIter it;
+        auto *mark = gtk_text_buffer_get_insert(buffer);
+        gtk_text_buffer_get_iter_at_mark(buffer, &it, mark);
+        scroll_offset = gtk_text_iter_get_offset(&it);
+        gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(view), mark, 0.1, true, 0, 0.3);
+        // GTK can clamp a horizontal jump to the previous line width before
+        // a reload, gutter resize or wrap change has reached layout.
+        scroll_frame = 0;
+        if (!scroll_tick)
+            scroll_tick = gtk_widget_add_tick_callback(
+                view,
+                [](GtkWidget *w, GdkFrameClock *, gpointer data) -> gboolean {
+                    auto *self = static_cast<Preview *>(data);
+                    if (++self->scroll_frame < 3)
+                        return G_SOURCE_CONTINUE;
+                    self->scroll_tick = 0;
+                    auto *mark = gtk_text_buffer_get_insert(self->buffer);
+                    GtkTextIter at;
+                    gtk_text_buffer_get_iter_at_mark(self->buffer, &at, mark);
+                    if (self->scroll_offset == gtk_text_iter_get_offset(&at)) {
+                        GdkRectangle cell, viewport;
+                        auto *text = GTK_TEXT_VIEW(w);
+                        gtk_text_view_get_iter_location(text, &at, &cell);
+                        gtk_text_view_get_visible_rect(text, &viewport);
+                        if (!gdk_rectangle_intersect(&cell, &viewport, nullptr))
+                            gtk_text_view_scroll_to_mark(text, mark, 0.1, true, 0, 0.3);
+                    }
+                    return G_SOURCE_REMOVE;
+                },
+                this, nullptr);
+    }
     void reveal(GtkTextIter a, GtkTextIter b) {
         gtk_text_buffer_select_range(buffer, &a, &b);
-        gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(view), gtk_text_buffer_get_insert(buffer), 0.1, true, 0,
-                                     0.3);
+        reveal_cursor();
     }
     std::pair<int, int> range() const {
         int first = line, through = last;
@@ -235,6 +299,10 @@ struct Preview {
     }
     void jump(const string &position) {
         clear_current();
+        if (!hits.empty())
+            match_count(to_string(hits.size()) + (hits.size() == 4096 ? "+ matches"
+                                                  : hits.size() == 1  ? " match"
+                                                                      : " matches"));
         int first = 0, through = 0, col = 0;
         auto parse = [](std::string_view s) {
             int x = 0;
@@ -262,14 +330,15 @@ struct Preview {
                 last = through;
                 column = col;
                 reveal(a, b);
-                status("Line " + position);
+                location();
                 return;
             }
         }
         line = last = column = 0;
         auto a = at(0);
         gtk_text_buffer_place_cursor(buffer, &a);
-        status("Invalid position. Try 42, 42:7 or 12-16.");
+        status("Invalid position. Choose a line from 1 to " + to_string(count) +
+               ", a line:column or a range.");
     }
     void clear_current() {
         if (active == string::npos)
@@ -278,6 +347,12 @@ struct Preview {
         gtk_text_buffer_remove_tag(buffer, current, &a, &b);
         active = string::npos;
     }
+    void match_count(const string &text) {
+        gtk_label_set_text(GTK_LABEL(matches), text.c_str());
+        gtk_widget_set_visible(matches, !text.empty());
+        gtk_widget_set_sensitive(prev, !hits.empty());
+        gtk_widget_set_sensitive(next, !hits.empty());
+    }
     void clear_hits() {
         clear_current();
         if (!hits.empty()) {
@@ -285,6 +360,7 @@ struct Preview {
             gtk_text_buffer_remove_tag(buffer, match, &a, &b);
             hits.clear();
         }
+        match_count("");
     }
     void highlight() {
         // Keep both search styles above syntax colors. Adjacent hits can
@@ -302,7 +378,7 @@ struct Preview {
             gtk_text_buffer_apply_tag(buffer, match, &a, &b);
         }
     }
-    void step(int delta, bool edge = false) {
+    void step(int delta, bool edge = false, bool scroll = true) {
         if (hits.empty())
             return;
         GtkTextIter a, b;
@@ -330,15 +406,22 @@ struct Preview {
         line = last = gtk_text_iter_get_line(&a) + 1;
         auto s = start(line);
         column = index(x) - index(gtk_text_iter_get_offset(&s)) + 1;
-        reveal(a, b);
-        status(to_string(n + 1) + " / " + to_string(hits.size()) + (hits.size() == 4096 ? "+" : "") +
-               "   ·   " + to_string(line) + ":" + to_string(column));
+        if (scroll)
+            reveal(a, b);
+        else
+            gtk_text_buffer_select_range(buffer, &a, &b);
+        location();
+        match_count(to_string(n + 1) + " / " + to_string(hits.size()) + (hits.size() == 4096 ? "+" : ""));
     }
-    void search() {
+    void search(bool scroll = true) {
         clear_hits();
         auto *q = gtk_editable_get_text(GTK_EDITABLE(find));
         if (!*q)
             return status("");
+        // A 257th character signals overflow rather than searching a
+        // silently shortened prefix from a long paste.
+        if (g_utf8_strlen(q, -1) > 256 || std::strpbrk(q, "\r\n"))
+            return status("Search one line of at most 256 characters.");
         auto flags = gtk_check_button_get_active(GTK_CHECK_BUTTON(match_case))
                          ? GTK_TEXT_SEARCH_TEXT_ONLY
                          : GTK_TEXT_SEARCH_CASE_INSENSITIVE;
@@ -349,11 +432,12 @@ struct Preview {
                 hits.emplace_back(gtk_text_iter_get_offset(&a), gtk_text_iter_get_offset(&b));
             from = b;
         }
-        if (hits.empty())
-            status("No matches");
-        else {
+        if (hits.empty()) {
+            match_count("No matches");
+            status("");
+        } else {
             highlight();
-            step(0);
+            step(0, false, scroll);
         }
     }
     void show_find() {
@@ -371,17 +455,49 @@ struct Preview {
         if (hits.empty() && *gtk_editable_get_text(GTK_EDITABLE(find)))
             search();
         gtk_widget_grab_focus(find);
+        gtk_editable_select_region(GTK_EDITABLE(find), 0, -1);
     }
-    void scale(double level) {
-        if (!data.image)
-            return;
-        zoom = level == 0 ? 0 : std::clamp(level, 0.25, 4.);
-        auto w = gdk_pixbuf_get_width(data.image.get()), h = gdk_pixbuf_get_height(data.image.get());
-        gtk_widget_set_size_request(picture, zoom ? int(w * zoom) : -1, zoom ? int(h * zoom) : -1);
-        gtk_widget_set_halign(picture, zoom ? GTK_ALIGN_CENTER : GTK_ALIGN_FILL);
-        gtk_widget_set_valign(picture, zoom ? GTK_ALIGN_CENTER : GTK_ALIGN_FILL);
-        status(to_string(w) + " × " + to_string(h) + "   ·   " +
-               (zoom ? to_string(int(zoom * 100)) + "%" : "Fit"));
+    void wrap_lines(bool enabled) {
+        auto *text = GTK_TEXT_VIEW(view);
+        reader.cancel(text);
+        // Follow a visible search result through reflow. Leave the reading
+        // position alone if the user has already scrolled away from it.
+        bool keep = false;
+        auto *mark = gtk_text_buffer_get_insert(buffer);
+        if (active != string::npos) {
+            GtkTextIter hit;
+            gtk_text_buffer_get_iter_at_mark(buffer, &hit, mark);
+            GdkRectangle cell, viewport;
+            gtk_text_view_get_iter_location(text, &hit, &cell);
+            gtk_text_view_get_visible_rect(text, &viewport);
+            keep = gtk_text_iter_get_offset(&hit) == hits[active].first &&
+                   gdk_rectangle_intersect(&cell, &viewport, nullptr);
+        }
+        gtk_text_view_set_wrap_mode(text, enabled ? GTK_WRAP_WORD_CHAR : GTK_WRAP_NONE);
+        gtk_source_view_set_show_line_numbers(GTK_SOURCE_VIEW(view), !enabled);
+        if (keep)
+            reveal_cursor();
+    }
+    void source_mode() { gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(rendered), false); }
+    void show_markdown() {
+        bool show = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(rendered)) && !data.blocks.empty();
+        if (show) {
+            clear_hits();
+            gtk_widget_set_visible(bar, false);
+            auto *pane = GTK_SCROLLED_WINDOW(render_scroll);
+            if (!gtk_scrolled_window_get_child(pane))
+                gtk_scrolled_window_set_child(pane, markdown::render(data.blocks));
+        }
+        gtk_widget_set_visible(tools, !show && !data.image);
+        gtk_widget_set_visible(text_scroll, !show && !data.image);
+        gtk_widget_set_visible(render_scroll, show);
+        gtk_widget_set_visible(render_copy, show);
+        gtk_widget_set_visible(wrap, !show && !data.text.empty());
+        gtk_widget_grab_focus(show ? render_scroll : view);
+        if (show)
+            status("Rendered Markdown   •   Ctrl+Shift+M to view source");
+        else
+            location();
     }
     void show_outline(bool show) {
         show = show && !data.outline.items.empty();
@@ -415,12 +531,95 @@ struct Preview {
                 size_t index = gtk_list_box_row_get_index(row);
                 if (index >= self->data.outline.items.size())
                     return;
+                self->source_mode();
                 gtk_widget_grab_focus(self->view);
                 self->jump(to_string(self->data.outline.items[index].line));
             }),
             window, G_CONNECT_DEFAULT);
         gtk_scrolled_window_set_child(pane, GTK_WIDGET(list));
         gtk_widget_grab_focus(GTK_WIDGET(gtk_list_box_get_row_at_index(list, 0)));
+    }
+    void replace_source(bool restore) {
+        // Highlight the displayed (escaped) snapshot in place.
+        // No loader, extra file read or source transformation.
+        auto *source = GTK_SOURCE_BUFFER(buffer);
+        // Replace the text and the language in one layout pass.
+        // Otherwise the scrollbar can render with stale geometry.
+        gtk_widget_set_visible(view, false);
+        gtk_source_buffer_set_language(source, nullptr);
+        gtk_text_buffer_set_text(buffer, data.text.c_str(), -1);
+        if (data.highlight) {
+            auto name = string(preview_language_hint(path));
+            auto *manager = gtk_source_language_manager_get_default();
+            if (!name.empty())
+                gtk_source_buffer_set_language(
+                    source, gtk_source_language_manager_guess_language(manager, name.c_str(), nullptr));
+        }
+        gtk_widget_set_visible(view, true);
+        gtk_widget_grab_focus(view);
+        if (restore) {
+            // Keep the reading position independent of a stale
+            // selection. Do not scroll to the old Go target.
+            line = last = column = 0;
+            location();
+            scroll_offset = -1;
+            reader.restore(GTK_TEXT_VIEW(view));
+        } else
+            jump(line ? position() : project ? reported : "1");
+        // Refresh the active hit without overriding the reader's viewport.
+        if (gtk_widget_get_visible(bar))
+            search(!restore);
+    }
+    void loaded(Source file) {
+        gtk_widget_set_sensitive(read, true);
+        bool have_snapshot = data.image || !data.offsets.empty();
+        if (!file.error.empty()) {
+            source_mode();
+            gtk_button_set_label(GTK_BUTTON(read), have_snapshot ? "Reload" : "Retry");
+            string reason = have_snapshot ? "Reload failed. Showing the last preview. " : "Read failed. ";
+            gtk_label_set_text(GTK_LABEL(notice), (reason + file.error).c_str());
+            gtk_widget_set_visible(notice, true);
+            gtk_widget_set_visible(wrap, !data.text.empty());
+            return status("");
+        }
+        gtk_widget_set_visible(notice, false);
+        gtk_button_set_label(GTK_BUTTON(read), "Reload");
+        bool same = !data.offsets.empty() && data.source == file.source;
+        bool restore = !same && !data.offsets.empty() && gtk_widget_get_visible(text_scroll);
+        if (restore)
+            reader.capture(GTK_TEXT_VIEW(view));
+        if (!same)
+            clear_hits();
+        data = std::move(file);
+        if (data.blocks.empty())
+            source_mode();
+        bool image = bool(data.image);
+        gtk_widget_set_visible(wrap, !data.text.empty());
+        gtk_widget_set_visible(tools, !image);
+        gtk_widget_set_visible(image_view.tools, image);
+        gtk_widget_set_visible(text_scroll, !image);
+        gtk_widget_set_visible(image_view.scroll, image);
+        if (image) {
+            gtk_label_set_text(GTK_LABEL(details),
+                               fold(fs::path(path).extension().string()).substr(1).c_str());
+            image_view.set(data.image.get());
+        } else {
+            if (!same)
+                replace_source(restore);
+            else
+                status("Up to date");
+            describe();
+            gtk_widget_set_visible(rendered, !data.blocks.empty());
+            if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(rendered)))
+                show_markdown();
+            if (!data.outline.items.empty()) {
+                gtk_button_set_label(GTK_BUTTON(outline),
+                                     data.outline.truncated ? "Outline (160+)" : "Outline");
+                gtk_widget_set_visible(outline, true);
+                if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(outline)))
+                    show_outline(true);
+            }
+        }
     }
     void load() {
         static std::atomic_flag busy{};
@@ -432,6 +631,12 @@ struct Preview {
         show_outline(false);
         gtk_widget_set_visible(outline, false);
         data.outline = {};
+        // Keep the mode across reloads, never the previous code blocks or copy actions.
+        gtk_widget_set_visible(rendered, false);
+        gtk_widget_set_visible(wrap, false);
+        gtk_widget_set_visible(render_copy, false);
+        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(render_scroll), nullptr);
+        data.blocks.clear();
         background<Source>(
             window,
             [name = path, anchor = project] {
@@ -443,53 +648,7 @@ struct Preview {
                 busy.clear();
                 return result;
             },
-            [this](Source file) {
-                gtk_widget_set_sensitive(read, true);
-                gtk_button_set_label(GTK_BUTTON(read), "Reload");
-                if (!file.error.empty())
-                    return status(file.error);
-                clear_hits();
-                data = std::move(file);
-                bool image = bool(data.image);
-                gtk_widget_set_visible(tools, !image);
-                gtk_widget_set_visible(zoom_bar, image);
-                gtk_widget_set_visible(text_scroll, !image);
-                gtk_widget_set_visible(scroll, image);
-                if (image) {
-                    auto *texture = gdk_texture_new_for_pixbuf(data.image.get());
-                    gtk_picture_set_paintable(GTK_PICTURE(picture), GDK_PAINTABLE(texture));
-                    g_object_unref(texture);
-                    scale(0);
-                } else {
-                    // Highlight the displayed (escaped) snapshot in place.
-                    // No loader, extra file read or source transformation.
-                    auto *source = GTK_SOURCE_BUFFER(buffer);
-                    // Replace the text and the language in one layout pass.
-                    // Otherwise the scrollbar can render with stale geometry.
-                    gtk_widget_set_visible(view, false);
-                    gtk_source_buffer_set_language(source, nullptr);
-                    gtk_text_buffer_set_text(buffer, data.text.c_str(), -1);
-                    if (data.highlight) {
-                        auto name = string(preview_language_hint(path));
-                        auto *manager = gtk_source_language_manager_get_default();
-                        if (!name.empty())
-                            gtk_source_buffer_set_language(source, gtk_source_language_manager_guess_language(
-                                                                       manager, name.c_str(), nullptr));
-                    }
-                    gtk_widget_set_visible(view, true);
-                    gtk_widget_grab_focus(view);
-                    jump(!line && project ? reported : position());
-                    if (gtk_widget_get_visible(bar))
-                        search();
-                    if (!data.outline.items.empty()) {
-                        gtk_button_set_label(GTK_BUTTON(outline),
-                                             data.outline.truncated ? "Outline (160+)" : "Outline");
-                        gtk_widget_set_visible(outline, true);
-                        if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(outline)))
-                            show_outline(true);
-                    }
-                }
-            });
+            [this](Source file) { loaded(std::move(file)); });
     }
     bool key(guint key, GdkModifierType mod) {
         bool ctrl = mod & GDK_CONTROL_MASK, alt = mod & GDK_ALT_MASK, shift = mod & GDK_SHIFT_MASK;
@@ -501,31 +660,32 @@ struct Preview {
                 gtk_widget_grab_focus(view);
             } else if (gtk_widget_get_visible(outline_panel)) {
                 gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(outline), false);
-                gtk_widget_grab_focus(view);
+                gtk_widget_grab_focus(gtk_widget_get_visible(render_scroll) ? render_scroll : view);
             } else
                 gtk_window_close(GTK_WINDOW(window));
         } else if (ctrl && key == GDK_KEY_r && approved) {
             if (gtk_widget_get_sensitive(read))
                 load();
-        } else if (data.image) {
-            if (key == GDK_KEY_0)
-                scale(0);
-            else if (key == GDK_KEY_plus || key == GDK_KEY_equal)
-                scale(zoom ? zoom * 1.25 : 1);
-            else if (key == GDK_KEY_minus)
-                scale(zoom ? zoom / 1.25 : .8);
-            else
-                return false;
-        } else if (data.offsets.empty())
+        } else if (data.image)
+            return image_view.key(key, mod);
+        else if (data.offsets.empty())
             return false;
-        else if (ctrl && key == GDK_KEY_f)
+        else if (ctrl && shift && key == GDK_KEY_m && gtk_widget_get_visible(rendered)) {
+            auto *toggle = GTK_TOGGLE_BUTTON(rendered);
+            gtk_toggle_button_set_active(toggle, !gtk_toggle_button_get_active(toggle));
+        } else if (ctrl && key == GDK_KEY_f) {
+            source_mode();
             show_find();
-        else if (ctrl && key == GDK_KEY_g)
+        } else if (ctrl && key == GDK_KEY_g) {
+            source_mode();
             gtk_widget_grab_focus(go);
-        else if (alt && key == GDK_KEY_o && gtk_widget_get_visible(outline)) {
+            gtk_editable_select_region(GTK_EDITABLE(go), 0, -1);
+        } else if (alt && key == GDK_KEY_o && gtk_widget_get_visible(outline)) {
             auto *toggle = GTK_TOGGLE_BUTTON(outline);
             gtk_toggle_button_set_active(toggle, !gtk_toggle_button_get_active(toggle));
-        } else if (alt && key == GDK_KEY_c)
+        } else if (gtk_widget_get_visible(render_scroll))
+            return false;
+        else if (alt && key == GDK_KEY_c)
             copy(true);
         else if (alt && key == GDK_KEY_l)
             copy(false);
@@ -565,6 +725,18 @@ struct Preview {
         gtk_label_set_selectable(GTK_LABEL(label), true);
         gtk_label_set_wrap(GTK_LABEL(label), true);
         gtk_label_set_wrap_mode(GTK_LABEL(label), PANGO_WRAP_CHAR);
+        wrap = add(row, gtk_toggle_button_new_with_label("Wrap"));
+        gtk_widget_set_visible(wrap, false);
+        gtk_widget_set_tooltip_text(wrap, "Wrap long source lines and hide line numbers");
+        g_signal_connect(wrap, "toggled", G_CALLBACK(+[](GtkToggleButton *toggle, Preview *s) {
+                             s->wrap_lines(gtk_toggle_button_get_active(toggle));
+                         }),
+                         this);
+        rendered = add(row, gtk_toggle_button_new_with_label("Rendered"));
+        gtk_widget_set_visible(rendered, false);
+        gtk_widget_set_tooltip_text(rendered, "Read formatted Markdown   Ctrl+Shift+M");
+        g_signal_connect(rendered, "toggled",
+                         G_CALLBACK(+[](GtkToggleButton *, Preview *s) { s->show_markdown(); }), this);
         outline = add(row, gtk_toggle_button_new_with_label("Outline"));
         gtk_widget_set_visible(outline, false);
         gtk_widget_set_tooltip_text(outline, "Show document headings and symbols   Alt+O");
@@ -573,6 +745,9 @@ struct Preview {
                          }),
                          this);
         button(row, "Copy path", [this] { clip(path); });
+        render_copy = button(row, "Copy text", [this] { clip(data.text); });
+        gtk_widget_set_visible(render_copy, false);
+        gtk_widget_set_tooltip_text(render_copy, "Copy the full source text");
         read = button(row, "Read local file", [this] { load(); });
         tools = add(root, box());
         gtk_widget_set_visible(tools, false);
@@ -589,7 +764,8 @@ struct Preview {
         bar = add(root, box());
         gtk_widget_set_visible(bar, false);
         find = entry(bar, "Find text");
-        gtk_entry_set_max_length(GTK_ENTRY(find), 256);
+        gtk_entry_set_max_length(GTK_ENTRY(find), 257);
+        matches = add(bar, gtk_label_new(nullptr));
         match_case = add(bar, gtk_check_button_new_with_label("Match case"));
         gtk_check_button_set_active(GTK_CHECK_BUTTON(match_case), true);
         word = add(bar, gtk_check_button_new_with_label("Whole words"));
@@ -597,14 +773,22 @@ struct Preview {
             g_signal_connect(control, control == find ? "changed" : "toggled",
                              G_CALLBACK(+[](GtkWidget *, Preview *s) { s->search(); }), this);
         g_signal_connect(find, "activate", G_CALLBACK(+[](GtkEntry *, Preview *s) { s->step(1); }), this);
-        button(bar, "Prev", [this] { step(-1); });
-        button(bar, "Next", [this] { step(1); });
-        zoom_bar = add(root, box());
-        gtk_widget_set_visible(zoom_bar, false);
-        button(zoom_bar, "Fit", [this] { scale(0); });
-        for (int percent : {25, 50, 100, 200, 400})
-            button(zoom_bar, (to_string(percent) + "%").c_str(), [this, percent] { scale(percent * .01); });
-        message = add(root, gtk_label_new("Check the local path above before reading this file."));
+        prev = button(bar, "Prev", [this] { step(-1); });
+        next = button(bar, "Next", [this] { step(1); });
+        match_count("");
+        image_view.build([this](const string &s) { status(s); });
+        add(root, image_view.tools);
+        gtk_widget_set_visible(image_view.tools, false);
+        notice = add(root, gtk_label_new(nullptr));
+        gtk_widget_add_css_class(notice, "warning");
+        gtk_label_set_wrap(GTK_LABEL(notice), true);
+        gtk_widget_set_visible(notice, false);
+        auto *info = add(root, box());
+        message = add(info, gtk_label_new("Check the local path above before reading this file."), true);
+        gtk_label_set_xalign(GTK_LABEL(message), 0);
+        details = add(info, gtk_label_new(nullptr));
+        gtk_widget_add_css_class(details, "dim-label");
+        gtk_widget_set_tooltip_text(details, "Type, displayed size and logical lines");
         gtk_label_set_wrap(GTK_LABEL(message), true);
         gtk_label_set_wrap_mode(GTK_LABEL(message), PANGO_WRAP_WORD_CHAR);
         auto *body = add(root, box());
@@ -619,10 +803,13 @@ struct Preview {
         // selection without revealing it when focus is in an entry.
         text_scroll = add(body, gtk_scrolled_window_new(), true);
         gtk_widget_set_vexpand(text_scroll, true);
-        scroll = add(body, gtk_scrolled_window_new(), true);
-        gtk_widget_set_visible(scroll, false);
-        gtk_widget_set_vexpand(scroll, true);
-        picture = gtk_picture_new();
+        render_scroll = add(body, gtk_scrolled_window_new(), true);
+        gtk_widget_set_visible(render_scroll, false);
+        gtk_widget_set_vexpand(render_scroll, true);
+        gtk_widget_set_focusable(render_scroll, true);
+        add(body, image_view.scroll, true);
+        gtk_widget_set_visible(image_view.scroll, false);
+        gtk_widget_set_vexpand(image_view.scroll, true);
         gtk_source_init();
         view = gtk_source_view_new();
         gtk_source_view_set_show_line_numbers(GTK_SOURCE_VIEW(view), true);
@@ -639,7 +826,7 @@ struct Preview {
             gtk_source_buffer_set_style_scheme(GTK_SOURCE_BUFFER(buffer), dark);
         gtk_text_view_set_editable(GTK_TEXT_VIEW(view), false);
         gtk_text_view_set_monospace(GTK_TEXT_VIEW(view), true);
-        gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
+        gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_NONE);
         // Excerpt collections and Git actions can reopen a path without
         // the project handle. Keep them in ordinary local previews only.
         if (!project)
@@ -647,7 +834,6 @@ struct Preview {
                            parent, path, view, [this] { return selection(); },
                            [this](const string &text) { status(text); }));
         gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(text_scroll), view);
-        gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), picture);
         auto *click = gtk_gesture_click_new();
         g_signal_connect(
             click, "released", G_CALLBACK(+[](GtkGestureClick *, int n, double, double, Preview *s) {
@@ -666,37 +852,6 @@ struct Preview {
                                         Preview *s) -> gboolean { return s->key(k, m); }),
                          this);
         gtk_widget_add_controller(window, keys);
-        auto *drag = gtk_gesture_drag_new();
-        g_signal_connect(drag, "drag-begin", G_CALLBACK(+[](GtkGestureDrag *, double, double, Preview *s) {
-                             s->drag_x = gtk_adjustment_get_value(
-                                 gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(s->scroll)));
-                             s->drag_y = gtk_adjustment_get_value(
-                                 gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(s->scroll)));
-                         }),
-                         this);
-        g_signal_connect(
-            drag, "drag-update", G_CALLBACK(+[](GtkGestureDrag *, double x, double y, Preview *s) {
-                gtk_adjustment_set_value(gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(s->scroll)),
-                                         s->drag_x - x);
-                gtk_adjustment_set_value(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(s->scroll)),
-                                         s->drag_y - y);
-            }),
-            this);
-        gtk_widget_add_controller(picture, GTK_EVENT_CONTROLLER(drag));
-        auto *wheel = gtk_event_controller_scroll_new(GTK_EVENT_CONTROLLER_SCROLL_VERTICAL);
-        gtk_event_controller_set_propagation_phase(wheel, GTK_PHASE_CAPTURE);
-        g_signal_connect(
-            wheel, "scroll",
-            G_CALLBACK(+[](GtkEventControllerScroll *c, double, double y, Preview *s) -> gboolean {
-                if (!(gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(c)) &
-                      GDK_CONTROL_MASK) ||
-                    !s->data.image)
-                    return false;
-                s->key(y < 0 ? GDK_KEY_plus : GDK_KEY_minus, GDK_CONTROL_MASK);
-                return true;
-            }),
-            this);
-        gtk_widget_add_controller(scroll, wheel);
         gtk_window_present(GTK_WINDOW(window));
         if (!confirm)
             load();

@@ -171,8 +171,12 @@ void check_find(GtkWindow *parent, const string &path) {
     auto *focus = gtk_window_get_focus(GTK_WINDOW(p.window));
     auto *query = GTK_EDITABLE(gtk_widget_get_ancestor(focus, GTK_TYPE_ENTRY));
     assert(query);
+    auto *prev = find(p.window, GTK_TYPE_BUTTON, "Prev");
+    auto *next = find(p.window, GTK_TYPE_BUTTON, "Next");
+    assert(prev && next);
     gtk_editable_set_text(query, "a");
     p.expect("1 / 7");
+    assert(gtk_widget_get_sensitive(prev) && gtk_widget_get_sensitive(next));
     assert(tagged(current, 1, 2) && tagged(match, 2, 0) && !tagged(match, 2, 1));
     assert(tagged(match, 3, 3) && !tagged(current, 3, 3));
     press('w', GDK_ALT_MASK);
@@ -190,6 +194,7 @@ void check_find(GtkWindow *parent, const string &path) {
     assert(tagged(current, 3, 3) && gtk_text_buffer_get_has_selection(p.buffer));
     press('c', GDK_ALT_MASK);
     assert(copied(p.view) == path + ":3:4");
+    p.expect("8 / 8");
     press('l', GDK_ALT_MASK);
     assert(copied(p.view) == "中文 a");
     press(GDK_KEY_Escape);
@@ -203,6 +208,7 @@ void check_find(GtkWindow *parent, const string &path) {
     assert(!tagged(match, 1, 2) && tagged(current, 2, 2));
     gtk_editable_set_text(query, "absent");
     p.expect("No matches");
+    assert(!gtk_widget_get_sensitive(prev) && !gtk_widget_get_sensitive(next));
     clear();
     gtk_editable_set_text(query, "a");
     ofstream(path) << string(5000, 'a');
@@ -210,8 +216,87 @@ void check_find(GtkWindow *parent, const string &path) {
     p.expect("/ 4096+");
     press(GDK_KEY_End, GDK_CONTROL_MASK);
     assert(tagged(match, 1, 0) && tagged(current, 1, 4095) && !tagged(match, 1, 4096));
+    auto *toggle = find(p.window, GTK_TYPE_TOGGLE_BUTTON, "Wrap");
+    assert(toggle && gtk_widget_get_visible(toggle));
+    assert(!gtk_widget_get_visible(find(p.window, GTK_TYPE_TOGGLE_BUTTON, "Rendered")));
+    auto *view = GTK_TEXT_VIEW(p.view);
+    auto visible = [&] {
+        auto it = p.line(1);
+        gtk_text_iter_set_line_offset(&it, 4095);
+        GdkRectangle cell, viewport;
+        gtk_text_view_get_iter_location(view, &it, &cell);
+        gtk_text_view_get_visible_rect(view, &viewport);
+        bool wrapped = gtk_text_view_get_wrap_mode(view) == GTK_WRAP_WORD_CHAR;
+        return (wrapped ? viewport.y > 0 : viewport.x > 0) &&
+               gdk_rectangle_intersect(&cell, &viewport, nullptr);
+    };
+    assert(gtk_text_view_get_wrap_mode(view) == GTK_WRAP_NONE);
+    wait_for(visible, "far right result");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(toggle), true);
+    assert(gtk_text_view_get_wrap_mode(view) == GTK_WRAP_WORD_CHAR);
+    assert(!gtk_source_view_get_show_line_numbers(GTK_SOURCE_VIEW(view)));
+    wait_for(visible, "wrapped result");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(toggle), false);
+    assert(gtk_source_view_get_show_line_numbers(GTK_SOURCE_VIEW(view)));
+    wait_for(visible, "unwrapped result");
+    assert(tagged(current, 1, 4095) && gtk_text_buffer_get_has_selection(p.buffer));
+    gtk_editable_set_text(query, string(257, 'a').c_str());
+    p.expect("at most 256");
+    clear();
+    assert(!gtk_widget_get_sensitive(next));
+    gtk_editable_set_text(query, "a\na");
+    p.expect("at most 256");
+    clear();
+    gtk_editable_set_text(query, string(256, 'a').c_str());
+    assert(gtk_widget_get_sensitive(next) && tagged(match, 1, 0));
     gtk_editable_set_text(query, "");
     clear();
+    assert(!gtk_widget_get_sensitive(prev) && !gtk_widget_get_sensitive(next));
+    p.close();
+}
+
+void check_reload(GtkWindow *parent, const string &path) {
+    ofstream(path) << "甲\n乙\n";
+    Preview p(parent, path);
+    p.expect("8 B");
+    p.expect("3 lines");
+    auto *go = GTK_EDITABLE(find(p.window, GTK_TYPE_ENTRY));
+    auto *wrap = GTK_TOGGLE_BUTTON(find(p.window, GTK_TYPE_TOGGLE_BUTTON, "Wrap"));
+    auto *reload = find(p.window, GTK_TYPE_BUTTON, "Reload");
+    assert(go && wrap && reload);
+    auto fresh = [&] {
+        g_signal_emit_by_name(reload, "clicked");
+        wait_for([&] { return gtk_widget_get_sensitive(reload); }, "reload finished");
+    };
+    auto jump = [&](const char *pos) {
+        gtk_editable_set_text(go, pos);
+        g_signal_emit_by_name(go, "activate");
+    };
+    jump("4");
+    p.expect("from 1 to 3");
+    jump("1-2");
+    p.expect("Line 1-2");
+    gtk_toggle_button_set_active(wrap, true);
+    auto a = p.line(1), b = p.line(2);
+    gtk_text_buffer_select_range(p.buffer, &a, &b);
+    fresh();
+    assert(gtk_toggle_button_get_active(wrap));
+    assert(gtk_text_buffer_get_selection_bounds(p.buffer, &a, &b));
+    assert(gtk_text_iter_get_offset(&a) == 0 && gtk_text_iter_get_offset(&b) == 2);
+    assert(string(gtk_editable_get_text(go)) == "1-2");
+    fs::rename(path, path + ".bak");
+    fresh();
+    auto *notice = find(p.window, GTK_TYPE_LABEL, "Showing the last preview");
+    assert(notice && gtk_widget_get_visible(notice));
+    jump("2");
+    p.expect("Line 2");
+    assert(gtk_widget_get_visible(notice));
+    ofstream(path) << string(1024, 'x');
+    fresh();
+    assert(!gtk_widget_get_visible(notice));
+    p.expect("1.0 KiB");
+    assert(!gtk_text_buffer_get_has_selection(p.buffer));
+    assert(gtk_toggle_button_get_active(wrap));
     p.close();
 }
 
@@ -229,6 +314,7 @@ void exercise(const fs::path &root) {
     gtk_window_present(parent);
     excerpt::focus(parent, one);
     check_find(parent, root / "find.py");
+    check_reload(parent, root / "reload.txt");
     ui::copy(one, "unchanged");
 
     // A selection can move to the right offset yet remain outside the
@@ -338,6 +424,7 @@ void exercise(const fs::path &root) {
     excerpt::focus(parent, two);
     a.click("Markdown  w", "original non-private pane");
     Preview c(parent, empty);
+    c.expect("Empty file");
     c.click("Links  l", "No excerpts collected");
     assert(copied(one) == "unchanged" && !find(c.popup(), GTK_TYPE_LABEL, "A file.cpp"));
     gtk_menu_button_popdown(c.menu);
