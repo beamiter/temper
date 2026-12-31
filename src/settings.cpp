@@ -194,6 +194,11 @@ void Window::settings() {
     auto *footer = add(box, row(8));
     add(footer, button("Copy config path", [this, box] { copy(box, launch.config); }, launch.config.c_str()));
     auto *error = add(footer, expand(label("", "bad")));
+    for (auto *entry : colors)
+        g_signal_connect_object(entry, "changed", G_CALLBACK(+[](GtkEditable *, GtkLabel *message) {
+                                    gtk_label_set_text(message, "");
+                                }),
+                                error, G_CONNECT_DEFAULT);
     add(footer, button("Cancel", [d] { gtk_window_destroy(d); }));
     auto apply_changes = [this, d, error, edits = std::move(f.edits)] {
         Config next = cfg;

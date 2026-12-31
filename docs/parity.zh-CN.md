@@ -49,6 +49,8 @@
 
 ```sh
 xvfb-run -a python3 tests/live/private_history.py build/temper
+# 设置测试使用 Debian 13 默认字体、Python 3.11+、xdotool 与 ImageMagick
+xvfb-run -a -s '-screen 0 1280x720x24' python3 tests/live/settings.py build/temper
 xvfb-run -a -s '-screen 0 1420x850x24' python3 tests/live/file_paths.py build/temper
 xvfb-run -a -s '-screen 0 1420x850x24' python3 tests/live/saved_windows.py build/temper
 xvfb-run -a -s '-screen 0 1420x850x24' python3 tests/live/private_duplicate.py build/temper

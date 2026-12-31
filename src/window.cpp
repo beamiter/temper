@@ -359,7 +359,9 @@ void Window::apply() {
         for (auto &p : t->panes) {
             p->term->apply(cfg);
             apply_block_density(p->list, cfg.block_compact);
-            gtk_widget_queue_draw(gtk_paned_get_end_child(GTK_PANED(p->divider)));
+            // GTK caches the background canvas separately from the VTE overlay.
+            auto *surface = GTK_OVERLAY(gtk_paned_get_end_child(GTK_PANED(p->divider)));
+            gtk_widget_queue_draw(gtk_overlay_get_child(surface));
         }
     gtk_widget_queue_draw(wall);
     refresh_tabs();
