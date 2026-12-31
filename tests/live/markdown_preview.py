@@ -2,7 +2,7 @@
 """Check Markdown source and rendered views in real GTK on private X11.
 
 xvfb-run -a -s '-screen 0 1420x850x24' python3 -B tests/live/markdown_preview.py build/temper [--screenshots DIR]
-Requires Bash, xdotool and python3-tk. PNGs also require ImageMagick.
+Requires Bash, xdotool, python3-tk and ImageMagick.
 """
 import argparse
 import os
@@ -58,7 +58,6 @@ UPDATED_CODE = CODE.replace('下一班船', '下一班船  (CR\r / RTL\u202e)').
 UPDATED = GUIDE.replace('Morning ferries', 'Weekday ferries').replace(CODE, UPDATED_CODE)
 TOGGLE = 'ctrl+shift+m'
 # Coordinates in the 1010 by 790 preview at 1× scale.
-COPY_CODE = (928, 625)
 COPY_TEXT = (883, 30)
 
 
@@ -95,6 +94,16 @@ def exercise(proc, reader, home, guide, shots):
             xdo('mousemove', 1, 1)
             time.sleep(.3)
             sp.run(['import', '-window', preview, shots / (name + '.png')], check=True, timeout=12)
+
+    def code_button():
+        # Font metrics affect every line and table row above the code. Sample
+        # the blank part of .md-code-bar, then click the button on that row.
+        stripe = sp.check_output(['import', '-window', preview, '-crop', '1x790+800+0',
+                                  '-depth', '8', 'rgb:-'], timeout=12)
+        bar = bytes.fromhex('223043')
+        rows = [i // 3 for i in range(0, len(stripe), 3) if stripe[i:i+3] == bar]
+        assert len(rows) >= 20, f'expected a visible code toolbar, got {len(rows)} pixels'
+        return (928, rows[len(rows) // 2])
 
     def clip(action, expected=None):
         marker = 'clipboard untouched'
@@ -153,7 +162,7 @@ def exercise(proc, reader, home, guide, shots):
     shot('02-rendered')
     clip('alt+c')
     clip('alt+l')
-    clip(COPY_CODE, CODE)
+    clip(code_button(), CODE)
     clip(COPY_TEXT, GUIDE)
     assert guide.read_bytes() == GUIDE.replace('\n', '\r\n').encode()
     print('PASS original source, rendered controls, exact code and complete Markdown copy', flush=True)
@@ -192,7 +201,8 @@ def exercise(proc, reader, home, guide, shots):
     time.sleep(.55)
     shot('05-reloaded')
     clip('alt+c')
-    clip(COPY_CODE, displayed(UPDATED_CODE))
+    last_button = code_button()
+    clip(last_button, displayed(UPDATED_CODE))
     clip(COPY_TEXT, displayed(UPDATED))
     find('Last ferry')
     check_match(UPDATED, 'Last ferry')
@@ -204,7 +214,7 @@ def exercise(proc, reader, home, guide, shots):
     shot('06-unavailable')
     key(TOGGLE)
     check_match(UPDATED, 'Last ferry')
-    clip(COPY_CODE)  # A failed read retires the rendered card, keeping the source snapshot.
+    clip(last_button)  # A failed read retires the rendered card, keeping the source snapshot.
     key('Escape')
     wait(lambda: sp.run(['xdotool', 'search', '--onlyvisible', '--all', '--pid', str(proc.pid), '--name',
                          '^Local source preview$'], stdout=sp.DEVNULL, timeout=5).returncode == 1,
