@@ -1,3 +1,4 @@
+#include "task_history.hpp"
 #include "tasks.hpp"
 
 #include <cassert>
@@ -207,7 +208,31 @@ void exercise(const fs::path &home) {
         auto *validate = find(queue, GTK_TYPE_BUTTON, "Validate");
         assert(validate && !gtk_widget_get_visible(validate));
     };
+    auto saved_records = [&] { return temper::task_history::list(cwd.string()); };
+    auto save_record = [&] {
+        click(queue, "Save result…");
+        click(dialog(queue, "Save task result"), "Save result");
+        until([&] { return find(queue, GTK_TYPE_LABEL, "Saved in History"); }, "save record");
+        auto entries = saved_records();
+        assert(entries.size() == 1);
+        return entries.front();
+    };
+    assert(saved_records().empty());
+    click(queue, "Save result…");
+    click(dialog(queue, "Save task result"), "Cancel");
+    assert(saved_records().empty());
+    auto verified = save_record();
+    assert(verified.isolated && verified.phase == temper::TaskPhase::Passed &&
+           verified.check == temper::TaskCheck::Passed && verified.attempts == 2);
+    assert(verified.root == repo && verified.base == base && verified.branch == branch &&
+           verified.path == tree);
+    assert(verified.accepted.empty() && verified.fingerprint.size() == 64);
     record("Complete", "Completed");
+    assert(saved_records().front() == verified);
+    auto completed = save_record();
+    assert(completed.id == verified.id && completed.saved > verified.saved);
+    assert(completed.accepted == verified.fingerprint);
+    assert(temper::task_history::list(repo.string()).empty());
     click(queue, "Hide");
     click(queue, "Hidden tasks (1)");
     click(queue, "Restore");
@@ -235,6 +260,40 @@ void exercise(const fs::path &home) {
     // carry the old job's approval, verification or execution subdirectory.
     opened.clear();
     queue = new_queue();
+    assert(saved_records().front() == completed);
+    click(queue, "History");
+    auto *history = dialog(queue, "Task history");
+    until([&] { return find(history, GTK_TYPE_LABEL, "Isolated edit"); }, "saved history");
+    for (auto *forbidden : {"Start queue", "Validate", "Context", "Review", "Approve for queue"})
+        assert(!find(history, GTK_TYPE_BUTTON, forbidden));
+    click(history, "Changes");
+    until(
+        [&] {
+            auto *windows = gtk_window_get_toplevels();
+            for (guint i = 0; i < g_list_model_get_n_items(windows); ++i) {
+                g_autoptr(GtkWindow) w = GTK_WINDOW(g_list_model_get_item(windows, i));
+                if (gtk_window_get_transient_for(w) == GTK_WINDOW(history) &&
+                    !g_strcmp0(gtk_window_get_title(w), "Task changes"))
+                    return true;
+            }
+            return false;
+        },
+        "open saved changes");
+    changes = dialog(history, "Task changes");
+    until([&] { return find(changes, GTK_TYPE_LABEL, "Changed since recorded review"); }, "drift since save");
+    assert(!find(changes, GTK_TYPE_BUTTON, "Complete") &&
+           !find(changes, GTK_TYPE_BUTTON, "Accept reviewed work"));
+    assert(preview(changes).find("+different") != string::npos);
+    gtk_window_destroy(GTK_WINDOW(changes));
+    click(history, "Delete");
+    click(dialog(history, "Delete task result"), "Cancel");
+    assert(saved_records().front() == completed);
+    click(history, "Delete");
+    click(dialog(history, "Delete task result"), "Delete result");
+    until([&] { return find(history, GTK_TYPE_LABEL, "No saved results"); }, "delete history");
+    assert(saved_records().empty());
+    gtk_window_destroy(GTK_WINDOW(history));
+    assert(git(tree, {"rev-parse", "HEAD"}) == committed);
     click(queue, "Worktrees");
     auto *retained = dialog(queue, "Task worktrees");
     until([&] { return find(retained, GTK_TYPE_LABEL, branch); }, "retained task branch");

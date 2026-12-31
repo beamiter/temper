@@ -3,6 +3,7 @@
 
 xvfb-run -a -s '-screen 0 1420x850x24' python3 tests/live/task_ui.py build/temper
 
+Use --daemon /path/to/jcompaniond to check the offline Eva materials preview.
 Requires Git, make, xdotool and python3-tk. Use --screenshots DIR with ImageMagick.
 """
 import argparse
@@ -104,7 +105,7 @@ def exercise(proc, home, repo, env, shots, reader):
         return win
 
     def close_context():
-        assert not find("Eva"), "Capturing local evidence opened Eva"
+        assert not find("^Ask Eva$"), "Capturing local evidence opened Eva"
         key("Escape")
         wait(lambda: not find("^Task context$"), "Context did not close")
         assert not any((home / "data/temper/materials").glob("*")), "Local draft was saved"
@@ -112,7 +113,18 @@ def exercise(proc, home, repo, env, shots, reader):
     main = window("Temper")
     xdo("windowsize", "--sync", main, 1250, 800)
     wait((home / "ready").exists, "Bash startup")
-    time.sleep(.4)
+    if "EVA_COMPANION_SOCKET" in env:
+        time.sleep(1.5)
+        key("F6")
+        project = window("^Eva project$")
+        xdo("type", "--clearmodifiers", "--delay", 18, "--", "inventory-demo")
+        shot(project, "00-project")
+        key("Return")
+        wait(lambda: not find("^Eva project$"), "Project not assigned")
+        focus(main)
+        time.sleep(.55)
+    else:
+        time.sleep(.4)
     key("ctrl+alt+shift+g")
     queue = window("^Agent Workspace")
     click(queue, 122, 134)
@@ -178,6 +190,33 @@ def exercise(proc, home, repo, env, shots, reader):
     assert diff.splitlines()[:3] == log.splitlines()[:3]
     key("ctrl+End")
     shot(draft, "03b-context")
+    if "EVA_COMPANION_SOCKET" in env:
+        assert not find("^Ask Eva$")
+        click(draft, -98, -32)
+        ask = window("^Ask Eva$")
+        time.sleep(.7)
+        shot(ask, "03c-materials")
+        print("PASS local context copied to Ask Eva", flush=True)
+        assert copied(ask, goal, 100, 158) == goal
+        question = "Does this patch preserve the reserve?"
+        click(ask, 180, 500)
+        xdo("type", "--clearmodifiers", "--delay", 18, "--", question)
+        shot(ask, "03d-question")
+        assert copied(ask, question, 180, 500) == question
+        click(ask, 558, 587)  # Review materials. Do not click Prepare or Send.
+        shot(ask, "03e-local-review")
+        full = copied(ask, "Captured task diff", 250, 210)
+        assert "Question\n" + question in full and "Project   inventory-demo" in full
+        assert "Goal\n" + goal in full and "1.  Validation log · Check 2" in full
+        assert "2.  Captured task diff" in full and log in full and full.endswith(diff)
+        key("ctrl+End")
+        shot(ask, "03f-reviewed-diff")
+        key("Escape")
+        wait(lambda: not find("^Ask Eva$"), "Ask Eva did not close")
+        focus(draft)
+        assert copied(draft, "Validation log", 300, 455) == log
+        assert copied(draft, "Snapshot", 300, 635) == diff
+        print("PASS the local Eva preview exactly matched the goal, log and patch", flush=True)
     close_context()
     (repo / "inventory.cfg").write_text(NEW)
     counts(2)
@@ -224,7 +263,7 @@ OLD = "[inventory]\nrestock_threshold=3\nreserve=2\n"
 NEW = OLD.replace("threshold=3", "threshold=8")
 
 
-def run(binary, home, shots):
+def run(binary, home, shots, daemon):
     repo = home / "warehouse"
     repo.mkdir()
     (home / "runtime").mkdir(mode=0o700)
@@ -232,10 +271,11 @@ def run(binary, home, shots):
     (home / "config/gtk-4.0").mkdir()
     (home / "config/gtk-4.0/settings.ini").write_text("[Settings]\ngtk-enable-animations=false\n")
     (home / ".bashrc").write_text('unset HISTFILE\nPS1="demo $ "\ntouch "$HOME/ready"\n')
+    enabled = 'true' if daemon else 'false'
     (home / "config/temper/config.toml").write_text(
         'shell = "/bin/bash"\nshow_welcome_on_startup = false\nworkspace_wallpaper = false\n'
-        'wallpaper_animation = false\nnotify_long_blocks = false\nai_enabled = false\n'
-        'eva_companion_enabled = false\n')
+        f'wallpaper_animation = false\nnotify_long_blocks = false\nai_enabled = {enabled}\n'
+        f'eva_companion_enabled = {enabled}\n[keybindings]\neva_project = "F6"\n')
     env = {k: os.environ[k] for k in ("DISPLAY", "XAUTHORITY", "PATH", "LD_LIBRARY_PATH", "XDG_DATA_DIRS")
            if k in os.environ}
     env.update(HOME=str(home), PWD=str(repo), SHELL="/bin/bash", LC_ALL="C.UTF-8", GTK_A11Y="none",
@@ -262,13 +302,42 @@ def run(binary, home, shots):
     git("add", "--", "inventory.cfg", "Makefile")
     git("commit", "-qm", "Initial inventory settings")
     initial = git("rev-parse", "HEAD"), git("worktree", "list", "--porcelain")
+    if not daemon:
+        application(binary, home, repo, env, shots)
+        assert initial == (git("rev-parse", "HEAD"), git("worktree", "list", "--porcelain"))
+        assert git("status", "--porcelain") == " M inventory.cfg\n"
+        return
+    sock = home / "runtime/eva.sock"
+    env.update(EVA_COMPANION_SOCKET=str(sock), XDG_SESSION_ID="test-temper-task-eva",
+               JTERM_WORKSPACE_STATE_DIR=str(home / "workspace"), TMPDIR=str(home))
+    server = sp.Popen([daemon, home / "profile"], env=env, cwd=home, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+    try:
+        for _ in range(140):
+            if sock.is_socket():
+                break
+            assert server.poll() is None, "Offline test coordinator exited"
+            time.sleep(.05)
+        assert sock.is_socket()
+        application(binary, home, repo, env, shots)
+        assert server.poll() is None
+        assert initial == (git("rev-parse", "HEAD"), git("worktree", "list", "--porcelain"))
+        assert git("status", "--porcelain") == " M inventory.cfg\n"
+    finally:
+        if server.poll() is None:
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except sp.TimeoutExpired:
+                server.kill()
+                server.wait()
+
+
+def application(binary, home, repo, env, shots):
     reader = tk.Tk()
     reader.withdraw()
     proc = sp.Popen([binary, "--no-restore", "--mode", "block"], cwd=repo, env=env)
     try:
         exercise(proc, home, repo, env, shots, reader)
-        assert initial == (git("rev-parse", "HEAD"), git("worktree", "list", "--porcelain"))
-        assert git("status", "--porcelain") == " M inventory.cfg\n"
     except Exception:
         if shots:
             sp.run(["import", "-window", "root", shots / "failure.png"], timeout=10)
@@ -288,6 +357,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--screenshots", type=Path)
+    parser.add_argument("--daemon", type=Path)
     args = parser.parse_args()
     if not __debug__ or "xvfb-run." not in os.environ.get("XAUTHORITY", ""):
         parser.error("Run using xvfb-run -a -s '-screen 0 1420x850x24' python3")
@@ -298,4 +368,5 @@ if __name__ == "__main__":
             parser.error("ImageMagick is required for --screenshots")
         args.screenshots.mkdir(mode=0o700, parents=True)
     with tempfile.TemporaryDirectory(prefix="task-review-") as tmp:
-        run(args.binary.resolve(strict=True), Path(tmp).resolve(), args.screenshots)
+        run(args.binary.resolve(strict=True), Path(tmp).resolve(), args.screenshots,
+            args.daemon.resolve(strict=True) if args.daemon else None)

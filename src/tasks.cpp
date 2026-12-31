@@ -3,6 +3,7 @@
 #include "file_access.hpp"
 #include "task_context.hpp"
 #include "task_evidence.hpp"
+#include "task_history.hpp"
 #include "task_review.hpp"
 #include "ui.hpp"
 
@@ -36,7 +37,8 @@ struct Job : TaskDraft {
     const string run = take(g_uuid_string_random());
     std::shared_ptr<materials::Packet> context = std::make_shared<materials::Packet>();
     task_evidence::Origin origin() const { return {name, run, attempts}; }
-    GtkWidget *materials{}, *add_log{};
+    GtkWidget *materials{}, *add_log{}, *save_result{};
+    int64_t saved = 0;
     task_review::Workspace workspace;
     string fingerprint, accepted;
     bool changed = false, succeeded = false, hidden = false;
@@ -130,6 +132,8 @@ struct Queue {
     std::shared_ptr<int> lifetime = std::make_shared<int>(0);
     string cwd;
     OpenTaskShell open_shell;
+    string directory_id;
+    GtkWidget *results{};
     std::weak_ptr<EvaChannel> channel;
     // Stop and a subsequent Start must not allow an old worker to launch a command.
     unsigned revision = 0;
@@ -155,6 +159,7 @@ struct Queue {
         gtk_button_set_label(GTK_BUTTON(history),
                              hidden ? "Back to tasks" : ("Hidden tasks (" + to_string(count) + ")").c_str());
         gtk_widget_set_sensitive(history, !current);
+        gtk_widget_set_sensitive(results, !current);
         gtk_widget_set_sensitive(start, !hidden && !current);
         for (auto &item : jobs) {
             auto &job = *item;
@@ -163,6 +168,7 @@ struct Queue {
             visible(job.actions, job.terminal());
             bool show_context = job.terminal() && !job.hidden && job.phase != Phase::Skipped;
             visible(job.materials, show_context);
+            visible(job.save_result, show_context);
             visible(job.add_log, show_context && !job.validation_log.bytes.empty() &&
                                      !job.validation_log.captured.empty());
             gtk_widget_set_sensitive(job.actions, !current);
@@ -526,6 +532,55 @@ struct Queue {
         gtk_widget_grab_focus(cancel);
     }
 
+    void save_outcome(Job &job) {
+        if (current || !job.terminal() || job.phase == Phase::Skipped || job.hidden)
+            return;
+        task_history::Record record;
+        record.id = job.run;
+        record.name = job.name;
+        record.phase = job.phase;
+        record.check = job.validation;
+        record.attempts = job.attempts;
+        record.changed = job.changed;
+        record.isolated = job.isolated;
+        record.base = job.workspace.base;
+        if (job.isolated) {
+            if (const auto &tree = job.workspace.tree; tree && !record.base.empty()) {
+                record.root = tree->root;
+                record.path = tree->path;
+                record.branch = tree->branch;
+            }
+        } else {
+            record.root = job.workspace.root;
+        }
+        record.fingerprint = job.fingerprint;
+        record.accepted = job.accepted;
+        record.directory_id = directory_id;
+        record.saved = job.saved;
+        try {
+            if (directory_id.empty() || task_history::directory_id(cwd) != directory_id)
+                return say("This queue's directory has changed. Result not saved.");
+            // A user may have deleted their copy in History. A new confirmation
+            // may create one again, but cannot overwrite a concurrent edit.
+            if (record.saved && std::ranges::none_of(task_history::list(cwd), [&](const auto &entry) {
+                    return entry.id == record.id;
+                }))
+                record.saved = 0;
+        } catch (const std::exception &e) {
+            return say(e.what());
+        }
+        task_history::confirm(
+            window, cwd, std::move(record),
+            [this, weak = std::weak_ptr(lifetime), id = job.identity](const task_history::Record &stored) {
+                if (weak.expired())
+                    return;
+                if (auto *item = find(id); item && item->run == stored.id) {
+                    item->saved = stored.saved;
+                    say("Saved in History · " + item->name);
+                }
+            });
+    }
+
     bool context(Job &job, materials::Item item = {}) {
         if (current || job.hidden || !job.terminal() || job.phase == Phase::Skipped)
             return false;
@@ -664,6 +719,11 @@ struct Queue {
                                    context(*job, task_evidence::validation(
                                                      job->origin(), log, job->validation, job->fingerprint));
                            }));
+        job->save_result = add(
+            job->actions,
+            button(
+                "Save result…", [this, job] { save_outcome(*job); },
+                "Review the outcome to keep in local history. Commands and output stay out of this record."));
         job->location = add(card, label("", "monospace"));
         gtk_label_set_selectable(GTK_LABEL(job->location), true);
         gtk_label_set_ellipsize(GTK_LABEL(job->location), PANGO_ELLIPSIZE_MIDDLE);
@@ -772,8 +832,29 @@ Queue *open_queue(GtkWindow *parent, string cwd, OpenTaskShell open = {}) {
     q->cwd = std::move(cwd);
     q->window = window;
     q->open_shell = std::move(open);
+    try {
+        q->directory_id = task_history::directory_id(q->cwd);
+    } catch (const std::exception &) {
+        // Opening an unsaved queue should not depend on history availability.
+    }
     auto *head = add(box, row());
     add(head, expand(label("Task queue", "title")));
+    q->results =
+        add(head,
+            button(
+                "History",
+                [q] {
+                    if (q->current)
+                        return;
+                    try {
+                        if (q->directory_id.empty() || task_history::directory_id(q->cwd) != q->directory_id)
+                            return q->say("Reopen the queue in the original directory to view its history.");
+                        task_history::browser(q->window, q->cwd);
+                    } catch (const std::exception &e) {
+                        q->say(e.what());
+                    }
+                },
+                "View results saved for this directory. Nothing runs from history."));
     q->history = add(head, button("Hidden tasks", [q] {
                          if (q->current)
                              return;
@@ -788,8 +869,7 @@ Queue *open_queue(GtkWindow *parent, string cwd, OpenTaskShell open = {}) {
     q->save = add(head, button("Save list", [q] { q->list_dialog(true); }));
     q->load = add(head, button("Load list", [q] { q->list_dialog(false); }));
     add(box, label(q->cwd, "monospace"));
-    add(box, label("Closing stops tasks and discards results. Created worktrees and branches are kept.",
-                   "caption"));
+    add(box, label("Closing stops tasks. Only saved results, worktrees and branches are kept.", "caption"));
     auto input = [box](const char *title, int count) {
         auto *entry = add(box, gtk_entry_new());
         gtk_entry_set_placeholder_text(GTK_ENTRY(entry), title);
