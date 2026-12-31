@@ -2,6 +2,7 @@
 #include "excerpt_ui.hpp"
 #include "file_access.hpp"
 #include "markdown_view.hpp"
+#include "preview_document.hpp"
 #include "preview_image.hpp"
 #include "preview_outline.hpp"
 #include "preview_position.hpp"
@@ -59,26 +60,61 @@ struct Source {
     Outline outline;
     markdown::Blocks blocks;
     bool highlight{};
+    string type;
+    unsigned page = 1, pages = 1;
+    bool truncated{};
+    bool literal_name{};
+    int table_rule_line = 0;
+    bool converted() const { return !type.empty(); }
 };
-Source read_source(const string &path, const ProjectRoot *project) {
+enum class Format { Source, Table, Json, Records, Pdf, Workbook, Publication };
+Format format_for(const string &path, bool exact_source) {
+    string ext = fold(fs::path(path).extension().string());
+    bool table = ext == ".csv" || ext == ".tsv" || ext == ".tab" || ext == ".psv";
+    bool json = ext == ".json" || ext == ".geojson" || ext == ".ipynb";
+    bool records = ext == ".log" || ext == ".srt" || ext == ".vtt" || ext == ".lrc" || ext == ".jsonl" ||
+                   ext == ".ndjson";
+    bool pdf = ext == ".pdf";
+    // Never fall back to notebook outputs, even for a reported source position.
+    if (pdf)
+        return Format::Pdf;
+    if (!ext.empty()) {
+        auto kind = document::office_kind(std::string_view(ext).substr(1));
+        if (kind != document::OfficeKind::None)
+            return kind == document::OfficeKind::Workbook ? Format::Workbook : Format::Publication;
+    }
+    if (exact_source && ext != ".ipynb")
+        return Format::Source;
+    return table ? Format::Table : json ? Format::Json : records ? Format::Records : Format::Source;
+}
+Source read_source(const string &path, const ProjectRoot *project, unsigned page, Format format) {
     Source result;
     auto fail = [&](const char *error) {
         result.error = error;
         return std::move(result);
     };
     string ext = fold(fs::path(path).extension().string());
-    if (ext == ".png" || ext == ".jpg" || ext == ".jpeg") {
+    bool raster = ext == ".png" || ext == ".jpg" || ext == ".jpeg";
+    bool pdf = format == Format::Pdf;
+    bool office = format == Format::Workbook || format == Format::Publication;
+    bool table = format == Format::Table, records = format == Format::Records;
+    bool converted = format != Format::Source;
+    if (raster || converted) {
         Fd ref{project ? project->pin(path) : lookup(path)};
         struct stat st{};
         if (fstat(ref.fd, &st) || !S_ISREG(st.st_mode))
             return fail("Choose a local regular file without symlinks.");
-        constexpr size_t limit = 4 * 1024 * 1024;
-        if (st.st_size > static_cast<off_t>(limit))
-            return fail("Image preview limit is 4 MiB.");
+        size_t limit = (pdf || office ? 64u : (table || records ? 16u : 4u)) * 1024 * 1024;
+        if (st.st_size < 0 || st.st_size > static_cast<off_t>(limit))
+            return fail(pdf                  ? "PDF preview limit is 64 MiB."
+                        : office             ? "Office and EPUB preview limit is 64 MiB."
+                        : (table || records) ? "Record preview limit is 16 MiB."
+                        : raster             ? "Image preview limit is 4 MiB."
+                                             : "Document preview limit is 4 MiB.");
         Fd file{open(("/proc/self/fd/" + to_string(ref.fd)).c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK)};
-        string input(limit + 1, 0);
+        string input(st.st_size + 1, 0);
         size_t size = 0;
-        while (size <= limit) {
+        while (size < input.size()) {
             auto n = read(file.fd, input.data() + size, input.size() - size);
             if (n < 0)
                 return fail("File could not be read.");
@@ -86,44 +122,68 @@ Source read_source(const string &path, const ProjectRoot *project) {
                 break;
             size += n;
         }
-        if (size > limit)
-            return fail("File exceeds preview limit.");
-        if (project) {
-            Fd current{project->pin(path)};
+        auto unchanged = [&] {
+            Fd current{project ? project->pin(path) : lookup(path)};
             struct stat after{};
-            if (fstat(current.fd, &after) || after.st_dev != st.st_dev || after.st_ino != st.st_ino)
-                return fail("The image changed. Reload the file and try again.");
-        }
+            return !fstat(current.fd, &after) && after.st_dev == st.st_dev && after.st_ino == st.st_ino &&
+                   after.st_size == st.st_size && after.st_mtim.tv_sec == st.st_mtim.tv_sec &&
+                   after.st_mtim.tv_nsec == st.st_mtim.tv_nsec;
+        };
+        if (size != size_t(st.st_size) || !unchanged())
+            return fail("The file changed. Reload it and try again.");
         input.resize(size);
-        auto *loader = gdk_pixbuf_loader_new_with_type(ext == ".png" ? "png" : "jpeg", nullptr);
-        if (!loader)
-            return fail("Image codec unavailable.");
-        bool valid = false;
-        g_signal_connect(loader, "size-prepared",
-                         G_CALLBACK(+[](GdkPixbufLoader *l, int w, int h, gpointer p) {
-                             if (w > 0 && h > 0 && w <= 4096 && h <= 4096 && w * h <= 4194304)
-                                 *static_cast<bool *>(p) = true;
-                             else
-                                 gdk_pixbuf_loader_set_size(l, 1, 1);
-                         }),
-                         &valid);
-        bool ok =
-            gdk_pixbuf_loader_write(loader, reinterpret_cast<const guchar *>(input.data()), size, nullptr);
-        if (gdk_pixbuf_loader_close(loader, nullptr) && ok && valid) {
-            auto *pix = gdk_pixbuf_loader_get_pixbuf(loader);
-            if (pix)
-                result.image.reset(GDK_PIXBUF(g_object_ref(pix)), g_object_unref);
+        if (converted) {
+            try {
+                auto kind = std::string_view(ext).substr(1);
+                auto doc = pdf      ? document::pdf(input, page)
+                           : office ? document::office(kind, input, page)
+                           : table  ? document::table(kind, input, page)
+                                    : document::records(kind, input, page);
+                if (!unchanged())
+                    return fail("The file changed during conversion. Try again.");
+                result.type = std::move(doc.label);
+                result.page = doc.number;
+                result.pages = doc.pages;
+                result.truncated = doc.truncated;
+                result.table_rule_line = doc.table_rule_line;
+                result.image = std::move(doc.image);
+                if (result.image)
+                    return result;
+                result.source = std::move(doc.text);
+            } catch (const std::exception &e) {
+                return fail(e.what());
+            }
+        } else {
+            auto *loader = gdk_pixbuf_loader_new_with_type(ext == ".png" ? "png" : "jpeg", nullptr);
+            if (!loader)
+                return fail("Image codec unavailable.");
+            bool valid = false;
+            g_signal_connect(loader, "size-prepared",
+                             G_CALLBACK(+[](GdkPixbufLoader *l, int w, int h, gpointer p) {
+                                 if (w > 0 && h > 0 && w <= 4096 && h <= 4096 && w * h <= 4194304)
+                                     *static_cast<bool *>(p) = true;
+                                 else
+                                     gdk_pixbuf_loader_set_size(l, 1, 1);
+                             }),
+                             &valid);
+            bool ok = gdk_pixbuf_loader_write(loader, reinterpret_cast<const guchar *>(input.data()), size,
+                                              nullptr);
+            if (gdk_pixbuf_loader_close(loader, nullptr) && ok && valid) {
+                auto *pix = gdk_pixbuf_loader_get_pixbuf(loader);
+                if (pix)
+                    result.image.reset(GDK_PIXBUF(g_object_ref(pix)), g_object_unref);
+            }
+            g_object_unref(loader);
+            if (!result.image)
+                return fail("Unsupported or oversized image (4 megapixels maximum).");
+            return result;
         }
-        g_object_unref(loader);
-        if (!result.image)
-            return fail("Unsupported or oversized image (4 megapixels maximum).");
-        return result;
-    }
-    try {
-        result.source = excerpt::read(path, project);
-    } catch (const std::exception &e) {
-        return fail(e.what());
-    }
+    } else
+        try {
+            result.source = excerpt::read(path, project);
+        } catch (const std::exception &e) {
+            return fail(e.what());
+        }
     int offset = 0;
     for (auto p = result.source.c_str(); *p; p = g_utf8_next_char(p)) {
         result.offsets.push_back(offset);
@@ -139,10 +199,32 @@ Source read_source(const string &path, const ProjectRoot *project) {
         }
     }
     result.offsets.push_back(offset);
-    result.outline = preview_outline(path, result.source);
-    if (markdown::supported(path) && !result.source.empty())
-        result.blocks = markdown::parse(result.source);
+    if (!converted) {
+        result.outline = preview_outline(path, result.source);
+        if (markdown::supported(path) && !result.source.empty())
+            result.blocks = markdown::parse(result.source);
+    }
     result.highlight = preview_can_highlight(result.text);
+    return result;
+}
+
+Source read_ambiguous(const string &literal, const string &fallback, Format format) {
+    // Only a missing leaf allows the fallback. In particular a directory,
+    // symlink, unreadable or oversized literal file must not redirect a read.
+    fs::path name(literal);
+    Fd dir{lookup(name.parent_path())};
+    struct stat st{};
+    if (dir.fd >= 0) {
+        if (fstatat(dir.fd, name.filename().c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            auto result = read_source(literal, nullptr, 1, Format::Source);
+            result.literal_name = true;
+            return result;
+        }
+        if (errno == ENOENT)
+            return read_source(fallback, nullptr, 1, format);
+    }
+    Source result;
+    result.error = "Cannot check the literal file. No fallback was opened.";
     return result;
 }
 
@@ -151,9 +233,14 @@ struct Preview {
         *tools{}, *outline{}, *outline_panel{}, *text_scroll{}, *rendered{}, *render_scroll{}, *copy_text{},
         *wrap{}, *notice{}, *details{}, *matches{}, *prev{}, *next{};
     GtkTextBuffer *buffer{};
-    string path, reported;
+    string path, reported, literal;
+    GtkWidget *path_label{};
     std::shared_ptr<const ProjectRoot> project;
-    bool approved = false;
+    GtkWidget *pager{}, *page_number{}, *page_count{}, *back{}, *forward{}, *where{};
+    bool approved = false, exact_source = false;
+    Format format = Format::Source;
+    unsigned requested = 1;
+    bool submit_after_load = false;
     int line = 1, last = 1, column = 0;
     Source data;
     PreviewImage image_view;
@@ -167,7 +254,9 @@ struct Preview {
 
     void describe() {
         auto *language = gtk_source_buffer_get_language(GTK_SOURCE_BUFFER(buffer));
-        string label = language ? gtk_source_language_get_name(language) : "Text";
+        string label = data.converted() ? data.type
+                       : language       ? gtk_source_language_get_name(language)
+                                        : "Text";
         size_t bytes = data.text.size();
         char size[32];
         if (bytes < 1024)
@@ -179,17 +268,20 @@ struct Preview {
         int lines = gtk_text_buffer_get_line_count(buffer);
         label += "   ·   " + string(size) + "   ·   " +
                  (data.text.empty() ? "Empty file" : to_string(lines) + (lines == 1 ? " line" : " lines"));
+        if (data.truncated)
+            label += "   ·   Truncated";
         gtk_label_set_text(GTK_LABEL(details), label.c_str());
     }
     void location() {
         auto value = line && !data.text.empty() ? position() : string();
         gtk_editable_set_text(GTK_EDITABLE(go), value.c_str());
-        status(line && !data.text.empty() ? "Line " + value : "");
+        status(line && !data.text.empty() ? (data.converted() ? "Page line " : "Line ") + value : "");
     }
     void status(const string &s) { gtk_label_set_text(GTK_LABEL(message), s.c_str()); }
     void clip(const string &s) {
         gdk_clipboard_set_text(gtk_widget_get_clipboard(window), s.c_str());
-        status("Copied");
+        if (literal.empty())
+            status("Copied"); // Keep both proposed paths visible until approval.
     }
     GtkTextIter at(int offset) {
         GtkTextIter it;
@@ -280,6 +372,10 @@ struct Preview {
         return excerpt::select(path, data.source, first, through);
     }
     void copy(bool location) {
+        if (!gtk_widget_get_sensitive(read))
+            return status("Wait for the current page to load.");
+        if (location && data.converted())
+            return status("Converted text has no source location.");
         auto [first, through] = range();
         int col = first == line && through == last ? column : 0;
         if (!first)
@@ -551,6 +647,29 @@ struct Preview {
         gtk_widget_set_visible(view, false);
         gtk_source_buffer_set_language(source, nullptr);
         gtk_text_buffer_set_text(buffer, data.text.c_str(), -1);
+        if (format == Format::Table || format == Format::Workbook) {
+            // The aligned table reserves two character cells for CJK. Avoid
+            // mixing Latin monospace with proportional CJK fallback glyphs.
+            GtkTextIter begin, end;
+            gtk_text_buffer_get_bounds(buffer, &begin, &end);
+            gtk_text_buffer_apply_tag_by_name(buffer, "table-font", &begin, &end);
+            // Some CJK fonts give box drawing the same advance as Han
+            // characters. The horizontal rule needs one Latin cell per
+            // dash, while each intersection must align with a vertical bar.
+            if (data.table_rule_line && gtk_text_buffer_get_line_count(buffer) >= data.table_rule_line) {
+                auto it = start(data.table_rule_line);
+                while (!gtk_text_iter_ends_line(&it)) {
+                    if (gtk_text_iter_get_char(&it) != 0x2500) {
+                        gtk_text_iter_forward_char(&it);
+                        continue;
+                    }
+                    auto first = it;
+                    while (gtk_text_iter_get_char(&it) == 0x2500)
+                        gtk_text_iter_forward_char(&it);
+                    gtk_text_buffer_apply_tag_by_name(buffer, "table-rule", &first, &it);
+                }
+            }
+        }
         if (data.highlight) {
             auto name = string(preview_language_hint(path));
             auto *manager = gtk_source_language_manager_get_default();
@@ -559,11 +678,12 @@ struct Preview {
                     source, gtk_source_language_manager_guess_language(manager, name.c_str(), nullptr));
         }
         gtk_widget_set_visible(view, true);
-        gtk_widget_grab_focus(view);
+        if (!editing_page())
+            gtk_widget_grab_focus(view);
         if (restore) {
             // A reported location can become valid on a later revision.
             // Revalidate it without scrolling past the reader's viewport.
-            if (project)
+            if (project && !data.converted())
                 jump(line ? position() : reported, false);
             else {
                 line = last = column = 0;
@@ -593,10 +713,66 @@ struct Preview {
             gtk_text_buffer_select_range(buffer, &a, &b);
         }
     }
+    bool editing_page() const {
+        auto *focus = gtk_window_get_focus(GTK_WINDOW(window));
+        return gtk_widget_get_visible(pager) && focus &&
+               (focus == page_number || gtk_widget_is_ancestor(focus, page_number));
+    }
+    bool awaiting_page_count() const {
+        return format != Format::Source && !data.converted() && !gtk_widget_get_sensitive(read);
+    }
+    void reset_page_number() {
+        auto number = to_string(requested);
+        if (number != gtk_editable_get_text(GTK_EDITABLE(page_number)))
+            gtk_editable_set_text(GTK_EDITABLE(page_number), number.c_str());
+    }
+    void refresh_pages(bool keep_draft = false) {
+        gtk_widget_set_visible(pager, data.pages > 1);
+        gtk_widget_set_sensitive(back, requested > 1);
+        gtk_widget_set_sensitive(forward, requested < data.pages);
+        // A slow read can finish in the middle of typing the next jump.
+        if (!keep_draft || !editing_page())
+            reset_page_number();
+        gtk_label_set_text(GTK_LABEL(page_count), ("/ " + to_string(data.pages)).c_str());
+    }
+    void turn(unsigned target) {
+        if (!target || target > data.pages)
+            return status("Choose a page from 1 to " + to_string(data.pages) + ".");
+        if (requested == target && !gtk_widget_get_visible(notice))
+            return refresh_pages();
+        requested = target;
+        refresh_pages();
+        if (gtk_widget_get_sensitive(read))
+            load();
+    }
+    void page_input() {
+        if (awaiting_page_count()) {
+            submit_after_load = editing_page();
+            return;
+        }
+        g_autofree char *raw = g_strdup(gtk_editable_get_text(GTK_EDITABLE(page_number)));
+        std::string_view input = g_strstrip(raw);
+        unsigned target{};
+        auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), target);
+        if (error != std::errc{} || end != input.data() + input.size() || !target || target > data.pages) {
+            gtk_editable_select_region(GTK_EDITABLE(page_number), 0, -1);
+            return turn(0);
+        }
+        gtk_widget_grab_focus(data.image                       ? image_view.scroll
+                              : gtk_widget_get_sensitive(view) ? view
+                                                               : text_scroll);
+        turn(target);
+    }
     void loaded(Source file) {
+        const bool submit = std::exchange(submit_after_load, false) && editing_page();
         gtk_widget_set_sensitive(read, true);
+        gtk_widget_set_sensitive(tools, true);
+        gtk_widget_set_sensitive(view, true);
+        gtk_widget_set_sensitive(bar, true);
         bool have_snapshot = data.image || !data.offsets.empty();
         if (!file.error.empty()) {
+            requested = data.page;
+            refresh_pages(true);
             source_mode();
             gtk_button_set_label(GTK_BUTTON(read), have_snapshot ? "Reload" : "Retry");
             if (have_snapshot)
@@ -610,13 +786,38 @@ struct Preview {
         }
         gtk_widget_set_visible(notice, false);
         gtk_button_set_label(GTK_BUTTON(read), "Reload");
-        bool same = !data.offsets.empty() && data.source == file.source;
-        bool restore = !same && !data.offsets.empty() && gtk_widget_get_visible(text_scroll);
+        if (!literal.empty()) {
+            // Lock reloads, path copies, excerpt actions and Git review to
+            // the name that actually supplied this snapshot.
+            if (file.literal_name) {
+                path = literal;
+                format = Format::Source;
+                line = last = 1;
+                column = 0;
+            }
+            literal.clear();
+            gtk_label_set_text(GTK_LABEL(path_label), path.c_str());
+        }
+        bool changed_page = data.page != file.page;
+        if (changed_page || (file.converted() && !data.converted())) {
+            line = last = 1;
+            column = 0;
+            reader.cancel(GTK_TEXT_VIEW(view));
+        }
+        bool same = !changed_page && !data.offsets.empty() && data.source == file.source;
+        bool restore = !same && !changed_page && !data.offsets.empty() && gtk_widget_get_visible(text_scroll);
         if (restore)
             reader.capture(GTK_TEXT_VIEW(view));
         if (!same)
             clear_hits();
         data = std::move(file);
+        requested = data.page;
+        refresh_pages(true);
+        gtk_widget_set_visible(where, !data.converted());
+        gtk_button_set_label(GTK_BUTTON(copy_text),
+                             data.converted() && data.pages > 1 ? "Copy page" : "Copy text");
+        gtk_widget_set_tooltip_text(copy_text, data.converted() ? "Copy the displayed page"
+                                                                : "Copy the full source text");
         if (data.blocks.empty())
             source_mode();
         bool image = bool(data.image);
@@ -628,7 +829,9 @@ struct Preview {
         gtk_widget_set_visible(image_view.scroll, image);
         if (image) {
             gtk_label_set_text(GTK_LABEL(details),
-                               fold(fs::path(path).extension().string()).substr(1).c_str());
+                               data.converted()
+                                   ? data.type.c_str()
+                                   : fold(fs::path(path).extension().string()).substr(1).c_str());
             image_view.set(data.image.get());
         } else {
             if (!same)
@@ -649,15 +852,31 @@ struct Preview {
                     show_outline(true);
             }
         }
+        if (submit && data.pages > 1 && editing_page())
+            page_input();
     }
     void load() {
         static std::atomic_flag busy{};
-        if (busy.test_and_set())
+        if (busy.test_and_set()) {
+            requested = data.page;
+            refresh_pages();
+            gtk_widget_set_sensitive(tools, true);
+            gtk_widget_set_sensitive(view, true);
+            gtk_widget_set_sensitive(bar, true);
             return status("Another file is loading. Retry shortly.");
+        }
         approved = true;
         prior_selection = selection_offsets();
         status("Loading…");
         gtk_widget_set_sensitive(read, false);
+        if (data.pages > 1) {
+            // Drop focus from the search entry before disabling it. Sending
+            // it to the page entry would swallow the image zoom shortcuts.
+            gtk_widget_grab_focus(data.image ? image_view.scroll : text_scroll);
+            gtk_widget_set_sensitive(tools, false);
+            gtk_widget_set_sensitive(view, false);
+            gtk_widget_set_sensitive(bar, false);
+        }
         show_outline(false);
         gtk_widget_set_visible(outline, false);
         data.outline = {};
@@ -667,10 +886,12 @@ struct Preview {
         gtk_widget_set_visible(copy_text, false);
         gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(render_scroll), nullptr);
         data.blocks.clear();
+        auto target = requested;
         background<Source>(
             window,
-            [name = path, anchor = project] {
-                auto result = read_source(name, anchor.get());
+            [name = path, anchor = project, target, kind = format, exact = literal] {
+                auto result = exact.empty() ? read_source(name, anchor.get(), target, kind)
+                                            : read_ambiguous(exact, name, kind);
                 if (anchor && !anchor->current()) {
                     result = {};
                     result.error = "The project folder changed. Load the project again.";
@@ -678,7 +899,56 @@ struct Preview {
                 busy.clear();
                 return result;
             },
-            [this](Source file) { loaded(std::move(file)); });
+            [this, target](Source file) {
+                // Coalesce repeated page requests. Never display a late page
+                // after the reader requested another one.
+                if (target != requested) {
+                    gtk_widget_set_sensitive(read, true);
+                    return load();
+                }
+                loaded(std::move(file));
+            });
+    }
+    bool page_shortcut(guint key, GdkModifierType mod) {
+        const auto mods = mod & gtk_accelerator_get_default_mod_mask();
+        if (mods == GDK_CONTROL_MASK && key == GDK_KEY_j) {
+            if (awaiting_page_count()) {
+                // A user may enter the destination before PDF inspection
+                // or enumeration of workbook sheets has finished.
+                gtk_label_set_text(GTK_LABEL(page_count), "/ …");
+                gtk_widget_set_sensitive(back, false);
+                gtk_widget_set_sensitive(forward, false);
+                gtk_widget_set_visible(pager, true);
+            } else if (data.pages <= 1)
+                return false;
+            submit_after_load = false;
+            gtk_widget_grab_focus(page_number);
+            gtk_editable_select_region(GTK_EDITABLE(page_number), 0, -1);
+            return true;
+        }
+        if (mods != GDK_ALT_MASK || data.pages <= 1)
+            return false;
+        switch (key) {
+        case GDK_KEY_Home:
+        case GDK_KEY_KP_Home:
+            turn(1);
+            break;
+        case GDK_KEY_End:
+        case GDK_KEY_KP_End:
+            turn(data.pages);
+            break;
+        case GDK_KEY_Page_Up:
+        case GDK_KEY_KP_Page_Up:
+            turn(std::max(1u, requested - 1));
+            break;
+        case GDK_KEY_Page_Down:
+        case GDK_KEY_KP_Page_Down:
+            turn(std::min(data.pages, requested + 1));
+            break;
+        default:
+            return false;
+        }
+        return true;
     }
     bool key(guint key, GdkModifierType mod) {
         bool ctrl = mod & GDK_CONTROL_MASK, alt = mod & GDK_ALT_MASK, shift = mod & GDK_SHIFT_MASK;
@@ -696,9 +966,13 @@ struct Preview {
         } else if (ctrl && key == GDK_KEY_r && approved) {
             if (gtk_widget_get_sensitive(read))
                 load();
-        } else if (data.image)
+        } else if (page_shortcut(key, mod))
+            return true;
+        else if (data.image) {
+            if (editing_page())
+                return false;
             return image_view.key(key, mod);
-        else if (data.offsets.empty())
+        } else if (data.offsets.empty() || !gtk_widget_get_sensitive(read))
             return false;
         else if (ctrl && shift && key == GDK_KEY_m && gtk_widget_get_visible(rendered)) {
             auto *toggle = GTK_TOGGLE_BUTTON(rendered);
@@ -736,6 +1010,7 @@ struct Preview {
         return true;
     }
     void build(GtkWindow *parent, bool confirm) {
+        format = format_for(path, exact_source);
         window = gtk_window_new();
         g_object_set_data_full(G_OBJECT(window), "preview", this,
                                [](gpointer p) { delete static_cast<Preview *>(p); });
@@ -750,7 +1025,8 @@ struct Preview {
         gtk_widget_set_margin_top(root, 12);
         gtk_widget_set_margin_bottom(root, 12);
         auto *row = add(root, box());
-        auto *label = add(row, gtk_label_new(path.c_str()), true);
+        auto *label = path_label =
+            add(row, gtk_label_new(literal.empty() ? path.c_str() : literal.c_str()), true);
         gtk_label_set_xalign(GTK_LABEL(label), 0);
         gtk_label_set_selectable(GTK_LABEL(label), true);
         gtk_label_set_wrap(GTK_LABEL(label), true);
@@ -774,7 +1050,7 @@ struct Preview {
                              s->show_outline(gtk_toggle_button_get_active(button));
                          }),
                          this);
-        button(row, "Copy path", [this] { clip(path); });
+        button(row, "Copy path", [this] { clip(literal.empty() ? path : literal); });
         copy_text = button(row, "Copy text", [this] { clip(data.text); });
         gtk_widget_set_visible(copy_text, false);
         gtk_widget_set_tooltip_text(copy_text, "Copy the full source text");
@@ -784,12 +1060,42 @@ struct Preview {
         go = entry(tools, "Line, line:column or range");
         button(tools, "Go", [this] { jump(gtk_editable_get_text(GTK_EDITABLE(go))); });
         button(tools, "Find", [this] { show_find(); });
-        button(tools, "Copy location", [this] { copy(true); });
+        where = button(tools, "Copy location", [this] { copy(true); });
         button(tools, "Copy lines", [this] { copy(false); });
         g_signal_connect(go, "activate", G_CALLBACK(+[](GtkEntry *e, Preview *s) {
                              s->jump(gtk_editable_get_text(GTK_EDITABLE(e)));
                          }),
                          this);
+        pager = add(root, box());
+        gtk_widget_set_visible(pager, false);
+        back = button(pager, "Previous page", [this] { turn(requested - 1); });
+        gtk_widget_set_tooltip_text(back, "Previous page   Alt+Page Up");
+        add(pager, gtk_label_new("Page"));
+        page_number = add(pager, gtk_entry_new());
+        gtk_editable_set_width_chars(GTK_EDITABLE(page_number), 6);
+        gtk_editable_set_max_width_chars(GTK_EDITABLE(page_number), 8);
+        gtk_entry_set_max_length(GTK_ENTRY(page_number), 8);
+        gtk_entry_set_input_purpose(GTK_ENTRY(page_number), GTK_INPUT_PURPOSE_DIGITS);
+        gtk_widget_set_tooltip_text(page_number, "Enter a page number   Ctrl+J");
+        g_signal_connect(page_number, "activate",
+                         G_CALLBACK(+[](GtkEntry *, Preview *self) { self->page_input(); }), this);
+        g_signal_connect(page_number, "changed",
+                         G_CALLBACK(+[](GtkEditable *, Preview *self) { self->submit_after_load = false; }),
+                         this);
+        auto *page_focus = gtk_event_controller_focus_new();
+        g_signal_connect(page_focus, "leave", G_CALLBACK(+[](GtkEventControllerFocus *, Preview *self) {
+                             self->submit_after_load = false;
+                             self->reset_page_number();
+                         }),
+                         this);
+        gtk_widget_add_controller(page_number, page_focus);
+        page_count = add(pager, gtk_label_new(nullptr));
+        forward = button(pager, "Next page", [this] { turn(requested + 1); });
+        gtk_widget_set_tooltip_text(forward, "Next page   Alt+Page Down");
+        auto *help =
+            add(pager, gtk_label_new("Ctrl+J   Go to page     ·     Alt+Home / End   First / Last"), true);
+        gtk_widget_add_css_class(help, "dim-label");
+        gtk_label_set_xalign(GTK_LABEL(help), 1);
         bar = add(root, box());
         gtk_widget_set_visible(bar, false);
         find = entry(bar, "Find text");
@@ -832,11 +1138,13 @@ struct Preview {
         // selection without revealing it when focus is in an entry.
         text_scroll = add(body, gtk_scrolled_window_new(), true);
         gtk_widget_set_vexpand(text_scroll, true);
+        gtk_widget_set_focusable(text_scroll, true);
         render_scroll = add(body, gtk_scrolled_window_new(), true);
         gtk_widget_set_visible(render_scroll, false);
         gtk_widget_set_vexpand(render_scroll, true);
         gtk_widget_set_focusable(render_scroll, true);
         add(body, image_view.scroll, true);
+        gtk_widget_set_focusable(image_view.scroll, true);
         gtk_widget_set_visible(image_view.scroll, false);
         gtk_widget_set_vexpand(image_view.scroll, true);
         gtk_source_init();
@@ -844,6 +1152,29 @@ struct Preview {
         gtk_source_view_set_show_line_numbers(GTK_SOURCE_VIEW(view), true);
         gtk_source_view_set_tab_width(GTK_SOURCE_VIEW(view), 4);
         buffer = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
+        if (format == Format::Table || format == Format::Workbook) {
+            gtk_text_buffer_create_tag(buffer, "table-font", "family", "Noto Sans Mono CJK SC, monospace",
+                                       nullptr);
+            g_autoptr(PangoLayout) sample = gtk_widget_create_pango_layout(view, nullptr);
+            g_autoptr(PangoFontDescription) face =
+                pango_font_description_from_string("Noto Sans Mono CJK SC, monospace 30");
+            pango_layout_set_font_description(sample, face);
+            auto width = [&](const char *ch) {
+                int value;
+                pango_layout_set_text(sample, ch, -1);
+                pango_layout_get_size(sample, &value, nullptr);
+                return value;
+            };
+            int cell = width("A");
+            // Use a Latin box rule. Shrinking the full-width CJK stroke to
+            // half height loses it entirely on some Cairo renderers.
+            constexpr auto *rule_face = "DejaVu Sans Mono, monospace";
+            pango_font_description_set_family(face, rule_face);
+            pango_layout_set_font_description(sample, face);
+            double ratio = double(cell) / std::max(1, width("─"));
+            gtk_text_buffer_create_tag(buffer, "table-rule", "family", rule_face, "scale",
+                                       std::clamp(ratio, 0.5, 1.5), nullptr);
+        }
         match = gtk_text_buffer_create_tag(buffer, "preview-match", "background", "#f5db83", "foreground",
                                            "#352809", nullptr);
         current = gtk_text_buffer_create_tag(buffer, "preview-current", "background", "#155387", "foreground",
@@ -858,9 +1189,9 @@ struct Preview {
         gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_NONE);
         // Excerpt collections and Git actions can reopen a path without
         // the project handle. Keep them in ordinary local previews only.
-        if (!project)
+        if (!project && format == Format::Source)
             add(tools, excerpt::menu(
-                           parent, path, view, [this] { return selection(); },
+                           parent, [this] { return path; }, view, [this] { return selection(); },
                            [this](const string &text) { status(text); }));
         gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(text_scroll), view);
         auto *click = gtk_gesture_click_new();
@@ -904,24 +1235,43 @@ void preview_reference(GtkWindow *parent, const string &path, int line, int colu
     auto *p = new Preview;
     p->project = std::move(root);
     p->path = path;
+    p->exact_source = line > 0;
     p->line = std::max(1, line);
     p->last = line > 0 ? std::max(line, last) : 1;
     p->column = line > 0 ? std::max(0, column) : 0;
     p->reported = p->position();
     p->build(parent, true);
-    if (line > 0)
+    if (line > 0 && p->format != Format::Source)
+        p->status("Source locations do not map to converted pages. Check the local path before reading.");
+    else if (line > 0)
         p->status("Reported position " + p->reported + ". Check the local path before reading.");
 }
 
-void preview_file(GtkWindow *parent, const string &path, int line, int column) {
-    if (!valid_path(path))
+void preview_file(GtkWindow *parent, const string &path, int line, int column, const string &literal_suffix,
+                  int last) {
+    if (!valid_path(path) || literal_suffix.find('/') != string::npos || !valid_path(path + literal_suffix))
         return;
     auto *p = new Preview;
     p->path = fs::path(path).lexically_normal().string();
-    p->line = p->last = line;
+    if (!literal_suffix.empty()) {
+        if (line > 0)
+            p->literal = p->path + literal_suffix;
+        else
+            p->path += literal_suffix;
+    }
+    p->exact_source = line > 0;
+    p->line = std::max(1, line);
+    p->last = std::max(p->line, last);
     // A tool may report bytes instead of Unicode columns. Display this only as a hint.
     p->build(parent, true);
-    if (column > 0)
+    if (!p->literal.empty()) {
+        auto detail = p->format == Format::Source ? " at line " + to_string(line) : " as a document";
+        if (column > 0 && p->format == Format::Source)
+            detail += ", reported column " + to_string(column);
+        p->status("Read the exact filename above. Only if missing, open " + p->path + detail + ".");
+    } else if (line > 0 && p->format != Format::Source)
+        p->status("Source locations do not map to converted pages. Check the local path before reading.");
+    else if (column > 0)
         p->status("Reported column " + to_string(column) + ". Check local path before reading.");
 }
 } // namespace temper

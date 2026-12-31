@@ -1,6 +1,6 @@
 CXX ?= g++
 PREFIX ?= /usr/local
-PKGS = vte-2.91-gtk4 gtk4 gtksourceview-5 tomlplusplus json-glib-1.0 yaml-0.1 libcurl libgit2
+PKGS = vte-2.91-gtk4 gtk4 gtksourceview-5 tomlplusplus json-glib-1.0 yaml-0.1 libcurl libgit2 libarchive libxml-2.0
 CPPFLAGS += -Isrc $(shell pkg-config --cflags $(PKGS))
 CXXFLAGS ?= -O2 -g
 CXXFLAGS += -std=c++20 -Wall -Wextra -Wpedantic -MMD -MP

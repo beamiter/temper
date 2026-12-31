@@ -59,7 +59,7 @@ Active *active(GtkWindow *parent) {
 struct Actions : enable_shared_from_this<Actions> {
     GtkWindow *parent;
     GtkWidget *view, *popup, *title, *list, *control;
-    string path;
+    function<string()> path;
     weak_ptr<Store> store;
     Selection selected;
     Report report;
@@ -123,7 +123,7 @@ struct Actions : enable_shared_from_this<Actions> {
         if (!state)
             return report("Return to the original non-private pane to use excerpts.");
         if (key == 'b' || key == 'd') {
-            review_git(GTK_WINDOW(gtk_widget_get_root(view)), path, key == 'b');
+            review_git(GTK_WINDOW(gtk_widget_get_root(view)), path(), key == 'b');
             return;
         }
         if (state->requests.size() >= 12)
@@ -280,7 +280,7 @@ void focus(GtkWindow *parent, GtkWidget *owner) {
     context->store = state;
 }
 
-GtkWidget *menu(GtkWindow *parent, const std::string &path, GtkWidget *view, Selection selected,
+GtkWidget *menu(GtkWindow *parent, std::function<std::string()> path, GtkWidget *view, Selection selected,
                 Report report) {
     auto actions = make_shared<Actions>();
     // Quick Select can open a preview inside another transient dialog.
@@ -293,7 +293,7 @@ GtkWidget *menu(GtkWindow *parent, const std::string &path, GtkWidget *view, Sel
     }
     actions->parent = parent;
     actions->view = view;
-    actions->path = path;
+    actions->path = std::move(path);
     actions->selected = std::move(selected);
     actions->report = std::move(report);
     auto *control = actions->control = gtk_menu_button_new();

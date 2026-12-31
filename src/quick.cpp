@@ -174,10 +174,12 @@ std::vector<QuickItem> scan_items(std::string snapshot) {
     static const Pattern grep(R"(^([^:]+/[^:]+\.\w+:\d+(?::\d+)?):(.+)$)");
     set<string> seen;
     vector<QuickItem> items;
-    auto push = [&](string s) {
+    auto push = [&](string s, bool outside_quotes = false) {
         if (s.size() > 4096)
             return;
         auto item = classify(s);
+        if (!outside_quotes && !item.path.empty() && item.value.starts_with(item.path))
+            item.literal_suffix = item.value.substr(item.path.size());
         if (!item.kind.empty() && items.size() < 512 && seen.insert(item.value).second)
             items.push_back(move(item));
     };
@@ -204,7 +206,7 @@ std::vector<QuickItem> scan_items(std::string snapshot) {
             s = field(2);
             return false;
         });
-        push(s);
+        push(s, !g(2).empty() || !g(3).empty());
         return items.size() < 512;
     });
     return items;
@@ -420,7 +422,8 @@ struct Picker {
         auto path = x.path;
         if (path.starts_with("~/"))
             path = string(g_get_home_dir()) + path.substr(1);
-        preview_file(win, (filesystem::path(cwd) / path).string(), max(1, x.line), x.column);
+        preview_file(win, (filesystem::path(cwd) / path).string(), x.line, x.column, x.literal_suffix,
+                     x.last);
     }
     gboolean press(guint k, GdkModifierType state) {
         auto mods = state & gtk_accelerator_get_default_mod_mask();

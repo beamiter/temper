@@ -24,8 +24,9 @@ jobs:
           apt-get install -y --no-install-recommends \
             ca-certificates git build-essential pkg-config \
             libgtk-4-dev libgtksourceview-5-dev libvte-2.91-gtk4-dev libtomlplusplus-dev \
-            libjson-glib-dev libyaml-dev libcurl4-openssl-dev libgit2-dev libpcre2-dev \
-            ffmpeg vim python3 python3-tk imagemagick xvfb xauth xdotool dbus-x11 fonts-dejavu-core fonts-noto-cjk adwaita-icon-theme
+            libarchive-dev libxml2-dev libjson-glib-dev libyaml-dev libcurl4-openssl-dev libgit2-dev libpcre2-dev \
+            ffmpeg vim python3 python3-tk imagemagick poppler-utils xvfb xauth xdotool dbus-x11 \
+            fonts-dejavu-core fonts-noto-cjk adwaita-icon-theme
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -51,6 +52,11 @@ jobs:
           xvfb-run -a -s '-screen 0 1420x850x24' python3 -B tests/live/preview_outline.py build/temper
       - name: Read Markdown and return to the correct source location
         run: xvfb-run -a -s '-screen 0 1420x850x24' python3 -B tests/live/markdown_preview.py build/temper
+      - name: Check document pages, notebook inputs and reload recovery
+        run: |
+          for demo in document_pages notebook_preview office_preview pdf_preview; do
+            xvfb-run -a -s '-screen 0 1420x850x24' python3 -B "tests/live/$demo.py" build/temper
+          done
       - name: Check staged installation
         run: |
           stage=$(mktemp -d)
@@ -67,6 +73,7 @@ jobs:
           /usr/bin/temper --version
           /usr/bin/temper --doctor --json
           test -s /usr/share/doc/temper/shared-eva.zh-CN.md
+          test -s /usr/share/doc/temper/docs/document-pages.png
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: temper-debian-13-amd64

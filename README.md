@@ -4,7 +4,7 @@ Temper 是用 C++20、GTK 4 和 VTE 写的 Linux 桌面终端，参考 [Anvil](h
 
 ![Temper 中的命令卡片、Git 状态与 Winter 壁纸](docs/temper.png)
 
-当前版本为 0.34.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括任务的持久化与修复、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
+当前版本为 0.35.0。[欢迎页与壁纸选择](docs/welcome.png)可在设置中关闭。默认使用 Unified 视图，命令记录建议使用 Bash。Temper 使用自己的状态目录。与上游的差距包括任务的持久化与修复、JWM 手机代理兼容性、复杂 Vim9 视图、跨应用任务协议和部分终端媒体协议。参见[逐项对照和验收步骤](docs/parity.zh-CN.md)。
 
 ## 构建与安装
 
@@ -13,7 +13,7 @@ Temper 是用 C++20、GTK 4 和 VTE 写的 Linux 桌面终端，参考 [Anvil](h
 ```sh
 sudo apt install build-essential pkg-config libgtk-4-dev libgtksourceview-5-dev libvte-2.91-gtk4-dev \
   libtomlplusplus-dev libjson-glib-dev libyaml-dev libcurl4-openssl-dev \
-  libgit2-dev libpcre2-dev adwaita-icon-theme
+  libgit2-dev libpcre2-dev libarchive-dev libxml2-dev adwaita-icon-theme
 make -j4
 ./build/temper --mode block --no-restore
 ```
@@ -107,7 +107,30 @@ make -j4
 
 **查看 PNG 或 JPEG。** 图片默认按窗口适配，双击切换到 100%，在固定倍率下双击回到 **Fit**。按加减键或按住 Ctrl 滚动可分档缩放，按 0 复位。放大后拖动平移。**Grid** 切换透明区域的棋盘底纹。图片上限为 4 MiB，单边最多 4096 像素，总计最多 4194304 像素。
 
-**源码摘录。** 从本地文件树打开文本文件，或在终端中确认读取一个文件链接。点击 **Excerpts**，也可在预览正文获得焦点时使用下列小写单键。选区按整行处理，没有选区时取光标行。搜索框和行号框仍然可以正常输入。所有摘录仅保存在当前窗格的内存中。切换为私密标签后会清空相关合集。私密标签和安全模式不提供此菜单。
+**从终端打开文件。** 按住 Ctrl 点击本地路径，在弹出的窗口中确认后再读取。路径带空格时，可以写成双引号包围的完整文件名，例如 "./班次 计划.csv"。对于 ./run.log:2 这样的引用，窗口先列出完整文件名和备用位置。只有在完整文件名不存在时才读取 run.log 的第 2 行。若要明确指定位置，可将行号放在引号外，例如 "./班次 计划.csv":2。
+
+### 阅读多页文档
+
+在 **Files** 中打开本地文件。按 Alt+Page Down 翻到下一页，Alt+Page Up 回到上一页。Alt+Home 和 Alt+End 可到首页、末页。按 Ctrl+J 输入页码后回车，Tab 可放弃尚未提交的修改。按 Ctrl+R 重读，原页超出新范围时会回到第一页。读取失败时，窗口会标明仍在显示上一次的内容。
+
+![查看渡轮时刻表的后续列，首列仍显示航班编号](docs/document-pages.png)
+
+| 打开的文件 | 如何阅读 |
+| --- | --- |
+| CSV、TSV、TAB、PSV、Excel 和 ODS | 每页最多 200 条数据和 16 列。各页重复表头，右侧列组还重复首列。按列组翻完才进入下一批记录。工作簿按实际表序显示已存的值，不重新计算公式。 |
+| LOG、SRT、VTT、LRC | 每 300 行一页。第 301 行在第二页开头。 |
+| JSONL、NDJSON | 每页 100 条非空记录。JSON 与 GeoJSON 也可查看缩进后的文本。 |
+| Jupyter 笔记本 | 每 20 个单元一页。只显示输入，跳过执行结果、元数据和附件。 |
+| Word、ODT、PowerPoint、ODP、EPUB | 提取段落文字。演示文稿按幻灯片、电子书按章节翻页。支持基于 XML 的文档，不执行宏，不加载外部资源。 |
+| PDF | 需要 `poppler-utils`。每次显示一页图像，长边最多 1600 像素，可用图片缩放和平移。 |
+
+文档转换后的文字按页查找和复制。Ctrl+F 搜索本页，Ctrl+G 定位本页行号，Alt+L 复制目标行，**Copy page** 复制当前页。转换后的页码与原始源码行号可能不同，窗口会隐藏源码位置与摘录功能。带原始行列的 CSV、日志和 JSON 引用仍打开源码。笔记本只允许查看输入，解析失败时也不会改为显示整个文件。
+
+文本表格、日志、字幕和逐条记录的 JSON 文件上限为 16 MiB，JSON、GeoJSON 和笔记本为 4 MiB，PDF、Office 与 EPUB 为 64 MiB。表格的单元格最多显示 48 个字符，特别宽的表会进一步缩短单元格。页面被截短时，状态栏会显示 **Truncated**。
+
+### 源码摘录
+
+从本地文件树打开文本文件，或在终端中确认读取一个文件链接。点击 **Excerpts**，也可在预览正文获得焦点时使用下列小写单键。选区按整行处理，没有选区时取光标行。搜索框和行号框仍然可以正常输入。所有摘录仅保存在当前窗格的内存中。切换为私密标签后会清空相关合集。私密标签和安全模式不提供此菜单。
 
 | 按键 | 操作 |
 | --- | --- |

@@ -11,7 +11,9 @@
 | 查找与命令面板 | 部分支持 | 普通或正则查找、中英文动作、按目录和时间筛选历史、快速提取网址与文件位置。普通本地查询依次显示操作、工作流和历史，支持 `>`、`:` 和 `@` 限定范围。历史优先列出当前窗格命令，后台读取最多一万条磁盘记录，每页 120 个匹配。Preview 逐个高亮同一行内的重复匹配，冻结文本以 1 MiB 和 4096 个字段为上限。可复制命中行、全部命中行或前后各两行的上下文，批量复制上限为 500 行和 64 KiB。遇到不完整的命中行、不安全字符或超限时取消复制。可按命令或输出筛选、每块只看首处、最近优先、切换书签及跳转。卡片输出仅在原文与可见位置一致时标记。VTE 列数改变前的记录只保留预览，不复用旧行号。清屏后也要重新核对。Ctrl+Shift+G 仍以记录为单位审阅，逐行匹配在 Ctrl+Shift+F 的 Preview 中。 |
 | 工作流和笔记本 | 部分支持 | 命令面板直接列出 TOML 和 YAML 工作流。无参数时仅回填命令，有参数时预览保留缺值占位符，填全后才能插入，原终端不可用时保留表单。可从文件树或命令面板打开 `.jtnb.md`（忽略后缀大小写），支持反引号和波浪号两种代码块围栏。在文件所在目录逐段运行和停止 Shell 单元，分别追加标准输出和错误输出，跨读取边界保留 UTF-8 字符。可整本顺序运行、遇错停止或继续、手动停止。 |
 | 本地源码摘录 | 部分支持 | 源码预览正文和 **Excerpts** 菜单支持复制链接、代码或 Markdown，跨文件收集最多 8 段，逐项核对、合并、重新定位、清除失效项。每个终端窗格保留独立合集，私密切换时清空。按 `b` 查看已提交代码的行来源，按 `d` 比较 HEAD 与磁盘文件。Codex 专用预览只提供读取、查找、定位和复制，未接入摘录合集。 |
-| 文件预览 | 部分支持 | 支持行号、语法高亮、折行、行列跳转和最多 4096 个匹配。Alt+O 列出最多 160 个标题、符号和配置段，复杂声明可能遗漏。重载失败时标注旧快照。PNG 和 JPEG 支持透明网格、双击、拖动及 25% 到 400% 的固定倍率。尚无多页文档翻页。 |
+| 文件预览 | 部分支持 | 支持行号、语法高亮、折行、行列跳转和最多 4096 个匹配。Alt+O 列出最多 160 个标题、符号和配置段，复杂声明可能遗漏。重载失败时标注旧快照。PNG 和 JPEG 支持透明网格、双击、拖动及 25% 到 400% 的固定倍率。多页文档支持首末页、逐页、直接输入页码和重载旧页。 |
+| 表格和记录 | 部分支持 | CSV、TSV、TAB、PSV、XLSX、XLSM、XLTX、XLTM、ODS 支持按列组和行翻页。支持日志、字幕、JSONL、NDJSON、JSON、GeoJSON 和 IPYNB 输入。查找仅覆盖当前文字页。GeoJSON 只显示结构化文字。 |
+| PDF、Office 和 EPUB | 部分支持 | PDF 借助 poppler-utils 查看单页图像，无表单与文字查找。DOCX、DOCM、DOTX、DOTM、ODT 显示正文，PPTX、PPTM、POTX、POTM、PPSX、PPSM、ODP 和 EPUB 按页提取文字。单个 XML 部件最多 8 MiB，合计最多 32 MiB，不还原图文版式。旧版 DOC、XLS、PPT 暂无正文预览。 |
 | Markdown 阅读 | 部分支持 | 复用同一源码快照，支持标题、大纲、列表、静态任务、表格、引用、行内格式与代码复制。最多解析 512 块，余文按纯文本显示。单表最多 24 列、128 个数据行，整篇共 1024 格。超过限制的表格按原文显示。最多为 32 个不超过 64,000 字节的已知语言代码块着色。不执行 HTML 或 MDX。 |
 | 文件与 Git | 部分支持 | 地址栏、上级目录菜单、目录历史、过滤与隐藏文件。可右键新建、重命名、复制、移动、移入回收站，支持多选和从桌面拖入复制。复制路径按显示顺序逐行输出。本地空闲 Bash、Zsh、Fish 可插入带引号的路径。批量粘贴跳过重名项，剪切只移除已成功移动的项。页脚显示分支与变更，非私密本地 Block 和 Chat 卡片保留异步读到的分支名。Git 窗口按路径筛选暂存、未暂存及未跟踪文件，可逐块查看差异，确认后按块或整文件暂存和取消暂存。新增与删除限整文件，工作树保持不变。可从 HEAD 搜索提交，按仓库内文件筛选、预览相对首个父提交的补丁并逐行追溯。历史搜索最多检查 2048 个提交，溯源限首父链 128 版。Vim 中可将本地分支或标签的内容与磁盘文件比较。冲突需要在外部解决。 |
 | 配置和外观 | 部分支持 | TOML 热重载、配置备份、可定制快捷键、顶栏侧栏独立缩放、终端配色和 12 个壁纸场景，支持悬停和方向键预览。Block 和 Chat 可切换紧凑卡片。支持逐项覆盖终端前景、背景、光标和光标下文字颜色。只应用 Temper 识别的字段，未逐项兼容上游配置。 |
@@ -71,7 +73,12 @@ xvfb-run -a -s '-screen 0 1420x850x24' python3 tests/live/file_paths.py build/te
 xvfb-run -a -s '-screen 0 1420x850x24' python3 tests/live/ancestor_paths.py build/temper
 xvfb-run -a -s '-screen 0 1420x850x24' python3 tests/live/preview_outline.py build/temper
 xvfb-run -a -s '-screen 0 1420x850x24' python3 tests/live/markdown_preview.py build/temper
+xvfb-run -a -s '-screen 0 1420x850x24' python3 tests/live/terminal_reference.py build/temper
 xvfb-run -a -s '-screen 0 1420x850x24' python3 tests/live/image_preview.py build/temper
+# 多页文档与原始位置，PDF 另需 poppler-utils
+for demo in document_pages notebook_preview office_preview pdf_preview; do
+  xvfb-run -a -s '-screen 0 1420x850x24' python3 -B "tests/live/$demo.py" build/temper
+done
 xvfb-run -a -s '-screen 0 1420x850x24' python3 tests/live/saved_windows.py build/temper
 xvfb-run -a -s '-screen 0 1420x850x24' python3 tests/live/private_duplicate.py build/temper
 xvfb-run -a -s '-screen 0 1420x850x24' python3 tests/live/palette.py build/temper

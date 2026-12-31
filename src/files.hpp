@@ -23,7 +23,10 @@ GtkWidget *files_panel(const std::string &root, std::function<void(std::string)>
 void focus_file_location(GtkWidget *panel);
 void follow_files(GtkWidget *panel, const std::string &cwd);
 // The first read of a terminal-reported path requires confirmation.
-void preview_file(GtkWindow *parent, const std::string &absolute_path, int line = 1, int column = 0);
+// An ambiguous terminal token can name a file literally ending in ":2".
+// Only use the reported position if that exact name does not exist.
+void preview_file(GtkWindow *parent, const std::string &absolute_path, int line = 0, int column = 0,
+                  const std::string &literal_suffix = {}, int last = 0);
 // Explicit structured reference. Ask before reading, then select the
 // requested range or a one-based character column if present.
 void preview_reference(GtkWindow *parent, const std::string &absolute_path, int line, int column, int last,

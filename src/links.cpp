@@ -1,7 +1,7 @@
 #include "links.hpp"
 #include "files.hpp"
-#include "quick.hpp"
 #include "terminal.hpp"
+#include "terminal_reference.hpp"
 #include "ui.hpp"
 
 #define PCRE2_CODE_UNIT_WIDTH 8
@@ -81,11 +81,10 @@ void pressed(GtkGestureClick *gesture, int count, double x, double y, Links *lin
     if (hit.size() > 4096 || !safe_history_text(hit))
         return;
     if (tag >= 0 && tag == links->path_tag) {
-        auto items = scan_items(hit);
-        if (items.size() != 1 || items.front().kind != "path")
+        auto item = terminal_reference(hit);
+        if (!item)
             return;
-        auto &item = items.front();
-        string path = item.path;
+        string path = item->path;
         if (path.starts_with("~/"))
             path = string(g_get_home_dir()) + path.substr(1);
         if (!g_path_is_absolute(path.c_str()))
@@ -96,7 +95,8 @@ void pressed(GtkGestureClick *gesture, int count, double x, double y, Links *lin
         // Capture runs before VTE's ordinary focus handler. Select the source
         // pane before binding the preview to its excerpt collection.
         if (gtk_widget_grab_focus(term->widget()) && gtk_widget_has_focus(term->widget()))
-            preview_file(links->parent, path, item.line > 0 ? item.line : 1, item.column);
+            preview_file(links->parent, path, item->line, item->column,
+                         item->outside_quotes ? "" : item->suffix, item->last);
     } else if (web_url(hit)) {
         gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
         confirm_uri(links->parent, hit);
@@ -143,9 +143,7 @@ void install_links(GtkWindow *parent, std::shared_ptr<Terminal> term, bool local
                            [](gpointer data) { delete static_cast<Links *>(data); });
     match(term->vte, R"re((?i)\bhttps?://[^\s<>"']{1,4095}(?<![.,;:!?)]))re");
     if (local) {
-        links->path_tag = match(
-            term->vte,
-            R"re((?<![\w/:@.-])(?:[\pL\pN_~+.-]{0,255}/[\pL\pN_~+./-]{1,3839}|[\pL\pN_+-][\pL\pN_+.-]{0,255}\.[\pL\pN_]{1,16})(?::\d{1,9}(?::\d{1,9})?)?)re");
+        links->path_tag = match(term->vte, terminal_reference_pattern);
         auto *target = gtk_drop_target_new(GDK_TYPE_FILE_LIST, GDK_ACTION_COPY);
         g_signal_connect(target, "drop", G_CALLBACK(drop), links);
         gtk_widget_add_controller(term->widget(), GTK_EVENT_CONTROLLER(target));
