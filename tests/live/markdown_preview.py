@@ -175,7 +175,7 @@ def exercise(proc, reader, home, guide, shots):
     clip('alt+l', '\n'.join(GUIDE.splitlines()[8:11]))
     print('PASS Find, F3 in both directions, Unicode columns and Go to source range', flush=True)
 
-    xdo('mousemove', '--window', preview, 722, 30, 'click', 1)  # Rendered button
+    xdo('mousemove', '--window', preview, 635, 30, 'click', 1)  # Rendered button
     clip('alt+c')
     key('alt+o')
     shot('04-rendered-outline')

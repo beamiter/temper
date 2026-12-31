@@ -277,6 +277,7 @@ void check_reload(GtkWindow *parent, const string &path) {
     jump("1-2");
     p.expect("Line 1-2");
     gtk_toggle_button_set_active(wrap, true);
+    p.focus();
     auto a = p.line(1), b = p.line(2);
     gtk_text_buffer_select_range(p.buffer, &a, &b);
     fresh();

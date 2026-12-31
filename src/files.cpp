@@ -148,7 +148,7 @@ Source read_source(const string &path, const ProjectRoot *project) {
 
 struct Preview {
     GtkWidget *window{}, *go{}, *bar{}, *find{}, *match_case{}, *word{}, *message{}, *view{}, *read{},
-        *tools{}, *outline{}, *outline_panel{}, *text_scroll{}, *rendered{}, *render_scroll{}, *render_copy{},
+        *tools{}, *outline{}, *outline_panel{}, *text_scroll{}, *rendered{}, *render_scroll{}, *copy_text{},
         *wrap{}, *notice{}, *details{}, *matches{}, *prev{}, *next{};
     GtkTextBuffer *buffer{};
     string path, reported;
@@ -163,6 +163,7 @@ struct Preview {
     size_t active = string::npos;
     guint scroll_tick{};
     int scroll_frame{}, scroll_offset{};
+    std::pair<int, int> prior_selection{};
 
     void describe() {
         auto *language = gtk_source_buffer_get_language(GTK_SOURCE_BUFFER(buffer));
@@ -494,7 +495,6 @@ struct Preview {
         gtk_widget_set_visible(tools, !show && !data.image);
         gtk_widget_set_visible(text_scroll, !show && !data.image);
         gtk_widget_set_visible(render_scroll, show);
-        gtk_widget_set_visible(render_copy, show);
         gtk_widget_set_visible(wrap, !show && !data.text.empty());
         gtk_widget_grab_focus(show ? render_scroll : view);
         if (show)
@@ -577,6 +577,12 @@ struct Preview {
         if (gtk_widget_get_visible(bar))
             search(!restore);
     }
+    std::pair<int, int> selection_offsets() {
+        GtkTextIter cursor, bound;
+        gtk_text_buffer_get_iter_at_mark(buffer, &cursor, gtk_text_buffer_get_insert(buffer));
+        gtk_text_buffer_get_iter_at_mark(buffer, &bound, gtk_text_buffer_get_selection_bound(buffer));
+        return {gtk_text_iter_get_offset(&cursor), gtk_text_iter_get_offset(&bound)};
+    }
     void loaded(Source file) {
         gtk_widget_set_sensitive(read, true);
         bool have_snapshot = data.image || !data.offsets.empty();
@@ -588,6 +594,7 @@ struct Preview {
             gtk_label_set_text(GTK_LABEL(notice), file.error.c_str());
             gtk_widget_set_visible(notice, true);
             gtk_widget_set_visible(wrap, !data.text.empty());
+            gtk_widget_set_visible(copy_text, !data.offsets.empty());
             return status("");
         }
         gtk_widget_set_visible(notice, false);
@@ -602,6 +609,7 @@ struct Preview {
         if (data.blocks.empty())
             source_mode();
         bool image = bool(data.image);
+        gtk_widget_set_visible(copy_text, !image);
         gtk_widget_set_visible(wrap, !data.text.empty());
         gtk_widget_set_visible(tools, !image);
         gtk_widget_set_visible(image_view.tools, image);
@@ -614,8 +622,17 @@ struct Preview {
         } else {
             if (!same)
                 replace_source(restore);
-            else
+            else {
+                // GTK can release the primary selection while the toolbar
+                // changes focus. Only restore it on identical text, and
+                // never replace a new selection or a moved cursor.
+                auto [cursor, bound] = prior_selection;
+                if (cursor != bound && selection_offsets() == std::pair{cursor, cursor}) {
+                    auto a = at(cursor), b = at(bound);
+                    gtk_text_buffer_select_range(buffer, &a, &b);
+                }
                 status("Up to date");
+            }
             describe();
             gtk_widget_set_visible(rendered, !data.blocks.empty());
             if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(rendered)))
@@ -634,6 +651,7 @@ struct Preview {
         if (busy.test_and_set())
             return status("Another file is loading. Retry shortly.");
         approved = true;
+        prior_selection = selection_offsets();
         status("Loading…");
         gtk_widget_set_sensitive(read, false);
         show_outline(false);
@@ -642,7 +660,7 @@ struct Preview {
         // Keep the mode across reloads, never the previous code blocks or copy actions.
         gtk_widget_set_visible(rendered, false);
         gtk_widget_set_visible(wrap, false);
-        gtk_widget_set_visible(render_copy, false);
+        gtk_widget_set_visible(copy_text, false);
         gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(render_scroll), nullptr);
         data.blocks.clear();
         background<Source>(
@@ -753,9 +771,9 @@ struct Preview {
                          }),
                          this);
         button(row, "Copy path", [this] { clip(path); });
-        render_copy = button(row, "Copy text", [this] { clip(data.text); });
-        gtk_widget_set_visible(render_copy, false);
-        gtk_widget_set_tooltip_text(render_copy, "Copy the full source text");
+        copy_text = button(row, "Copy text", [this] { clip(data.text); });
+        gtk_widget_set_visible(copy_text, false);
+        gtk_widget_set_tooltip_text(copy_text, "Copy the full source text");
         read = button(row, "Read local file", [this] { load(); });
         tools = add(root, box());
         gtk_widget_set_visible(tools, false);
@@ -764,7 +782,6 @@ struct Preview {
         button(tools, "Find", [this] { show_find(); });
         button(tools, "Copy location", [this] { copy(true); });
         button(tools, "Copy lines", [this] { copy(false); });
-        button(tools, "Copy text", [this] { clip(data.text); });
         g_signal_connect(go, "activate", G_CALLBACK(+[](GtkEntry *e, Preview *s) {
                              s->jump(gtk_editable_get_text(GTK_EDITABLE(e)));
                          }),
