@@ -1,6 +1,7 @@
 #include "agent_cli.hpp"
 #include "block_filter.hpp"
 #include "block_menu.hpp"
+#include "codex_ui.hpp"
 #include "diagnostics.hpp"
 #include "eva_ui.hpp"
 #include "excerpt_ui.hpp"
@@ -391,6 +392,11 @@ void Window::setup_commands() {
             auto *p = active();
             return !closing && p && !p->external && !current->privacy && p->term->alive();
         };
+        bind("browse_codex_files", "Codex files and conversations · Codex 会话文件", "", [this, local_shell] {
+            if (!local_shell())
+                return notify("Choose a non-private local shell");
+            codex::browse(win, cwd());
+        });
         for (string provider : {"codex", "agy"}) {
             for (bool resume : {false, true}) {
                 auto id = (resume ? "resume_" : "open_") + provider + "_cli";

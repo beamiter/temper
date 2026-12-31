@@ -5,6 +5,7 @@
 #include <gtk/gtk.h>
 #include <memory>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 
@@ -73,9 +74,8 @@ struct Fd {
 };
 // O_PATH does not open a device or wait for a writer on a FIFO. Follow no
 // symlinks, even in parent directories, and keep the same inode for the read.
-inline int lookup(const string &path) {
-    Fd dir{open("/", O_PATH | O_DIRECTORY | O_CLOEXEC)};
-    for (const auto &part : fs::path(path).relative_path()) {
+inline int descend(Fd &dir, const fs::path &relative) {
+    for (const auto &part : relative) {
         int next = openat(dir.fd, part.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
         if (next < 0)
             return -1;
@@ -84,6 +84,61 @@ inline int lookup(const string &path) {
     }
     return std::exchange(dir.fd, -1);
 }
+inline int lookup(const string &path) {
+    Fd dir{open("/", O_PATH | O_DIRECTORY | O_CLOEXEC)};
+    return descend(dir, fs::path(path).relative_path());
+}
+
+// Keep the original directory alive even if its name is reused. Revalidating
+// the name alone is insufficient: all file lookups must start at the held fd.
+class ProjectRoot {
+    string path;
+    Fd directory;
+
+    ProjectRoot(string name, Fd &dir) : path(std::move(name)), directory{std::exchange(dir.fd, -1)} {}
+    static bool safe(const string &name) {
+        if (name.size() > 4095 || !valid_path(name))
+            return false;
+        for (const auto &part : fs::path(name))
+            if (!g_ascii_strcasecmp(part.c_str(), ".git"))
+                return false;
+        return true;
+    }
+
+  public:
+    ProjectRoot(const ProjectRoot &) = delete;
+    ProjectRoot &operator=(const ProjectRoot &) = delete;
+    static std::shared_ptr<const ProjectRoot> open(const string &absolute_dir) {
+        if (!safe(absolute_dir))
+            return {};
+        auto name = fs::path(absolute_dir).lexically_normal();
+        if (!name.has_filename())
+            name = name.parent_path();
+        if (name == name.root_path())
+            return {};
+        Fd dir{lookup(name)};
+        struct stat st{};
+        if (dir.fd < 0 || fstat(dir.fd, &st) || !S_ISDIR(st.st_mode))
+            return {};
+        return std::shared_ptr<const ProjectRoot>(new ProjectRoot(name, dir));
+    }
+    bool current() const {
+        Fd now{lookup(path)};
+        struct stat original{}, found{};
+        return now.fd >= 0 && !fstat(directory.fd, &original) && !fstat(now.fd, &found) &&
+               original.st_dev == found.st_dev && original.st_ino == found.st_ino;
+    }
+    bool contains(const string &file) const {
+        return file.starts_with(path + "/") && safe(file) && !file.ends_with('/') &&
+               fs::path(file).lexically_normal().native() == file;
+    }
+    int pin(const string &file) const {
+        if (!contains(file) || !current())
+            return -1;
+        Fd dir{fcntl(directory.fd, F_DUPFD_CLOEXEC, 0)};
+        return descend(dir, file.substr(path.size() + 1));
+    }
+};
 
 void preview_selected_file(GtkWindow *parent, const string &path);
 } // namespace temper::local

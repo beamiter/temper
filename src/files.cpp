@@ -51,7 +51,7 @@ struct Source {
     std::vector<int> offsets;
     std::shared_ptr<GdkPixbuf> image;
 };
-Source read_source(const string &path) {
+Source read_source(const string &path, const ProjectRoot *project) {
     Source result;
     auto fail = [&](const char *error) {
         result.error = error;
@@ -59,7 +59,7 @@ Source read_source(const string &path) {
     };
     string ext = fold(fs::path(path).extension().string());
     if (ext == ".png" || ext == ".jpg" || ext == ".jpeg") {
-        Fd ref{lookup(path)};
+        Fd ref{project ? project->pin(path) : lookup(path)};
         struct stat st{};
         if (fstat(ref.fd, &st) || !S_ISREG(st.st_mode))
             return fail("Choose a local regular file without symlinks.");
@@ -79,6 +79,12 @@ Source read_source(const string &path) {
         }
         if (size > limit)
             return fail("File exceeds preview limit.");
+        if (project) {
+            Fd current{project->pin(path)};
+            struct stat after{};
+            if (fstat(current.fd, &after) || after.st_dev != st.st_dev || after.st_ino != st.st_ino)
+                return fail("The image changed. Reload the file and try again.");
+        }
         input.resize(size);
         auto *loader = gdk_pixbuf_loader_new_with_type(ext == ".png" ? "png" : "jpeg", nullptr);
         if (!loader)
@@ -105,7 +111,7 @@ Source read_source(const string &path) {
         return result;
     }
     try {
-        result.source = excerpt::read(path);
+        result.source = excerpt::read(path, project);
     } catch (const std::exception &e) {
         return fail(e.what());
     }
@@ -131,7 +137,8 @@ struct Preview {
     GtkWidget *window{}, *go{}, *bar{}, *find{}, *match_case{}, *word{}, *message{}, *view{}, *scroll{},
         *picture{}, *read{}, *tools{}, *zoom_bar{};
     GtkTextBuffer *buffer{};
-    string path;
+    string path, reported;
+    std::shared_ptr<const ProjectRoot> project;
     bool approved = false;
     int line = 1, last = 1, column = 0;
     Source data;
@@ -212,6 +219,11 @@ struct Preview {
         else if (col)
             value += ":" + to_string(col);
         clip(value);
+    }
+    string position() const {
+        return to_string(line) + (last > line ? "-" + to_string(last)
+                                  : column    ? ":" + to_string(column)
+                                              : "");
     }
     void jump(const string &position) {
         int first = 0, through = 0, col = 0;
@@ -332,8 +344,12 @@ struct Preview {
         gtk_widget_set_sensitive(read, false);
         background<Source>(
             window,
-            [name = path] {
-                auto result = read_source(name);
+            [name = path, anchor = project] {
+                auto result = read_source(name, anchor.get());
+                if (anchor && !anchor->current()) {
+                    result = {};
+                    result.error = "The project folder changed. Load the project again.";
+                }
                 busy.clear();
                 return result;
             },
@@ -354,9 +370,7 @@ struct Preview {
                 } else {
                     gtk_text_buffer_set_text(buffer, data.text.c_str(), -1);
                     gtk_widget_grab_focus(view);
-                    jump(to_string(line) + (last > line ? "-" + to_string(last)
-                                            : column    ? ":" + to_string(column)
-                                                        : ""));
+                    jump(!line && project ? reported : position());
                     if (gtk_widget_get_visible(bar))
                         search();
                 }
@@ -472,9 +486,12 @@ struct Preview {
         gtk_text_view_set_editable(GTK_TEXT_VIEW(view), false);
         gtk_text_view_set_monospace(GTK_TEXT_VIEW(view), true);
         gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
-        add(tools, excerpt::menu(
-                       parent, path, view, [this] { return selection(); },
-                       [this](const string &text) { status(text); }));
+        // Excerpt collections and Git actions can reopen a path without
+        // the project handle. Keep them in ordinary local previews only.
+        if (!project)
+            add(tools, excerpt::menu(
+                           parent, path, view, [this] { return selection(); },
+                           [this](const string &text) { status(text); }));
         auto *stack = gtk_stack_new();
         gtk_stack_add_child(GTK_STACK(stack), view);
         gtk_stack_add_child(GTK_STACK(stack), picture);
@@ -548,6 +565,22 @@ void local::preview_selected_file(GtkWindow *parent, const string &path) {
     auto *preview = new Preview;
     preview->path = fs::path(path).lexically_normal().string();
     preview->build(parent, false);
+}
+
+void preview_reference(GtkWindow *parent, const string &path, int line, int column, int last,
+                       std::shared_ptr<const local::ProjectRoot> root) {
+    if (!root || !root->contains(path))
+        return;
+    auto *p = new Preview;
+    p->project = std::move(root);
+    p->path = path;
+    p->line = std::max(1, line);
+    p->last = line > 0 ? std::max(line, last) : 1;
+    p->column = line > 0 ? std::max(0, column) : 0;
+    p->reported = p->position();
+    p->build(parent, true);
+    if (line > 0)
+        p->status("Reported position " + p->reported + ". Check the local path before reading.");
 }
 
 void preview_file(GtkWindow *parent, const string &path, int line, int column) {

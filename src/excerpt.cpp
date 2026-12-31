@@ -166,11 +166,12 @@ string fenced(const Segment &part, const string &heading) {
 }
 } // namespace
 
-string read(const string &path) {
+string read(const string &path, const local::ProjectRoot *project) {
     check_path(path);
     // Pin a regular inode before opening for read. O_PATH avoids opening
     // devices or blocking on a FIFO, even if the name is replaced mid-read.
-    local::Fd pinned{local::lookup(path)};
+    auto pin = [&] { return project ? project->pin(path) : local::lookup(path); };
+    local::Fd pinned{pin()};
     struct stat st{};
     if (pinned.fd < 0 || fstat(pinned.fd, &st) || !S_ISREG(st.st_mode))
         throw runtime_error("Choose a readable regular file without symbolic links.");
@@ -196,7 +197,7 @@ string read(const string &path) {
     bytes.resize(size);
     check_source(bytes);
     normalize(bytes);
-    local::Fd current{local::lookup(path)};
+    local::Fd current{pin()};
     if (!unchanged(current.fd, st))
         throw runtime_error(changed);
     return bytes;

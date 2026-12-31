@@ -2,6 +2,10 @@
 #include <string>
 #include <vector>
 
+namespace temper::local {
+class ProjectRoot;
+}
+
 namespace temper::excerpt {
 struct Segment {
     std::string path;
@@ -13,7 +17,7 @@ struct Segment {
 // Segment text has line separators between selected lines, no added final LF.
 // Raw untrusted input must be checked before creating segments.
 // Validation failures throw std::runtime_error with a user-facing reason.
-std::string read(const std::string &path);
+std::string read(const std::string &path, const local::ProjectRoot *project = nullptr);
 Segment select(const std::string &path, const std::string &source, int first, int last);
 std::string link(const Segment &part);
 std::string markdown(const Segment &part);

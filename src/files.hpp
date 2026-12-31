@@ -1,10 +1,14 @@
 #pragma once
 #include <functional>
 #include <gtk/gtk.h>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace temper {
+namespace local {
+class ProjectRoot;
+}
 // Capture the intended terminal when the menu opens. Invoke only after all
 // local paths have been checked, and reject a stale target at that point.
 using FilePathInsert = std::function<bool(const std::vector<std::string> &)>;
@@ -20,4 +24,8 @@ void focus_file_location(GtkWidget *panel);
 void follow_files(GtkWidget *panel, const std::string &cwd);
 // The first read of a terminal-reported path requires confirmation.
 void preview_file(GtkWindow *parent, const std::string &absolute_path, int line = 1, int column = 0);
+// Explicit structured reference. Ask before reading, then select the
+// requested range or a one-based character column if present.
+void preview_reference(GtkWindow *parent, const std::string &absolute_path, int line, int column, int last,
+                       std::shared_ptr<const local::ProjectRoot> root);
 } // namespace temper
