@@ -264,8 +264,13 @@ void check_reload(GtkWindow *parent, const string &path) {
     auto *wrap = GTK_TOGGLE_BUTTON(find(p.window, GTK_TYPE_TOGGLE_BUTTON, "Wrap"));
     auto *reload = find(p.window, GTK_TYPE_BUTTON, "Reload");
     assert(go && wrap && reload);
-    auto fresh = [&] {
+    auto fresh = [&](bool lose_primary = false) {
         g_signal_emit_by_name(reload, "clicked");
+        if (lose_primary) {
+            GtkTextIter cursor;
+            gtk_text_buffer_get_iter_at_mark(p.buffer, &cursor, gtk_text_buffer_get_insert(p.buffer));
+            gtk_text_buffer_place_cursor(p.buffer, &cursor);
+        }
         wait_for([&] { return gtk_widget_get_sensitive(reload); }, "reload finished");
     };
     auto jump = [&](const char *pos) {
@@ -280,13 +285,15 @@ void check_reload(GtkWindow *parent, const string &path) {
     p.focus();
     auto a = p.line(1), b = p.line(2);
     gtk_text_buffer_select_range(p.buffer, &a, &b);
-    fresh();
+    fresh(true);
     assert(gtk_toggle_button_get_active(wrap));
     assert(gtk_text_buffer_get_selection_bounds(p.buffer, &a, &b));
     assert(gtk_text_iter_get_offset(&a) == 0 && gtk_text_iter_get_offset(&b) == 2);
     assert(string(gtk_editable_get_text(go)) == "1-2");
     fs::rename(path, path + ".bak");
-    fresh();
+    fresh(true);
+    assert(gtk_text_buffer_get_selection_bounds(p.buffer, &a, &b));
+    assert(gtk_text_iter_get_offset(&a) == 0 && gtk_text_iter_get_offset(&b) == 2);
     auto *notice = find(p.window, GTK_TYPE_LABEL, "Showing the last preview");
     assert(notice && gtk_widget_get_visible(notice));
     jump("2");

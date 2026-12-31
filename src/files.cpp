@@ -583,6 +583,16 @@ struct Preview {
         gtk_text_buffer_get_iter_at_mark(buffer, &bound, gtk_text_buffer_get_selection_bound(buffer));
         return {gtk_text_iter_get_offset(&cursor), gtk_text_iter_get_offset(&bound)};
     }
+    void retain_selection() {
+        // GTK can release the primary selection while the toolbar changes
+        // focus. Restore it only when the same snapshot remains on screen
+        // and the user has not made a new selection or moved the cursor.
+        auto [cursor, bound] = prior_selection;
+        if (cursor != bound && selection_offsets() == std::pair{cursor, cursor}) {
+            auto a = at(cursor), b = at(bound);
+            gtk_text_buffer_select_range(buffer, &a, &b);
+        }
+    }
     void loaded(Source file) {
         gtk_widget_set_sensitive(read, true);
         bool have_snapshot = data.image || !data.offsets.empty();
@@ -595,6 +605,7 @@ struct Preview {
             gtk_widget_set_visible(notice, true);
             gtk_widget_set_visible(wrap, !data.text.empty());
             gtk_widget_set_visible(copy_text, !data.offsets.empty());
+            retain_selection();
             return status("");
         }
         gtk_widget_set_visible(notice, false);
@@ -623,14 +634,7 @@ struct Preview {
             if (!same)
                 replace_source(restore);
             else {
-                // GTK can release the primary selection while the toolbar
-                // changes focus. Only restore it on identical text, and
-                // never replace a new selection or a moved cursor.
-                auto [cursor, bound] = prior_selection;
-                if (cursor != bound && selection_offsets() == std::pair{cursor, cursor}) {
-                    auto a = at(cursor), b = at(bound);
-                    gtk_text_buffer_select_range(buffer, &a, &b);
-                }
+                retain_selection();
                 status("Up to date");
             }
             describe();
