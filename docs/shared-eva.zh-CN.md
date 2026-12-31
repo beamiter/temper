@@ -17,6 +17,20 @@ Temper 可以连接当前用户的 [jcompaniond](https://github.com/beamiter/jco
 - **Memory** 中可选择当前项目、已绑定任务或全局范围。点击 **List** 搜索，用 **Next** 翻到更早的条目。全局记忆可供使用同一配置的应用读取。
 - **Provider settings** 可检查模型和使用量、暂停云端或选择按需调用。模式变更影响协调器的整个配置。**Local status** 只检查本机状态，**Test connection** 确认后可能发起计费请求。Temper 不读取协调器的模型密钥。
 
+## 从 Anvil 或 Forge 读取任务材料
+
+在上游保存 Mission，关联任务的那次运行并保存任务材料。保持上游的本机 Workspace 服务运行。Temper 通过 [jterm_core 的 v2 协议](https://github.com/beamiter/jterm_core/tree/5271d1a4016de264b0d998c164e2b954f6a144ab/src/agent_workspace) 读取。选择 Mission ID 时请使用 1–128 个 ASCII 字母、数字、下划线、连字符或冒号。普通 Eva 项目名允许的点号在上游 Mission ID 中无效。
+
+- **只查看。** 在普通本地终端按 Ctrl+Shift+P，搜索 **Workspace materials**，输入 ID 并点 **Load tasks**。按 Ctrl+F 搜索仓库路径、任务编号或运行编号，回车打开首项。Ctrl+R 核对当前材料，F5 重载整个列表。独立窗口不会向 Eva 发送任何内容。私密标签、远程窗格和安全模式没有此入口。
+- **附到一个问题。** 在 **Eva → Project** 设置相同的 ID，打开 **Ask Eva → Materials → Workspace…**。此处 ID 已固定。若正在监看 Shell 命令，请等监看结束。列表按当前项目筛选。若 Eva 已绑定原生任务，还须与该任务编号匹配。
+- **核对来源。** 区分项目版本、任务运行和材料版本。核对正文、材料 ID、来源会话、事件和来源版本。**Partial (truncated)** 表示原材料只保留了一部分。没有外部来源的材料标为 **Authored material**。日志和补丁来自保存时的内容，磁盘上的文件可以已经变化。
+- **检查再发送。** 输入问题并点 **Review question**。问题框与 Ask Eva 共用。此页只附带选中的已保存材料，本地编辑中的材料不参与。**Prepare locally** 会向 Eva 协调器上传材料和来源并请求一次性回执。项目、会话、版本、笔记、材料 ID、类型、标签、原文、来源及截断标记随材料发送。任务运行编号和目录等核对信息不会额外加入材料包，但会话编号或正文自身可能含有路径。读完全文并确认可交给当前模型后，在 60 秒内点 **Send once**。连续问答仍遵循已有会话设置。
+- **来源失效。** 准备和发送前分别重新查询。若任务被锁定、项目成员关系变化、运行或目录不匹配、原始记录不可用，或同一版本的正文有变化，操作会停止。回到 Workspace 重新选择。离开审阅页、关闭或断开连接会取消当前准备，普通 **Send** 不会沿用该回执。
+
+**连接范围。** 只连接 Linux 同一用户已启动的本地服务。先检查 `JTERM_WORKSPACE_STATE_DIR`，否则使用 `$XDG_STATE_HOME/jterm/agent-workspace` 或 `~/.local/state/jterm/agent-workspace`。上游对长路径使用临时运行目录，两个进程需要一致的路径设置。目录和套接字须属当前用户、权限私有、路径无符号链接。客户端不会启动进程、直接打开上游数据库、取得控制权或写入任务。上游服务可以按自身规则维护状态。
+
+**限制。** 仅显示已保存且可核实的任务。列出关联需要 `ReadMission`，选择任务需要 `InspectNative`、`ReadContext` 和 `ReadReviewedContext`。每帧最多 12 MiB。材料限制为 16 项、65,536 个 UTF-8 字节，编码后的包最多 512 KiB。旧服务不支持这些查询时不能载入。尚不支持向上游保存草稿、同步执行状态或接管任务。
+
 ## 为一个问题附带材料
 
 设置项目后，在 **Ask Eva → Materials** 整理目标、已完成事项、待办和约束。此页与 **Ask Eva** 共用问题框。普通 **Send** 只走普通问答流程，无论有没有保存过材料，都不会自动附带它们。
@@ -106,6 +120,8 @@ Temper 可以连接当前用户的 [jcompaniond](https://github.com/beamiter/jco
 **Needs you** 可读通知、刷新和停止目标提醒、审阅记忆和任务提案。项目内的代理任务需要先核对提案。接受后协调器可发来交接请求。Temper 会显示标题和目标，命令栏保持空白。自行填写命令和可选验证命令，创建草稿后仍须在本地队列中审阅并启动。交接只在原连接和上下文有效时回报任务标识、阶段与验证状态，不回传命令或日志。
 
 ## 兼容范围和验证
+
+Workspace 材料已用 [jterm_core 5271d1a](https://github.com/beamiter/jterm_core/tree/5271d1a4016de264b0d998c164e2b954f6a144ab) 的 `jterm-sessiond` 和独立的离线 `jcompaniond` 联调。在临时仓库保存合成任务和中文摘录，Temper 能载入原文并取得一次性回执。仅将来源从 `source-v1` 更新到 `source-v2`，材料版本仍为 1，点击 **Send once** 后复核阻止了发送，问题和本地草稿得以保留。这项测试没有启动 Anvil 或 Forge 图形前端，也没有调用在线模型。
 
 默认使用 v1 扩展握手。协调器明确返回 `invalid_schema` 时，依次尝试支持保留报告但没有节点准备和修复的工作区、不含保留报告的扩展工作区、旧版工作区和只显示角色的基础协议。每次降级都需要明确拒绝。旧版工作区没有材料发送、移交历史分页、记忆类型与置信度和计划恢复码。也可显式指定 `TEMPER_EVA_PROTOCOL=legacy`，只使用角色显示、动效和撤回等基础功能。关闭时等待清空帧的原生显示证明和协调器确认。桌面无法提供真实显示时间或仍欠清空确认时，窗口可能持续等待。
 

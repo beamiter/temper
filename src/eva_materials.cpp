@@ -1,8 +1,11 @@
 #include "eva_materials.hpp"
 #include "ui.hpp"
+#include "workspace_context.hpp"
+#include "workspace_text.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
+#include <set>
 #include <stdexcept>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -221,6 +224,118 @@ string Packet::preview() const {
     return result;
 }
 
+namespace {
+// Preserve the Workspace owner's identifiers and evidence. Unlike the local
+// editor, this path must never generate IDs, infer sources or trim content.
+struct WorkspacePacket {
+    string wire;
+    size_t bytes;
+};
+
+void workspace_text(const string &s, size_t cap, bool body = false) {
+    if (s.size() > cap || (!body && s.empty()) || !workspace::plain(s, body))
+        throw runtime_error("Invalid or oversized saved Workspace text.");
+}
+
+WorkspacePacket workspace_packet(const workspace::Context &context) {
+    const auto &t = context.task;
+    if (!valid_id(t.project) || t.project_revision <= 0 || t.project_revision == INT64_MAX ||
+        t.source_sequence < 0 || t.source_sequence == INT64_MAX || context.revision <= 0 ||
+        context.revision == INT64_MAX || t.task_id.size() != 36 ||
+        !g_uuid_string_is_valid(t.task_id.c_str()) || t.task_id.find_first_of("ABCDEF") != string::npos ||
+        !context.cwd.starts_with('/'))
+        throw runtime_error("Invalid saved Workspace task or revision.");
+    workspace_text(t.conversation, 32768);
+    workspace_text(t.run_id, 256);
+    const char *run = t.run_id.c_str();
+    while (*run && g_unichar_isspace(g_utf8_get_char(run)))
+        run = g_utf8_next_char(run);
+    if (!*run)
+        throw runtime_error("Missing Workspace run identity.");
+    workspace_text(context.cwd, 4096);
+    if (!t.repository.empty())
+        workspace_text(t.repository, 4096);
+    if (context.materials.size() > max_items)
+        throw runtime_error("The saved Workspace packet exceeds 16 materials.");
+    size_t bytes = 0;
+    auto account = [&](const string &s, size_t cap = max_bytes) {
+        workspace_text(s, min(cap, max_bytes - bytes), true);
+        bytes += s.size();
+    };
+    g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
+    auto *obj = json_object_new();
+    json_node_take_object(node, obj);
+    json_object_set_int_member(obj, "schema_version", 1);
+    set(obj, "project_id", t.project);
+    set(obj, "conversation", t.conversation);
+    json_object_set_int_member(obj, "revision", context.revision);
+    for (size_t i = 0; i < fields.size(); ++i) {
+        account(context.notes[i]);
+        set(obj, fields[i], context.notes[i]);
+    }
+    auto *array = json_array_new();
+    json_object_set_array_member(obj, "materials", array);
+    std::set<string_view> ids;
+    for (const auto &m : context.materials) {
+        if (!valid_id(m.id) || !ids.insert(m.id).second || ranges::find(kinds, m.kind) == kinds.end())
+            throw runtime_error("Invalid or repeated Workspace material identity or type.");
+        account(m.label, 256);
+        account(m.text);
+        auto *item = json_object_new();
+        json_array_add_object_element(array, item);
+        set(item, "id", m.id);
+        set(item, "label", m.label);
+        set(item, "kind", m.kind);
+        set(item, "text", m.text);
+        if (m.conversation.empty() && m.event_id.empty() && m.revision.empty()) {
+            json_object_set_null_member(item, "source");
+        } else {
+            workspace_text(m.conversation, 32768);
+            workspace_text(m.event_id, 512);
+            workspace_text(m.revision, 256);
+            auto *source = json_object_new();
+            json_object_set_object_member(item, "source", source);
+            set(source, "conversation", m.conversation);
+            set(source, "event_id", m.event_id);
+            set(source, "revision", m.revision);
+        }
+        json_object_set_boolean_member(item, "truncated", m.truncated);
+    }
+    auto wire = ui::take(json_to_string(node, false));
+    if (wire.size() > max_upload)
+        throw runtime_error("Encoded Workspace materials exceed 512 KiB.");
+    return {std::move(wire), bytes};
+}
+} // namespace
+
+string workspace_preview(const workspace::Context &context) {
+    const auto packet = workspace_packet(context);
+    const auto &t = context.task;
+    string result = "Workspace task   " + t.task_id + "\nRun   " + t.run_id + "\nDirectory   " + context.cwd +
+                    "\nProject revision   " + to_string(t.project_revision) + "\nSource sequence   " +
+                    to_string(t.source_sequence);
+    if (!t.repository.empty())
+        result += "\nRepository   " + t.repository;
+    result += "\n\nSaved materials   ·   " + to_string(packet.bytes) + " text bytes\nProject   " + t.project +
+              "\nConversation   " + t.conversation + "\nSaved revision   " + to_string(context.revision);
+    constexpr array titles{"Goal", "Completed", "Remaining", "Constraints"};
+    for (size_t i = 0; i < titles.size(); ++i)
+        result += "\n\n" + string(titles[i]) + "\n" + context.notes[i];
+    for (size_t i = 0; i < context.materials.size(); ++i) {
+        const auto &m = context.materials[i];
+        result += "\n\nMaterial " + to_string(i + 1) + "   ·   " + m.kind + "\nID   " + m.id + "\nLabel   " +
+                  m.label;
+        if (m.conversation.empty())
+            result += "\nAuthored material";
+        else
+            result += "\nSource conversation   " + m.conversation + "\nSource event   " + m.event_id +
+                      "\nSource revision   " + m.revision;
+        result += m.truncated ? "\nCoverage   Partial (truncated)" : "\nCoverage   Complete saved material";
+        result += "\nText   ·   " + to_string(m.text.size()) + " bytes\n" + m.text;
+    }
+    return result;
+}
+
 Store::Store(const EvaContext &context)
     : project(context.project_id), name(sha(project + "\n" + context.task_id) + ".json") {
 }
@@ -314,11 +429,34 @@ bool Upload::begin(const Packet &packet) {
         notice = e.what();
         return false;
     }
+    return start(packet.conversation, packet.revision, packet.items.size(), packet.bytes());
+}
+bool Upload::begin_workspace(const workspace::Context &context) {
+    if (busy())
+        return false;
+    const auto &scope = channel->context();
+    if (!channel->extended() || !channel->active() || scope.project_id != context.task.project ||
+        (!scope.task_id.empty() && scope.task_id != context.task.task_id)) {
+        notice = "Select the same Workspace project without an unrelated task or shell watch.";
+        return false;
+    }
+    size_t text_bytes;
+    try {
+        auto packet = workspace_packet(context);
+        payload = std::move(packet.wire);
+        text_bytes = packet.bytes;
+    } catch (const exception &e) {
+        notice = e.what();
+        return false;
+    }
+    return start(context.task.conversation, context.revision, context.materials.size(), text_bytes);
+}
+bool Upload::start(const string &id, int64_t saved_revision, size_t items, size_t text_bytes) {
     packet_id = ui::take(g_uuid_string_random());
-    conversation = packet.conversation;
-    revision = packet.revision;
-    count = packet.items.size();
-    bytes = packet.bytes();
+    conversation = id;
+    revision = saved_revision;
+    count = items;
+    bytes = text_bytes;
     digest = sha(payload);
     deadline = g_get_monotonic_time() + 60 * G_USEC_PER_SEC;
     state = State::Sending;

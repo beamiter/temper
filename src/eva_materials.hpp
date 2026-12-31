@@ -3,6 +3,10 @@
 #include <array>
 #include <string_view>
 
+namespace temper::workspace {
+struct Context;
+}
+
 namespace temper::materials {
 constexpr size_t max_bytes = 65536, max_items = 16;
 inline constexpr std::array kinds{"Note", "FileExcerpt", "Diff", "Log", "ConversationExcerpt"};
@@ -38,11 +42,14 @@ class Store {
     std::string project, name, baseline;
 };
 std::string read_excerpt(const std::string &path);
+// Exact saved Workspace evidence, separate from editable local packets.
+std::string workspace_preview(const workspace::Context &context);
 
 class Upload {
   public:
     explicit Upload(std::shared_ptr<EvaChannel> channel);
     bool begin(const Packet &packet);
+    bool begin_workspace(const workspace::Context &context);
     bool observe(JsonObject *message);
     void cancel();
     bool expire(int64_t now = g_get_monotonic_time());
@@ -61,6 +68,7 @@ class Upload {
     std::string packet_id, conversation, payload, digest, receipt, notice;
     size_t sequence = 0, offset = 0, count = 0, bytes = 0;
     int64_t revision = 0, deadline = 0;
+    bool start(const std::string &id, int64_t saved_revision, size_t items, size_t text_bytes);
     JsonObject *request(const char *type) const;
     bool transmit(JsonObject *o);
     void clear();

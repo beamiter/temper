@@ -1,5 +1,7 @@
 #include "eva_materials_ui.hpp"
+#include "file_access.hpp"
 #include "ui.hpp"
+#include "workspace_ui.hpp"
 #include <algorithm>
 #include <filesystem>
 #include <limits>
@@ -71,6 +73,18 @@ struct Panel final : Editor, enable_shared_from_this<Panel> {
     unsigned generation = 0;
     string pending_question;
     Action decision;
+    GtkWidget *browse{}, *return_button{};
+    GtkWindow *picker{};
+    shared_ptr<const workspace::Context> source;
+    shared_ptr<atomic_bool> verifying;
+    ~Panel() override {
+        if (verifying)
+            *verifying = true;
+    }
+    void close_picker() {
+        if (picker)
+            gtk_window_destroy(exchange(picker, nullptr));
+    }
     Panel(GtkTextBuffer *q, shared_ptr<EvaChannel> c, Submit s)
         : channel(std::move(c)), submit(std::move(s)), store(channel->context()), upload(channel),
           question(q) {
@@ -93,9 +107,12 @@ struct Panel final : Editor, enable_shared_from_this<Panel> {
     void enable(bool available, bool paused) override {
         if ((!available || paused != single) && gtk_stack_get_visible_child(GTK_STACK(stack)) == check)
             back();
+        if (!available || paused != single)
+            close_picker();
         allowed = available;
         single = paused;
         gtk_widget_set_sensitive(review, allowed);
+        gtk_widget_set_sensitive(browse, allowed);
         gtk_text_view_set_editable(question_view, allowed);
         gtk_label_set_text(GTK_LABEL(sess),
                            !allowed ? "Wait for the current conversation operation to finish."
@@ -104,6 +121,11 @@ struct Panel final : Editor, enable_shared_from_this<Panel> {
                                : "Continuous dialogue. Earlier exchanges may also accompany your question.");
     }
     void back() {
+        close_picker();
+        if (verifying)
+            *verifying = true;
+        verifying.reset();
+        source.reset();
         upload.cancel();
         pending_question.clear();
         gtk_text_buffer_set_text(preview, "", 0);
@@ -288,13 +310,40 @@ struct Panel final : Editor, enable_shared_from_this<Panel> {
         gtk_widget_set_sensitive(home, false);
         visible(alert, true);
     }
-    void start_review() {
+    void pick_workspace() {
+        if (!allowed || !channel->active() || picker || !gtk_widget_get_mapped(home))
+            return;
+        const auto &scope = channel->context();
+        if (!scope.task_id.empty() && !g_uuid_string_is_valid(scope.task_id.c_str()))
+            return say("Finish the shell watch before reviewing materials from another task.");
+        // Retire any pending local file excerpt before opening another source.
+        ++generation;
+        say("");
+        auto parent = GTK_WINDOW(gtk_widget_get_root(root));
+        auto weak = weak_from_this();
+        picker = workspace::browse_materials(
+            parent, scope.project_id, scope.task_id, question,
+            [weak, rev = generation](shared_ptr<const workspace::Context> snapshot) {
+                auto self = weak.lock();
+                if (!self || rev != self->generation || !self->allowed || !self->channel->active() ||
+                    !gtk_widget_get_mapped(self->home))
+                    return;
+                self->start_review(std::move(snapshot));
+            });
+        connect(GTK_WIDGET(picker), "unrealize", [weak] {
+            if (auto self = weak.lock())
+                self->picker = nullptr;
+        });
+    }
+    void start_review(shared_ptr<const workspace::Context> saved = {}) {
         try {
             if (!allowed)
                 return;
-            collect();
-            packet.encode();
-            store.verify();
+            if (!saved) {
+                collect();
+                packet.encode();
+                store.verify();
+            }
             auto q = contents(question, 8192);
             auto *p = q.c_str();
             while (*p && g_unichar_isspace(g_utf8_get_char(p)))
@@ -302,8 +351,13 @@ struct Panel final : Editor, enable_shared_from_this<Panel> {
             if (!*p)
                 return say("Write a question first.");
             pending_question = q;
-            string value = "Question\n" + q + "\n\nMaterials   ·   " + to_string(packet.bytes()) +
-                           " bytes\n" + packet.preview();
+            string value = "Question\n" + q + "\n\n";
+            if (saved) {
+                value += workspace_preview(*saved);
+                source = std::move(saved);
+            } else
+                value += "Materials   ·   " + to_string(packet.bytes()) + " bytes\n" + packet.preview();
+            gtk_button_set_label(GTK_BUTTON(return_button), source ? "Back to draft" : "Back to edit");
             const auto &task = channel->context().task_id;
             if (!task.empty())
                 value = "Task   " + task + "\n\n" + value;
@@ -315,13 +369,17 @@ struct Panel final : Editor, enable_shared_from_this<Panel> {
         }
     }
     void refresh() {
-        bool ready = allowed && upload.ready();
+        bool ready = allowed && !verifying && upload.ready();
         gtk_widget_set_sensitive(send, ready);
         if (ready)
             gtk_widget_add_css_class(send, "suggested-action");
         else
             gtk_widget_remove_css_class(send, "suggested-action");
-        gtk_widget_set_sensitive(prepare, allowed && !upload.busy());
+        gtk_widget_set_sensitive(prepare, allowed && !verifying && !upload.busy());
+        if (verifying) {
+            gtk_label_set_text(GTK_LABEL(receipt), "Rechecking the saved task, revision and sources…");
+            return;
+        }
         gtk_label_set_text(GTK_LABEL(receipt), upload.status().empty()
                                                    ? "Check the full text below. Prepare sends the materials "
                                                      "to the local coordinator for 60 seconds."
@@ -343,16 +401,55 @@ struct Panel final : Editor, enable_shared_from_this<Panel> {
             },
             500);
     }
+    bool active_review() const {
+        return allowed && channel->active() && gtk_stack_get_visible_child(GTK_STACK(stack)) == check &&
+               gtk_widget_get_mapped(check);
+    }
     void proceed(bool approve) {
-        if (!allowed || gtk_stack_get_visible_child(GTK_STACK(stack)) != check ||
-            !gtk_widget_get_mapped(check))
+        if (!active_review() || verifying || (approve ? !upload.ready() : upload.busy()))
+            return;
+        if (!source)
+            return complete(approve);
+        // Both prepare and send require a fresh check. A delayed response
+        // from an earlier dialog must never submit a different question.
+        verifying = make_shared<atomic_bool>(false);
+        refresh();
+        local::background<string>(
+            root,
+            [saved = source, token = verifying] {
+                try {
+                    workspace::verify_context(*saved, *token);
+                    return string{};
+                } catch (const exception &e) {
+                    return string(e.what());
+                }
+            },
+            [weak = weak_from_this(), token = verifying, rev = generation, approve](string error) {
+                auto self = weak.lock();
+                if (!self || *token || token != self->verifying || rev != self->generation)
+                    return;
+                self->verifying.reset();
+                if (!self->active_review()) {
+                    self->back();
+                    return;
+                }
+                if (!error.empty()) {
+                    self->back();
+                    return self->say(error + " Reopen Workspace to review the current materials.");
+                }
+                self->complete(approve);
+            });
+    }
+    void complete(bool approve) {
+        if (!active_review())
             return;
         try {
             if (contents(question, 8192) != pending_question)
                 throw runtime_error("The question changed. Review the current draft again.");
-            store.verify();
+            if (!source)
+                store.verify();
             if (!approve) {
-                if (upload.begin(packet))
+                if (source ? upload.begin_workspace(*source) : upload.begin(packet))
                     tick();
                 refresh();
             } else if (upload.ready()) {
@@ -363,8 +460,10 @@ struct Panel final : Editor, enable_shared_from_this<Panel> {
                     back();
                     say("Unable to submit. Review the materials again.");
                 }
-            } else
+            } else {
+                upload.expire();
                 refresh();
+            }
         } catch (const exception &e) {
             back();
             say(e.what());
@@ -379,6 +478,9 @@ struct Panel final : Editor, enable_shared_from_this<Panel> {
             title += "  ·  " + channel->context().task_id;
         auto *scope = add(head, expand(label(title, "title")));
         gtk_widget_set_tooltip_text(scope, title.c_str());
+        browse = add(head, button(
+                               "Workspace…", [this] { pick_workspace(); },
+                               "Review saved Anvil or Forge task materials separately from this draft"));
         add(head, button("Load saved", [this] {
                 confirm("Replace this draft with the saved project materials?", [this] {
                     packet = store.load();
@@ -463,7 +565,7 @@ struct Panel final : Editor, enable_shared_from_this<Panel> {
         info(check, "Send once lets Eva process this question and the reviewed materials with its configured "
                     "provider. Replies can include excerpts.");
         auto *actions = add(check, row());
-        add(actions, button("Back to edit", [this] { back(); }));
+        return_button = add(actions, button("Back to edit", [this] { back(); }));
         add(actions, expand(label("")));
         prepare = add(actions, button("Prepare locally", [this] { proceed(false); }));
         send = add(actions, button("Send once", [this] { proceed(true); }));
@@ -472,6 +574,7 @@ struct Panel final : Editor, enable_shared_from_this<Panel> {
         populate();
         enable(false, true);
         connect(root, "unmap", [this] {
+            close_picker();
             if (gtk_stack_get_visible_child(GTK_STACK(stack)) == check || decision)
                 back();
             else
