@@ -38,10 +38,22 @@ def exercise(proc, home):
     def title(name):
         wait(lambda: xdo("getwindowname", win).startswith(name + " "), f"tab {name}")
 
+    def click(point, expected):
+        # X11 can batch motion with button events. Let GTK pick the new target.
+        xdo("mousemove", "--window", win, *point, "sleep", ".04", "click", 1)
+        def switched():
+            visible = xdo("getwindowname", win)
+            assert not windows("^Rename tab$"), f"Rename opened on single click at {point}, title={visible}"
+            return visible.startswith(expected + " ")
+        wait(switched, f"{point} switched to {expected}, title={xdo('getwindowname', win)}")
+
     def rename(point, text, private=False):
-        # The first click can switch pages, destroying the original tab button.
-        time.sleep(.45)
-        xdo("mousemove", "--window", win, *point, "click", "--repeat", 2, "--delay", 100, 1)
+        if point is None:
+            key("F3")
+        else:
+            time.sleep(.45)
+            xdo("mousemove", "--window", win, *point, "sleep", ".04",
+                "click", "--repeat", 2, "--delay", 100, 1)
         dialog = wait(lambda: windows("^Rename tab$"), f"rename dialog at {point}")
         xdo("windowfocus", "--sync", dialog)
         if text is None:
@@ -57,24 +69,45 @@ def exercise(proc, home):
             title("Private" if private else text)
 
     wait(lambda: (home / "ready").exists(), "first shell")
+    rename(None, "SessionA")
     key("ctrl+shift+t")
     wait(lambda: (home / "ready").read_text().count("\n") == 2, "second shell")
+    rename(None, "SessionB")
     xdo("type", "--delay", 12, "--", "echo preserved > draft")
+    names = ("SessionA", "SessionB")
     for layout, first, second in (("Top", (430, 70), (616, 70)), ("Side", (58, 252), (58, 290))):
         if layout == "Side":
             key("ctrl+alt+b")
+            time.sleep(.4)
+        # Check the coordinates against the actual titles before testing double clicks.
+        title(names[1])
+        click(first, names[0])
+        time.sleep(.45)
+        click(second, names[1])
+        print(f"{layout} single clicks {first} → {names[0]}, {second} → {names[1]}", flush=True)
+        names = (layout + "First", layout + "Second")
         rename(first, layout + "First")   # background tab
         rename(first, None)              # current tab, Escape
         title(layout + "First")
         rename(second, layout + "Second")
         time.sleep(.45)
-        # Deliberately put both titles within GTK's double-click distance.
-        xdo("mousemove", "--window", win, *first, "click", 1,
-            "mousemove", "--window", win, *second, "click", 1,
-            "mousemove", "--window", win, *first, "click", 1)
-        time.sleep(.2)
-        assert not windows("^Rename tab$"), f"{layout}: two adjacent tabs renamed"
-        title(layout + "First")
+        # An intervening press outside the title must break a double click,
+        # even when it leaves the active tab unchanged.
+        if layout == "Side":
+            xdo("mousemove", "--window", win, *second, "sleep", ".025", "click", 1,
+                "mousemove", "--window", win, 58, 204, "sleep", ".025", "click", 1,
+                "mousemove", "--window", win, *second, "sleep", ".025", "click", 1)
+            time.sleep(.3)
+            assert not windows("^Rename tab$"), "Nonconsecutive presses renamed a tab"
+            title(layout + "Second")
+            print("PASS intervening click cancels double-click", flush=True)
+            time.sleep(.25)
+        # The adjacent titles are within GTK's double-click distance. Verify
+        # the intermediate page actually gained focus before returning to A.
+        click(first, names[0])
+        click(second, names[1])
+        click(first, names[0])
+        assert not windows("^Rename tab$"), f"{layout} adjacent clicks opened Rename tab"
         key("ctrl+2")
         title(layout + "Second")
         print(f"PASS {layout}: background, active, cancel and adjacent titles", flush=True)
@@ -108,7 +141,7 @@ with tempfile.TemporaryDirectory(prefix="temper-rename-") as tmp:
     (home / "config/temper/config.toml").write_text(
         'shell = "/bin/bash"\nshow_welcome_on_startup = false\ntab_placement = "top"\n'
         'workspace_wallpaper = false\nwallpaper_animation = false\n'
-        'ai_enabled = false\neva_companion_enabled = false\n[keybindings]\ntoggle_tab_privacy = "F4"\n')
+        'ai_enabled = false\neva_companion_enabled = false\n[keybindings]\nrename_tab = "F3"\ntoggle_tab_privacy = "F4"\n')
     (home / ".bashrc").write_text('unset HISTFILE\nPS1="test $ "\necho $$ >> "$HOME/ready"\n')
     env = {k: os.environ[k] for k in ("DISPLAY", "XAUTHORITY", "PATH", "LD_LIBRARY_PATH", "XDG_DATA_DIRS")
            if k in os.environ}

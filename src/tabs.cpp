@@ -577,7 +577,7 @@ struct TabRow {
     Tab *tab;
     weak_ptr<Terminal> terminal;
     size_t panes;
-    bool plain_press = false;
+    guint64 first_press = 0;
 };
 
 TabRow *tab_row(GtkWidget *button) {
@@ -671,15 +671,19 @@ void Window::refresh_tabs() {
             auto *press = gtk_gesture_click_new();
             gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(press), GDK_BUTTON_PRIMARY);
             gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(press), GTK_PHASE_CAPTURE);
-            auto pressed = +[](GtkGestureClick *gesture, int count, double, double, Window *self) {
+            auto pressed = +[](GtkGestureClick *gesture, int count, double x, double y, Window *self) {
                 auto *controller = GTK_EVENT_CONTROLLER(gesture);
-                auto *item = tab_row(gtk_event_controller_get_widget(controller));
+                auto *button = gtk_event_controller_get_widget(controller);
+                auto *item = tab_row(button);
                 if (!item || self->closing)
                     return;
                 auto mods = gtk_event_controller_get_current_event_state(controller);
-                bool plain = !(mods & gtk_accelerator_get_default_mod_mask());
-                bool twice = count == 2 && plain && item->plain_press;
-                item->plain_press = count == 1 && plain;
+                bool plain =
+                    !(mods & gtk_accelerator_get_default_mod_mask()) && gtk_widget_contains(button, x, y);
+                // A quick A-B-A sequence can be the second press seen by A.
+                bool twice =
+                    count == 2 && plain && item->first_press && item->first_press + 1 == self->pointer_press;
+                item->first_press = count == 1 && plain ? self->pointer_press : 0;
                 if (!twice || self->current != item->tab || item->terminal.lock() != self->active()->term)
                     return;
                 gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);

@@ -49,6 +49,7 @@ class Window {
     CardEnter card_enter;
     std::map<std::pair<guint, guint>, ui::Action> shortcuts;
     Tab *current{}, *previous{};
+    guint64 pointer_press = 0;
     std::string tab_query, preview_theme;
     GtkWidget *preview_title{};
     bool closing = false, dirty = false;

@@ -286,6 +286,18 @@ void Window::build() {
         }),
         this);
     gtk_widget_add_controller(GTK_WIDGET(win), keys);
+    // Per-widget gestures do not see presses on siblings. Count every button
+    // press before its target handles it, including gaps and close buttons.
+    auto *pointer = gtk_event_controller_legacy_new();
+    gtk_event_controller_set_propagation_phase(pointer, GTK_PHASE_CAPTURE);
+    g_signal_connect(pointer, "event",
+                     G_CALLBACK(+[](GtkEventControllerLegacy *, GdkEvent *event, Window *self) -> gboolean {
+                         if (gdk_event_get_event_type(event) == GDK_BUTTON_PRESS)
+                             ++self->pointer_press;
+                         return false;
+                     }),
+                     this);
+    gtk_widget_add_controller(GTK_WIDGET(win), pointer);
     g_signal_connect(win, "close-request", G_CALLBACK(+[](GtkWindow *, Window *self) -> gboolean {
                          if (self->closing)
                              return true;
