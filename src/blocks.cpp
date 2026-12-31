@@ -247,6 +247,7 @@ struct CardRange {
     GtkWidget *bar, *count;
     std::vector<std::uint64_t> ids;
     int anchor = -1, cursor = -1;
+    std::uint64_t output_origin = 0;
     double start_y = 0;
     std::weak_ptr<Terminal> owner;
 
@@ -270,6 +271,7 @@ struct CardRange {
 
     void reset() {
         ids.clear();
+        output_origin = 0;
         anchor = cursor = -1;
         visible(bar, false);
         mark_selection(pane);
@@ -290,18 +292,104 @@ struct CardRange {
     static void begin(GtkGestureDrag *gesture, double x, double y, CardRange *r) {
         if (r->owner.expired())
             return;
+        if (r->output_origin)
+            r->reset();
         auto *p = r->pane;
-        // Leave native label selection, scrolling and action buttons alone.
         auto *target = gtk_widget_pick(p->feed, x, y, GTK_PICK_DEFAULT);
         for (auto *w = target; w && w != p->feed; w = gtk_widget_get_parent(w)) {
-            if (GTK_IS_EDITABLE(w) || (GTK_IS_LABEL(w) && gtk_label_get_selectable(GTK_LABEL(w))) ||
-                GTK_IS_SCROLLBAR(w) || (GTK_IS_BUTTON(w) && !gtk_widget_has_css_class(w, "command-header"))) {
+            if (GTK_IS_LABEL(w) && gtk_label_get_selectable(GTK_LABEL(w))) {
+                // GtkLabel claims its own gesture. Remember the press without
+                // intercepting any of its native character/word selection.
+                auto *event = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(gesture));
+                int at = r->hit(y);
+                if (event && gdk_event_get_event_type(event) == GDK_BUTTON_PRESS && at >= 0 &&
+                    at < int(p->blocks.size()))
+                    r->output_origin = p->blocks[at].id;
+                gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_DENIED);
+                return;
+            }
+            if (GTK_IS_EDITABLE(w) || gtk_widget_has_css_class(w, "block-filter") || GTK_IS_SCROLLBAR(w) ||
+                (GTK_IS_BUTTON(w) && !gtk_widget_has_css_class(w, "command-header"))) {
                 gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_DENIED);
                 return;
             }
         }
         r->start_y = y;
         r->anchor = r->cursor = r->hit(y);
+    }
+
+    // Legacy events are in surface coordinates. A move over another pane,
+    // the prompt or a gap between cards is not a new selection endpoint.
+    int output_hit(GdkEvent *event) const {
+        auto *native = gtk_widget_get_native(pane->feed);
+        double x, y, dx, dy;
+        if (!native || gtk_native_get_surface(native) != gdk_event_get_surface(event) ||
+            !gdk_event_get_position(event, &x, &y))
+            return -1;
+        gtk_native_get_surface_transform(native, &dx, &dy);
+        graphene_point_t point{float(x - dx), float(y - dy)}, local;
+        if (!gtk_widget_compute_point(GTK_WIDGET(native), pane->feed, &point, &local))
+            return -1;
+        auto *target = gtk_widget_pick(pane->feed, local.x, local.y, GTK_PICK_DEFAULT);
+        return target && gtk_widget_is_ancestor(target, pane->list) ? hit(local.y) : -1;
+    }
+
+    // Capture motion independently of GTK's gesture arbitration. After a
+    // crossing, keep just one whole-card range, even if the drag reverses.
+    // Forward release normally, including when a native gesture never crossed.
+    static gboolean output_event(GtkEventControllerLegacy *, GdkEvent *event, CardRange *r) {
+        if (!r->output_origin || r->owner.expired())
+            return false;
+        auto type = gdk_event_get_event_type(event);
+        if (type == GDK_GRAB_BROKEN) {
+            r->reset();
+            return false;
+        }
+        bool release = type == GDK_BUTTON_RELEASE && gdk_button_event_get_button(event) == GDK_BUTTON_PRIMARY;
+        if (!release &&
+            (type != GDK_MOTION_NOTIFY || !(gdk_event_get_modifier_state(event) & GDK_BUTTON1_MASK)))
+            return false;
+        auto *p = r->pane;
+        int origin = block_menu::retained(p->blocks, r->output_origin);
+        if (origin < 0 || (r->anchor >= 0 && r->anchor != origin) || p->running) {
+            r->reset();
+            return false;
+        }
+        int at = r->output_hit(event);
+        if (at >= 0 && at < int(p->blocks.size())) {
+            if (r->anchor < 0 && at != origin) {
+                auto *focus = gtk_root_get_focus(gtk_widget_get_root(p->feed));
+                if (GTK_IS_LABEL(focus) && gtk_widget_is_ancestor(focus, p->list)) {
+                    gtk_widget_grab_focus(p->term->widget());
+                    // Retire the label's active drag as a whole. Clearing
+                    // just its selection can leave the next drag without
+                    // focus after a tab switch interrupts the release.
+                    gtk_label_set_selectable(GTK_LABEL(focus), false);
+                    gtk_label_set_selectable(GTK_LABEL(focus), true);
+                }
+                if (vte_terminal_get_has_selection(p->term->vte))
+                    vte_terminal_unselect_all(p->term->vte);
+                r->anchor = r->cursor = origin;
+            }
+            if (r->anchor >= 0 && at != r->cursor) {
+                r->cursor = at;
+                r->select(origin, at);
+            }
+        }
+        if (!release)
+            return r->anchor >= 0;
+        r->output_origin = 0;
+        if (r->anchor < 0) {
+            // Keep the selection bar in place until the native drag is over:
+            // hiding it at press time would move the text under the pointer.
+            if (p->index >= 0 || !r->ids.empty()) {
+                p->index = -1;
+                r->reset();
+                update_info(p);
+            }
+        } else
+            r->finish();
+        return false;
     }
 
     static void update(GtkGestureDrag *gesture, double, double dy, CardRange *r) {
@@ -333,17 +421,24 @@ struct CardRange {
     }
 
     static void end(GtkGestureDrag *, double, double, CardRange *r) {
-        if (r->owner.expired() || r->anchor < 0)
-            return;
-        int cursor = r->cursor;
-        r->anchor = r->cursor = -1;
-        int first = r->start();
-        if (r->ids.size() < 2 || first < 0)
-            return r->reset();
-        int last = first + int(r->ids.size()) - 1;
-        if (cursor == first || cursor == last)
-            r->pane->index = cursor;
-        r->show();
+        if (!r->owner.expired() && !r->output_origin && r->anchor >= 0)
+            r->finish();
+    }
+
+    void finish() {
+        int endpoint = cursor;
+        anchor = cursor = -1;
+        int first = start();
+        if (first < 0)
+            return reset();
+        int last = first + int(ids.size()) - 1;
+        if (endpoint == first || endpoint == last)
+            pane->index = endpoint;
+        if (ids.size() == 1) {
+            reset();
+            update_info(pane);
+        } else
+            show();
     }
 
     void show() {
@@ -353,6 +448,23 @@ struct CardRange {
     }
 
     void attach() {
+        connect(pane->feed, "unmap", [this] {
+            if (output_origin && !owner.expired())
+                reset();
+        });
+        // A stack transition may keep the old feed mapped until well after
+        // focus has moved to another tab. Retire the drag before its release.
+        auto *focus = gtk_event_controller_focus_new();
+        g_signal_connect(focus, "leave", G_CALLBACK(+[](GtkEventControllerFocus *, CardRange *r) {
+                             if (r->output_origin && !r->owner.expired())
+                                 r->reset();
+                         }),
+                         this);
+        gtk_widget_add_controller(pane->root, focus);
+        auto *events = gtk_event_controller_legacy_new();
+        gtk_event_controller_set_propagation_phase(events, GTK_PHASE_CAPTURE);
+        g_signal_connect(events, "event", G_CALLBACK(output_event), this);
+        gtk_widget_add_controller(pane->feed, events);
         auto *drag = gtk_gesture_drag_new();
         gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(drag), GTK_PHASE_CAPTURE);
         g_signal_connect(drag, "drag-begin", G_CALLBACK(begin), this);

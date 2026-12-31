@@ -21,6 +21,7 @@ bool until(const function<bool()> &done) {
 
 struct Ink {
     int left = 0, visual = 0, folded = 0, tail = 0, right = 0, nested = 0;
+    int popup = 0, over = 0, menu = 0, chosen = 0;
     bool visual_left = false, visual_right = false;
 };
 unsigned painted(GtkWidget *widget, Ink *ink = nullptr) {
@@ -48,6 +49,18 @@ unsigned painted(GtkWidget *widget, Ink *ink = nullptr) {
         auto *pixels = reinterpret_cast<unsigned *>(bytes);
         for (int i = 0; i < width * height; ++i) {
             switch (pixels[i] & 0xffffff) {
+            case 0x428a91:
+                ++ink->popup;
+                break;
+            case 0x6c4172:
+                ++ink->over;
+                break;
+            case 0x23494a:
+                ++ink->menu;
+                break;
+            case 0x961635:
+                ++ink->chosen;
+                break;
             case 0x204060:
                 ++ink->left;
                 break;
@@ -104,7 +117,16 @@ void parse() {
                       R"([1,[1,1,"v",1,1],10,3,{"0":["","",0]},[[1,1,5,[],[2,1,8]]]])",
                       R"([1,[1,10,"n",1,1,2],10,3,{"0":["","",0]},[[1,1,10,[]]]])"})
         assert(!frame.receive(bad) && frame.rows.empty());
-    assert(frame.receive(snapshot));
+    // Overlays can overlap other overlays and the cursor, never escape the viewport.
+    assert(frame.receive(
+        R"([1,[1,3,"i",1,3],10,4,{"0":["","",0]},[[1,1,10,[]]],[[1,2,4,0,"中文"],[1,3,1,0,"a"]]])"));
+    assert(frame.overlays.size() == 2 && frame.overlays[1].run.x == 2);
+    assert(frame.receive(R"([2,[1,4,"i",1,4]])") && frame.overlays.size() == 2);
+    for (auto *bad : {R"([1,[1,1,"n",1,1],10,3,{"0":["","",0]},[[1,1,5,[]]],[[1,9,3,0,"abc"]]])",
+                      R"([1,[1,1,"n",1,1],10,3,{"0":["","",0]},[[1,1,5,[]]],[[4,1,1,0,"a"]]])",
+                      R"([1,[1,1,"n",1,1],10,3,{"0":["","",0]},[[1,1,5,[]]],[[1,1,1,3,"a"]]])"})
+        assert(!frame.receive(bad) && frame.overlays.empty());
+    assert(frame.receive(snapshot) && frame.overlays.empty());
     assert(frame.receive("[0]") && frame.rows.empty());
 }
 
@@ -604,10 +626,29 @@ void mapped() {
     send(":call win_execute(win_getid(2), 'setlocal conceallevel=2')\r");
     assert(until([&] { return !gtk_widget_get_visible(view); }));
     expect(":call win_execute(win_getid(2), 'setlocal conceallevel=0')\r", native_splits);
-    send(":let g:panel = popup_create('floating help', {})\r");
-    assert(until([&] { return !gtk_widget_get_visible(view) && !vim::navigation_state(term->vte).ticket; }));
-    expect(":call popup_hide(g:panel)\r", native_splits);
-    send(":call popup_show(g:panel)\r");
+    send(":hi FloatOne guibg=#428a91 | hi FloatTwo guibg=#6c4172 | hi Pmenu guibg=#23494a"
+         " | hi PmenuSel guibg=#961635\r");
+    expect(":let g:panel = popup_create('help 中文', {'line': 5, 'col': 4, 'highlight': 'FloatOne'})\r",
+           [=](Ink i) { return native_splits(i) && i.popup > 3 * cell; });
+    assert(until([&] { return !vim::navigation_state(term->vte).ticket; }));
+    expect(":let g:top = popup_create('new layer', {'line': 5, 'col': 4, 'highlight': 'FloatTwo',"
+           " 'zindex': 120})\r",
+           [=](Ink i) { return i.over > 3 * cell && !i.popup; });
+    expect(":call popup_hide(g:top)\r", [](Ink i) { return i.popup && !i.over; });
+    expect(":call popup_show(g:top)\r", [](Ink i) { return i.over && !i.popup; });
+    expect(":call popup_clear()\r", [=](Ink i) { return native_splits(i) && !i.over && !i.popup; });
+    send(":set completeopt=menuone,noselect\r"
+         ":inoremap <C-L> <Cmd>call complete(col('.'), ['alpha', 'bravo'])<CR>\r");
+    // Anchor two small windows on different completion rows. The menu
+    // must cover the low one, but remain behind the high one.
+    expect(":call popup_create('low', {'line': 2, 'col': 9, 'zindex': 50, 'highlight': 'FloatOne'})\r"
+           ":call popup_create('high', {'line': 3, 'col': 9, 'zindex': 120, 'highlight': 'FloatTwo'})\r",
+           [](Ink i) { return i.popup && i.over; });
+    expect("gg0A\014",
+           [=](Ink i) { return i.menu > 4 * cell && !i.chosen && i.right && i.left && !i.popup && i.over; });
+    expect("\016", [=](Ink i) { return i.menu && i.chosen > 4 * cell; });
+    expect("\005\033", [=](Ink i) { return native_splits(i) && !i.menu && !i.chosen && i.popup && i.over; });
+    send(":call popup_create('border', {'border': []})\r");
     assert(until([&] { return !gtk_widget_get_visible(view); }));
     expect(":call popup_clear()\r", native_splits);
     language(term->vte, GTK_MENU_BUTTON(code), dir);

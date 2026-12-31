@@ -52,12 +52,17 @@ struct Row {
     std::vector<Run> runs;
     int selection_x = 0, selection_width = 0, selection_style = 0;
 };
+struct Overlay {
+    int y;
+    Run run;
+};
 struct Frame {
     int columns = 0, lines = 0;
     int x = 0, y = 0, line = 0, column = 0, cursor_cells = 1;
     std::string mode;
     std::unordered_map<int, Style> styles;
     std::vector<Row> rows;
+    std::vector<Overlay> overlays;
 
     // A complete viewport, a cursor-only update, or a compatibility notice.
     // Invalid data always reveals Vim's terminal output.

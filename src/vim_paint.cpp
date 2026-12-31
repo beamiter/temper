@@ -159,7 +159,7 @@ bool Frame::receive(std::string_view json) {
                 g_utf8_validate(json.data(), json.size(), nullptr));
         std::unique_ptr<JsonNode, decltype(&json_node_unref)> root(
             json_from_string(std::string(json).c_str(), nullptr), json_node_unref);
-        auto *packet = list(root.get(), 6);
+        auto *packet = list(root.get(), 7);
         int kind = number(packet, 0, 0, 2);
         if (!kind) {
             *this = {};
@@ -172,6 +172,18 @@ bool Frame::receive(std::string_view json) {
             lines = number(packet, 3, 1, 1000);
             parse_styles(*this, get(packet, 4));
             parse_rows(*this, get(packet, 5));
+            if (json_array_get_length(packet) == 7) {
+                int remaining = 2048;
+                each(get(packet, 6), 128, 5, [&](JsonArray *item) {
+                    int top = number(item, 0, 1, lines) - 1;
+                    int left = number(item, 1, 1, columns) - 1;
+                    int width = number(item, 2, 1, min(columns - left, remaining));
+                    int style = number(item, 3, 0, G_MAXINT);
+                    require(styles.contains(style));
+                    remaining -= width;
+                    overlays.push_back({top, {left, width, style, text(item, 4, 4096)}});
+                });
+            }
         }
         require(!rows.empty());
         y = number(cursor, 0, 1, lines) - 1;
@@ -273,6 +285,14 @@ void Frame::draw(GtkWidget *area, cairo_t *cr, VteTerminal *vte) const {
     } else {
         cairo_set_operator(cr, CAIRO_OPERATOR_DIFFERENCE);
         fill(cr, {1, 1, 1, 1}, x * w, y * h, cursor_width, h);
+    }
+    // The cursor is below Vim's popups and completion menu.
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+    for (const auto &[top, run] : overlays) {
+        cairo_save(cr);
+        cairo_translate(cr, run.x * w, top * h);
+        paint_run(cr, layout, run, styles.at(run.style), run.width * w, h, fg, bg);
+        cairo_restore(cr);
     }
     g_object_unref(layout);
 }

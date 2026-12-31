@@ -137,6 +137,21 @@ def Safe(text: string): bool
     return text !~# '[\x00-\x08\x0a-\x1f\x7f\u0080-\u009f\u0590-\u08ff\u200e-\u200f\u2028-\u202e\u2066-\u2069]'
 enddef
 
+def ScreenCells(row: number, left: number, width: number): string
+    var text = ''
+    var cells = 0
+    while cells < width
+        var glyph = screenstring(row, left + cells)
+        var step = strdisplaywidth(glyph)
+        if step < 1 || step > 2 || len(text) > 4096
+            return ''
+        endif
+        text ..= glyph
+        cells += step
+    endwhile
+    return cells == width && len(text) <= 4096 && Safe(text) ? text : ''
+enddef
+
 def Fold(w: dict<any>, n: number, last: number, row: number): bool
     var left = w.wincol + w.textoff
     var width = w.width - w.textoff
@@ -153,19 +168,9 @@ def Fold(w: dict<any>, n: number, last: number, row: number): bool
     endif
     # Sample the displayed fold label and fill cells without evaluating the
     # user's foldtext expression a second time or reading any hidden lines.
-    var text = ''
-    var cells = 0
-    while cells < width
-        var glyph = screenstring(row, left + cells)
-        var step = strdisplaywidth(glyph)
-        if step < 1 || step > 2 || len(text) > 4096
-            return false
-        endif
-        text ..= glyph
-        cells += step
-    endwhile
+    var text = ScreenCells(row, left, width)
     budget -= len(text)
-    if cells != width || budget < 0 || len(text) > 4096 || !Safe(text)
+    if empty(text) || budget < 0
         return false
     endif
     var group = Register(synIDtrans(hlID('Folded')))
@@ -302,6 +307,70 @@ def HasPopup(): bool
     return false
 enddef
 
+# Coordinates are absolute screen cells. Vim has already resolved the
+# text, including abbreviations, CJK widths and overlapping windows.
+# Sample only small plain overlays. Decorated surfaces stay with VTE.
+def Overlays(): list<any>
+    var layers: list<any> = []
+    if exists('*popup_list')
+        for id in popup_list()
+            var p = popup_getpos(id)
+            if !get(p, 'visible', 0)
+                continue
+            endif
+            var opts = popup_getoptions(id)
+            if p.width != p.core_width || p.height != p.core_height || p.scrollbar
+                    || opts.cursorline || !empty(get(opts, 'mask', [])) || get(opts, 'close', '') == 'button'
+                failed = true
+                return []
+            endif
+            var group = empty(opts.highlight) ? 'Pmenu' : opts.highlight
+            layers->add([opts.zindex, id, p.line, p.col, p.width, p.height, group, -1])
+        endfor
+    endif
+    if pumvisible()
+        var menu = pum_getpos()
+        if empty(menu) || menu.scrollbar || menu.height != menu.size
+            failed = true
+            return []
+        endif
+        var margin = menu.col > 0 ? 1 : 0
+        var chosen = complete_info(['selected']).selected
+        layers->add([100, 2147483647, menu.row + 1, menu.col + 1 - margin,
+            menu.width + margin, menu.height, 'Pmenu', chosen])
+    endif
+    if empty(layers)
+        return []
+    endif
+    # At equal z-index the older popup is on top. The menu is below
+    # popups at 100 and above all lower layers.
+    layers->sort((a, b) => a[0] == b[0] ? b[1] - a[1] : a[0] - b[0])
+    var result: list<any> = []
+    var remaining = 2048
+    for layer in layers
+        var top = layer[2]
+        var left = layer[3]
+        var width = layer[4]
+        var height = layer[5]
+        remaining -= width * height
+        if remaining < 0 || width < 1 || height < 1 || top < 1 || left < 1
+                || top + height - 1 > &lines || left + width - 1 > &columns || len(result) + height > 128
+            failed = true
+            return []
+        endif
+        for i in range(height)
+            var label = ScreenCells(top + i, left, width)
+            var style = synIDtrans(hlID(i == layer[7] ? 'PmenuSel' : layer[6]))
+            if style <= 0 || empty(label)
+                failed = true
+                return []
+            endif
+            result->add([top + i, left, width, style, label])
+        endfor
+    endfor
+    return result
+enddef
+
 def Refresh(timer: number)
     if ch_status(wire) != 'open'
         timer_stop(timer)
@@ -312,8 +381,11 @@ def Refresh(timer: number)
         if m == "\<C-V>"
             m = 'b'
         endif
+        if (m == 'ic' || m == 'ix') && pumvisible()
+            m = 'i'
+        endif
         if index(['n', 'i', 'R', 'v', 'V', 'b'], m) < 0 || &encoding != 'utf-8'
-                || &columns > 600 || &lines > 1000 || &virtualedit != '' || HasPopup()
+                || &columns > 600 || &lines > 1000 || &virtualedit != ''
                 || (v:hlsearch && !empty(@/))
             Fallback()
             return
@@ -343,11 +415,12 @@ def Refresh(timer: number)
                 return
             endif
         endfor
-        if len(views) != len(ids)
+        var overlays = Overlays()
+        if failed || len(views) != len(ids)
             Fallback()
             return
         endif
-        var key = string([active, signatures, visual, &columns, &lines, &background, histnr(':'), get(g:, 'colors_name', '')])
+        var key = string([active, signatures, visual, overlays, &columns, &lines, &background, histnr(':'), get(g:, 'colors_name', '')])
         var packet: list<any> = []
         if previous == key && heartbeat >= 5
             for id in keys(styles)
@@ -365,6 +438,9 @@ def Refresh(timer: number)
             endif
             styles = {}
             styles['0'] = Style(hlID('Normal'))
+            for item in overlays
+                Register(item[3])
+            endfor
             rows = []
             budget = 20000
             for w in views
@@ -380,7 +456,7 @@ def Refresh(timer: number)
                 Fallback()
                 return
             endif
-            packet = [1, cursor, &columns, &lines, styles, rows]
+            packet = [1, cursor, &columns, &lines, styles, rows, overlays]
             previous = key
             retryKey = ''
         else

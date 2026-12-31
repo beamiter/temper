@@ -27,6 +27,12 @@ namespace temper {
 using namespace std;
 using namespace ui;
 namespace {
+// Mark the actual winning binding, including user overrides and conflicts.
+struct PasteShortcut {
+    Action run;
+    void operator()() const { run(); }
+};
+
 pair<guint, guint> binding(const string &chord) {
     guint mods = 0;
     istringstream input(chord);
@@ -576,7 +582,7 @@ void Window::setup_commands() {
         for (auto &cmd : commands) {
             if (cmd.keys.empty() || custom != overridden.contains(cmd.id))
                 continue;
-            shortcuts[binding(cmd.keys)] = cmd.run;
+            shortcuts[binding(cmd.keys)] = cmd.id == "paste" ? Action(PasteShortcut{cmd.run}) : cmd.run;
         }
 }
 bool Window::key(guint keyval, guint code, GdkModifierType state) {
@@ -585,8 +591,10 @@ bool Window::key(guint keyval, guint code, GdkModifierType state) {
     if (!active())
         return false;
     auto mods = state & gtk_accelerator_get_default_mod_mask();
-    if (pending_paste_key(win, keyval, code, mods, shortcuts.contains({gdk_keyval_to_lower(keyval), mods}),
-                          card_enter))
+    auto shortcut = shortcuts.find({gdk_keyval_to_lower(keyval), mods});
+    bool bound = shortcut != shortcuts.end();
+    if (pending_paste_key(win, keyval, code, mods, bound, card_enter,
+                          bound && shortcut->second.target<PasteShortcut>()))
         return true;
     if (welcome && (keyval < GDK_KEY_Shift_L || keyval > GDK_KEY_Hyper_R)) {
         if (!mods && welcome_key(keyval))

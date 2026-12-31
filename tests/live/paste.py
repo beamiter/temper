@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Use a private X11 clipboard and Bash to check asynchronous multiline paste.
-xvfb-run -a python3 -B tests/live/paste.py build/temper [--mode block] [--screenshots DIR]
+xvfb-run -a python3 -B tests/live/paste.py build/temper [--order] [--mode block] [--screenshots DIR]
 """
 import argparse
 import os
@@ -26,7 +26,7 @@ def xdo(*args):
     return sp.check_output(["xdotool", *map(str, args)], timeout=12, text=True).strip()
 
 
-def exercise(proc, reader, home, label, bracketed, screenshots):
+def exercise(proc, reader, home, label, bracketed, screenshots, order):
     def pump(seconds, until=lambda: False):
         end = time.monotonic() + seconds
         while time.monotonic() < end:
@@ -47,31 +47,36 @@ def exercise(proc, reader, home, label, bracketed, screenshots):
     def state():
         return prompts.stat().st_size, log.read_text().splitlines() if log.exists() else []
 
-    def trial(action, text, expected, submit=False):
+    def trial(action, text, expected, *, keys=(), second=None, submit=(), blur=False, delay=.18):
         name = f"{label}-{action}"
         before = state()
         offered = []
+        replies = [text] if second is None else [text, second]
 
         def provide(offset, length):
-            # Hold the actual X selection reply while we send Enter or move focus.
-            if not offered:
-                if action != "plain":
-                    xdo("key", "Return")
-                    if action == "blur":
-                        xdo("windowfocus", "--sync", reader.winfo_id())
-                    time.sleep(.18)
+            # Hold the first actual X selection reply until all the keys have
+            # been delivered. Each small payload fits in a single transfer.
+            if not offered and keys:
+                xdo("key", "--delay", 25, *keys)
+                if blur:
+                    xdo("windowfocus", "--sync", reader.winfo_id())
+                time.sleep(delay)
+            if int(offset) == 0:
                 offered.append(state())
-            return text[int(offset):int(offset) + int(length)]
+            # A cancelled GDK read may retry the selection. Keep the last
+            # offered bytes stable and check delivery at the actual prompt.
+            reply = replies[min(len(offered), len(replies)) - 1]
+            return reply[int(offset):int(offset) + int(length)]
 
         reader.selection_handle(provide, selection="CLIPBOARD", type="UTF8_STRING")
         reader.selection_own(selection="CLIPBOARD")
         reader.update()
         xdo("key", "--clearmodifiers", "ctrl+shift+v")
-        assert pump(5, lambda: offered), f"{name} no clipboard read"
+        assert pump(5, lambda: len(offered) >= len(replies)), f"{name} missing clipboard read"
         if submit:
             pump(3, lambda: state() != before)
         pump(.45)
-        if action == "blur":
+        if blur:
             assert xdo("getwindowfocus") != win, "Focus did not leave Temper"
             xdo("windowfocus", "--sync", win)
             pump(.2)
@@ -81,21 +86,38 @@ def exercise(proc, reader, home, label, bracketed, screenshots):
         assert pump(4, lambda: draft.exists() and draft.stat().st_size), f"{name} Bash not editable"
         actual = draft.read_text().removesuffix("\n")
         draft.unlink()
-        assert offered == [before], f"{name} Return reached Bash before clipboard delivery"
+        assert all(s == before for s in offered), f"{name} premature execution: {offered}"
         assert actual == expected, f"{name} expected draft {expected!r}, got {actual!r}"
-        wanted = (before[0] + 1, before[1] + PAYLOAD.splitlines()) if submit else before
+        wanted = (before[0] + 1, before[1] + list(submit)) if submit else before
         assert state() == wanted, f"{name} expected prompts/commands {wanted}, got {state()}"
         print(f"PASS {name} draft={actual!r} prompts={wanted[0]}", flush=True)
 
+    if order:
+        paste = "ctrl+shift+v"
+        trial("two-pastes", "echo ", "echo ONE aB-2", second="ONE",
+              keys=(paste, "space", "a", "shift+b", "minus", "2"))
+        trial("interleaved", "echo", "", second="ON", submit=("echo ONE",),
+              keys=("space", paste, "shift+e", "Return", "Return"))
+        trial("empty-read", "", "", keys=("e", "c", "h", "o", "Return"))
+        trial("edit-after-return", "echo ONE", "", keys=("Return", "x"))
+        trial("focus-loss", "echo ONE", "", keys=("space", "x", "Return"), blur=True)
+        if not bracketed:
+            trial("partial-second", "echo ", "echo ONE", second="ONE\necho TWO",
+                  keys=(paste, "space", "x", "Return"))
+        if label == "block-on":
+            trial("late-read", "echo ONE", "", keys=("space", "x", "Return"), delay=3.4)
+        return
+
     trial("plain", PAYLOAD, PAYLOAD if bracketed else "echo ONE")
-    trial("queued", PAYLOAD, "" if bracketed else "echo ONE", submit=bracketed)
+    trial("queued", PAYLOAD, "" if bracketed else "echo ONE", keys=("Return",),
+          submit=PAYLOAD.splitlines() if bracketed else ())
     if bracketed:
-        trial("blur", PAYLOAD, "")
+        trial("blur", PAYLOAD, "", keys=("Return",), blur=True)
     else:
-        trial("empty", "\necho TWO", "")
+        trial("empty", "\necho TWO", "", keys=("Return",))
 
 
-def run(binary, reader, tmp, mode, bracketed, screenshots):
+def run(binary, reader, tmp, mode, bracketed, screenshots, order):
     setting = "on" if bracketed else "off"
     label = mode + "-" + setting
     home = Path(tmp) / label
@@ -112,7 +134,7 @@ def run(binary, reader, tmp, mode, bracketed, screenshots):
                XDG_CACHE_HOME=str(home / "cache"))
     proc = sp.Popen([binary, "--mode", mode, "--no-restore"], cwd=home, env=env)
     try:
-        exercise(proc, reader, home, label, bracketed, screenshots)
+        exercise(proc, reader, home, label, bracketed, screenshots, order)
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -127,6 +149,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--mode", choices=("block", "unified"))
+    parser.add_argument("--order", action="store_true", help="test delayed reads interleaved with typing")
     parser.add_argument("--screenshots", type=Path)
     args = parser.parse_args()
     if not __debug__ or "xvfb-run." not in os.environ.get("XAUTHORITY", ""):
@@ -147,6 +170,6 @@ if __name__ == "__main__":
         try:
             for mode in ([args.mode] if args.mode else ["block", "unified"]):
                 for bracketed in (True, False):
-                    run(binary, reader, tmp, mode, bracketed, args.screenshots)
+                    run(binary, reader, tmp, mode, bracketed, args.screenshots, args.order)
         finally:
             reader.destroy()
